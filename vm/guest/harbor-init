@@ -2,7 +2,7 @@
 # Harbor VM init (run under tini): mounts, networking (vmnet),
 # dockerd, and harbor-relay on vsock 2377, which connects the Mac to dockerd, ports and shell commands.
 # Reaps orphans as tini's child (libkrun's init execs this with no arguments).
-[ -z "$HARBOR_TINI" ] && HARBOR_TINI=1 exec /sbin/tini -s -g /usr/local/sbin/harbor-init
+[ -z "$HARBOR_TINI" ] && HARBOR_TINI=1 exec /sbin/tini -s -g /usr/local/sbin/harbor-init "$@"
 [ -n "$HARBOR_DEBUG" ] && set -x
 # k3s lives on the data disk (the root is read-only); everything started from here, shell commands from the Mac
 # included, finds it by name.
@@ -77,6 +77,12 @@ mount --make-rshared /
 for share in Users Volumes private; do
     mount -t virtiofs $share /$share 2>/dev/null
 done
+# The certificate authorities the Mac trusts beyond the usual ones and its proxy, which the app wrote to the folder it
+# passed ($1, see VM.writeHostConfig): pulls work behind a company's proxy. Everything started below inherits the proxy.
+if [ -n "$1" ]; then
+    [ -s "$1/ca.pem" ] && cat "$1/ca.pem" >> /etc/ssl/certs/ca-certificates.crt
+    [ -s "$1/proxy.env" ] && . "$1/proxy.env"
+fi
 hostname -F /etc/hostname
 ip link set lo up
 ip link set eth0 up

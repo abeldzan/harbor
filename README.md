@@ -8,7 +8,10 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
   reachable from the Mac; unpublished ports work too. Inside containers, compose service names and
   `host.docker.internal` (the Mac) resolve.
 - **Ports**: published ports answer on localhost, like Docker Desktop. So do Kubernetes LoadBalancer services.
-- **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs).
+- **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs). Edits on
+  the Mac reach file watchers in containers (inotify), so hot reload works.
+- **docker CLI**: the app carries docker, compose and buildx; Settings → General links them in when no Docker is
+  installed. The VM uses the Mac's proxy and the certificate authorities it trusts, and keeps its clock after sleep.
 - **Kubernetes**: Settings → Kubernetes runs k3s on the same Docker (images you build are usable by pods right away).
   Pod, service and cluster DNS IPs are reachable from the Mac, and `harbor` becomes the kubectl context.
 - **Memory**: the VM takes memory only as containers use it and gives back what they free within seconds.
@@ -20,6 +23,7 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 
 ```sh
 just libkrun                # libkrun with Harbor's patches, into build/lib (needs Rust and Xcode)
+just cli                    # docker, compose and buildx for the app, into build/bin (bundling does it too)
 just kernel && just rootfs  # the VM's kernel and root image, into build/vm (needs a running `docker`: Harbor or another)
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
 swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context

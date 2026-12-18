@@ -32,6 +32,10 @@ rootfs:
 kernel:
     ./scripts/build-kernel.sh
 
+# Download the docker CLI, compose and buildx the app carries (build/bin).
+cli:
+    ./scripts/fetch-docker-cli.sh
+
 # Build libkrun with Harbor's patches (build/lib/libkrun.1.dylib).
 libkrun:
     ./scripts/build-libkrun.sh

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Harbor's Linux machine: one libkrun microVM (harbor-vm) running dockerd and, when enabled, k3s. It has its own
 /// vmnet network: the Mac is 10.87.0.1, the VM 10.87.0.2, and containers, pods and services get addresses in the
@@ -109,6 +110,18 @@ public enum VM {
                 try await Task.sleep(for: .milliseconds(100))
             }
             throw Failure("Docker did not start in the Linux VM: \(tail(of: log))")
+        }
+    }
+
+    /// The guest's clock stands still while the Mac sleeps, so after each sleep it runs that far behind (TLS then
+    /// rejects certificates as not yet valid, apt its indexes). Sets it from the Mac's whenever the Mac has slept:
+    /// a sleep on the suspending clock that took far longer by the wall clock.
+    static func keepClock() async {
+        while !Task.isCancelled {
+            let before = Date()
+            try? await Task.sleep(for: .seconds(5), clock: .suspending)
+            guard Date().timeIntervalSince(before) > 10 else { continue }
+            _ = try? await run("date -s @\(Int(Date().timeIntervalSince1970.rounded()))", timeout: 10)
         }
     }
 
@@ -254,15 +267,49 @@ public enum VM {
         return env[value.hasPrefix("$") ? String(value.dropFirst()) : value]
     }
 
+    /// The certificate authorities the user or an admin trusts on the Mac (a company's that inspects TLS, mkcert's)
+    /// and the Mac's HTTP proxies, for the guest from boot (harbor-init): docker pulls then work behind them.
+    /// shortcut: read at each VM start; a proxy set by a PAC file isn't followed, and containers and builds get
+    /// neither (Docker's own `proxies` in ~/.docker/config.json does that for them).
+    static func writeHostConfig() {
+        var pem = Data()
+        for domain in [SecTrustSettingsDomain.user, .admin] {
+            var certs: CFArray?, out: CFData?
+            guard SecTrustSettingsCopyCertificates(domain, &certs) == errSecSuccess, let certs,
+                SecItemExport(certs, .formatPEMSequence, [], nil, &out) == errSecSuccess, let out else { continue }
+            pem += out as Data
+        }
+        try? pem.write(to: dir.appendingPathComponent("ca.pem"))
+        let proxies = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+        try? proxyEnv(proxies).write(to: dir.appendingPathComponent("proxy.env"), atomically: true, encoding: .utf8)
+    }
+
+    /// The guest's proxy variables for these system proxy settings (CFNetworkCopySystemProxySettings), as shell.
+    static func proxyEnv(_ s: [String: Any]) -> String {
+        func url(_ kind: String) -> String? {
+            guard s["\(kind)Enable"] as? Int == 1, let host = s["\(kind)Proxy"] as? String, !host.isEmpty, let port = s["\(kind)Port"] as? Int else { return nil }
+            // One on the Mac's loopback is the Mac, which the guest reaches at hostIP (if the proxy listens there).
+            return "http://\(["127.0.0.1", "localhost", "::1"].contains(host) ? hostIP : host):\(port)"
+        }
+        var vars: [(String, String)] = []
+        if let u = url("HTTP") { vars.append(("HTTP_PROXY", u)) }
+        if let u = url("HTTPS") { vars.append(("HTTPS_PROXY", u)) }
+        guard !vars.isEmpty else { return "" }
+        let skip = (s["ExceptionsList"] as? [String] ?? []) + ["localhost", "127.0.0.1", "\(hostIP)/\(prefix)", ".\(Harbor.domain)", "host.docker.internal"]
+        vars.append(("NO_PROXY", skip.joined(separator: ",")))
+        return vars.flatMap { [$0, ($0.0.lowercased(), $0.1)] }.map { "export \($0.0)=\(quote($0.1))\n" }.joined()
+    }
+
     static func launch() throws {
         try? FileManager.default.removeItem(atPath: relaySocket)
+        writeHostConfig()
         var args = [
             "--cpus", "\(cpus)", "--memory", "\(memoryMiB)", "--kernel", kernel.path, "--root", rootImage.path, "--disk", disk.path,
             "--vmnet", "\(hostIP)/\(prefix)", "--vsock", "2377:\(relaySocket)",
         ]
         if let agent = sshAgent { args += ["--vsock-connect", "2378:\(agent)"] }
         args += shares.flatMap { ["--share", "\($0.tag):\($0.path)"] }
-        args += ["--", "/usr/local/sbin/harbor-init"]
+        args += ["--", "/usr/local/sbin/harbor-init", dir.path]  // where writeHostConfig put the Mac's settings
         let pid = try spawnDetached(try binary().path, args, log: log.path, env: environment.map { "\($0.key)=\($0.value)" })
         try "\(pid)\n".write(to: pidFile, atomically: true, encoding: .utf8)
         trace("vm: started (pid \(pid), \(cpus) CPUs, up to \(memoryMiB) MiB)")

@@ -18,6 +18,9 @@ cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
 # libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).
 [ -f build/lib/libkrun.1.dylib ] || { echo "build/lib/libkrun.1.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
 cp build/lib/libkrun.1.dylib "$APP/Contents/MacOS/libkrun.1.dylib"
+# The docker CLI and its compose and buildx plugins (`just cli`, fetched here the first time; not in git).
+[ -f build/bin/docker-buildx ] || ./scripts/fetch-docker-cli.sh
+cp build/bin/docker build/bin/docker-compose build/bin/docker-buildx "$APP/Contents/MacOS/"
 # The Linux VM's kernel and read-only root: built by `just kernel` and `just rootfs` (not in git).
 mkdir -p "$APP/Contents/Resources/vm"
 for f in kernel root.erofs; do

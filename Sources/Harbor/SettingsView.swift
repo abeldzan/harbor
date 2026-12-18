@@ -98,6 +98,7 @@ private struct Pane<Content: View>: View {
 
 private struct GeneralSettings: View {
     @State private var current = DockerContext.current
+    @State private var cli = Daemon.cliInstalled
     @State private var output = ""
 
     var body: some View {
@@ -117,6 +118,16 @@ private struct GeneralSettings: View {
                         }
                     }
                 }
+                LabeledContent("docker command") {
+                    if cli {
+                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Button("Install") {
+                            output = Daemon.linkCLI()
+                            cli = Daemon.cliInstalled
+                        }
+                    }
+                }
                 LabeledContent("Socket") {
                     HStack(spacing: 6) {
                         Text(Harbor.socketPath).textSelection(.enabled).lineLimit(1).truncationMode(.head).foregroundStyle(.secondary)
@@ -126,10 +137,10 @@ private struct GeneralSettings: View {
                     }
                 }
             } footer: {
-                Text("The docker and docker compose commands talk to Harbor while its context is active.")
+                Text("The docker and docker compose commands talk to Harbor while its context is active. Without Docker installed, Install links Harbor's own into /usr/local/bin (macOS asks for your password).")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !output.isEmpty, current != Harbor.name {
+            if !output.isEmpty, current != Harbor.name || !cli {
                 Section { Text(output).font(.caption.monospaced()).foregroundStyle(.secondary) }
             }
             Section {
@@ -155,6 +166,7 @@ private struct GeneralSettings: View {
         }
         .onAppear {
             current = DockerContext.current
+            cli = Daemon.cliInstalled
             login = SMAppService.mainApp.status
         }
     }

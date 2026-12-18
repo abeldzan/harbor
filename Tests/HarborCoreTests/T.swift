@@ -470,3 +470,28 @@ func fileBrowserUploads() async throws {
     #expect(d?.size == 67_049_664_512 && d?.used == 55_679_647_744 && d?.free == 7_917_268_992)
     #expect(VM.parseDF("sh: df: not found") == nil)
 }
+
+@Test func fileEventsSkipTheirOwnEchoAndTouchTheFolderOfAGoneFile() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let f = dir + "/a.js"
+    try "1".write(toFile: f, atomically: false, encoding: .utf8)
+    var sent: [String: timespec] = [:]
+    #expect(FileEvents.targets([f, "/elsewhere/x", dir + "/.git/index"], roots: [dir], sent: &sent) == [f])
+    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [])  // the VM's touch, echoed: same mtime
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: f)
+    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [f])  // a real edit
+    try FileManager.default.removeItem(atPath: f)
+    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [dir])
+}
+
+@Test func proxyEnvPointsTheGuestAtTheMacsProxies() {
+    #expect(VM.proxyEnv([:]) == "")
+    #expect(VM.proxyEnv(["HTTPEnable": 0, "HTTPProxy": "p", "HTTPPort": 1]) == "")
+    let env = VM.proxyEnv(["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 3128, "ExceptionsList": ["*.corp"]])
+    #expect(env.contains("export HTTPS_PROXY='http://10.87.0.1:3128'\n"))
+    #expect(env.contains("export https_proxy='http://10.87.0.1:3128'\n"))
+    #expect(env.contains("export NO_PROXY='*.corp,localhost,127.0.0.1,10.87.0.1/16,.harbor.local,host.docker.internal'\n"))
+    #expect(!env.contains("HTTP_PROXY="))
+}

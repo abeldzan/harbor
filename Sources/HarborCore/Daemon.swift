@@ -20,6 +20,8 @@ public enum Daemon {
         let aliases = AliasSync()
         let web = WebPorts()
         let https = HTTPSSync()
+        let files = FileEvents()
+        Task { await VM.keepClock() }
         var published: [String: Int]?
         print("harbord \(Harbor.version): docker API on unix://\(Harbor.socketPath), DNS *.\(Harbor.domain)")
 
@@ -54,6 +56,7 @@ public enum Daemon {
             let k8s = await Kubernetes.status()?.isRunning == true ? await Kubernetes.services() ?? [] : []
             dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s), networks: network)
             ports.sync(all, services: k8s)
+            files.watch(FileEvents.sources(all))
             await https.trust(all)  // last: it copies files, and names and ports matter first
         }
         withExtendedLifetime(socket) {}
@@ -62,17 +65,46 @@ public enum Daemon {
     /// Creates (or refreshes) the `harbor` docker context pointing at our socket.
     @discardableResult
     public static func installDockerContext(use: Bool) -> String {
+        var out = linkCLI()
         let spec = [Harbor.name, "--description", "Harbor", "--docker", "host=unix://\(Harbor.socketPath)"]
-        var out = shell(dockerCLI, ["context", "create"] + spec)
-        if out.contains("already exists") { out = shell(dockerCLI, ["context", "update"] + spec) }
+        let created = shell(dockerCLI, ["context", "create"] + spec)
+        out += created.contains("already exists") ? shell(dockerCLI, ["context", "update"] + spec) : created
         if use { out += shell(dockerCLI, ["context", "use", Harbor.name]) }
         return out
     }
 
-    /// The docker CLI on this Mac, for terminals (`docker exec -it`).
-    public static let dockerCLI =
-        ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/Applications/Docker.app/Contents/Resources/bin/docker"]
+    /// The docker CLI on this Mac, for terminals (`docker exec -it`): the user's own, else the one Harbor carries.
+    public static let dockerCLI = (systemCLI + [bundled("docker")].compactMap { $0 })
         .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "docker"
+    static let systemCLI = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker"]
+    /// A docker command is on the PATH (macOS's default one).
+    public static var cliInstalled: Bool { systemCLI.contains(where: FileManager.default.isExecutableFile(atPath:)) }
+
+    /// docker, docker-compose or docker-buildx as the app carries it (bundle.sh), else build/bin (`just cli`).
+    static func bundled(_ name: String) -> String? {
+        [Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(name).path,
+         URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../build/bin/\(name)").standardized.path]
+            .compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Links Harbor's docker CLI and plugins in where none works: `docker compose` and `docker buildx` in
+    /// ~/.docker/cli-plugins (missing, or a link an uninstalled Docker Desktop left), and `docker` in /usr/local/bin
+    /// when no docker is installed (macOS asks for an admin password). Returns what went wrong, if anything.
+    public static func linkCLI() -> String {
+        let fm = FileManager.default
+        let plugins = fm.homeDirectoryForCurrentUser.appendingPathComponent(".docker/cli-plugins")
+        try? fm.createDirectory(at: plugins, withIntermediateDirectories: true)
+        for name in ["docker-compose", "docker-buildx"] {
+            let link = plugins.appendingPathComponent(name).path
+            guard let source = bundled(name), !fm.isExecutableFile(atPath: link) else { continue }
+            // Only a missing file or a broken link is replaced, never a file of the user's.
+            if (try? fm.attributesOfItem(atPath: link)).map({ $0[.type] as? FileAttributeType == .typeSymbolicLink }) == false { continue }
+            try? fm.removeItem(atPath: link)
+            try? fm.createSymbolicLink(atPath: link, withDestinationPath: source)
+        }
+        guard let docker = bundled("docker"), !cliInstalled else { return "" }
+        return asAdmin("mkdir -p /usr/local/bin && ln -sf \(VM.quote(docker)) /usr/local/bin/docker")
+    }
 
     /// The one admin step: tell macOS to send *.harbor.local lookups to Harbor's DNS.
     public static let resolverCommand =
@@ -88,8 +120,11 @@ public enum Daemon {
     }
 
     /// Writes /etc/resolver/harbor.local through the standard macOS admin prompt.
-    public static func installResolver() -> String {
-        let script = "do shell script \"\(resolverCommand.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+    public static func installResolver() -> String { asAdmin(resolverCommand) }
+
+    /// Runs a shell command as root through the standard macOS admin prompt.
+    static func asAdmin(_ command: String) -> String {
+        let script = "do shell script \"\(command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
         return shell("/usr/bin/osascript", ["-e", script])
     }
 
