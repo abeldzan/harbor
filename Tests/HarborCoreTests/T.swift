@@ -80,7 +80,7 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     let a = summary("a", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"], ["IP": "127.0.0.1", "PrivatePort": 81, "PublicPort": 8080, "Type": "tcp"]])
     let b = summary("b", ports: [["IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"], ["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 53, "Type": "udp"]])
     let stopped = summary("c", state: "exited", status: "Exited (0)", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 9000, "Type": "tcp"]])
-    #expect(PortForwards.wanted([a, b, stopped]) == ["0.0.0.0:8080": "tcp:127.0.0.1:8080", "127.0.0.1:5432": "tcp:127.0.0.1:5432"])
+    #expect(PortForwards.wanted([a, b, stopped]) == ["0.0.0.0:8080": "tcp:127.0.0.1:8080", "127.0.0.1:5432": "tcp:127.0.0.1:5432", "udp:0.0.0.0:53": "udp:127.0.0.1:53"])
     let lb = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"web"},"spec":{"type":"LoadBalancer","ports":[{"port":8081,"protocol":"TCP"},{"port":53,"protocol":"UDP"}]}}]}"#)![0])
     let plain = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"db"},"spec":{"type":"ClusterIP","ports":[{"port":5432}]}}]}"#)![0])
     #expect(PortForwards.wanted([lb, plain]) == ["0.0.0.0:8081": "tcp:\(VM.guestIP):8081"])

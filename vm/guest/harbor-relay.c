@@ -1,6 +1,6 @@
 // harbor-relay: the guest end of every connection from the Mac (Docker socket, published ports, API calls, shell
 // commands). It listens on vsock port 2377. Each connection starts with a line naming the target:
-// "unix:/var/run/docker.sock", "tcp:10.87.1.2:80", or "sh:COMMAND" (run with stdin, stdout and stderr connected).
+// "unix:/var/run/docker.sock", "tcp:10.87.1.2:80", "udp:127.0.0.1:53", or "sh:COMMAND" (run with stdin, stdout and stderr connected).
 // After it, both directions carry frames (4-byte big-endian length, then data); an empty frame ends a direction:
 // from the Mac it half-closes the target, from here it says the target is done. The Mac then closes the connection,
 // and only then does this end close it. Two libkrun quirks make it so: its vsock proxy drops a connection that the
@@ -80,7 +80,7 @@ static char *read_line(int fd) {
 // Connects to the target; for "sh:" also returns the command's pid.
 static int dial(const char *spec, pid_t *pid) {
     if (!strncmp(spec, "unix:", 5)) {
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         struct sockaddr_un a = {.sun_family = AF_UNIX};
         if (strlen(spec + 5) >= sizeof a.sun_path) return -1;
         strcpy(a.sun_path, spec + 5);
@@ -88,21 +88,24 @@ static int dial(const char *spec, pid_t *pid) {
         if (fd >= 0) close(fd);
         return -1;
     }
-    if (!strncmp(spec, "tcp:", 4)) {
+    // udp: a connected socket, so each frame is one datagram both ways (a published UDP port, see UDPRelay).
+    int udp = !strncmp(spec, "udp:", 4);
+    if (udp || !strncmp(spec, "tcp:", 4)) {
         char host[256];
         if (strlen(spec + 4) >= sizeof host) return -1;
         strcpy(host, spec + 4);
         char *colon = strrchr(host, ':');
         if (!colon) return -1;
         *colon = 0;
-        struct addrinfo hints = {.ai_socktype = SOCK_STREAM}, *res;
+        int type = udp ? SOCK_DGRAM : SOCK_STREAM;
+        struct addrinfo hints = {.ai_socktype = type}, *res;
         if (getaddrinfo(host, colon + 1, &hints, &res)) return -1;
-        int fd = socket(res->ai_family, SOCK_STREAM, 0);
+        int fd = socket(res->ai_family, type | SOCK_CLOEXEC, 0);
         int ok = fd >= 0 && connect(fd, res->ai_addr, res->ai_addrlen) == 0;
         freeaddrinfo(res);
         if (ok) {
             int on = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+            if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
             return fd;
         }
         if (fd >= 0) close(fd);
@@ -110,7 +113,7 @@ static int dial(const char *spec, pid_t *pid) {
     }
     if (!strncmp(spec, "sh:", 3)) {
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return -1;
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return -1;
         *pid = fork();
         if (*pid == 0) {
             setsid();
@@ -275,7 +278,9 @@ static void *serve(void *arg) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     int port = argc > 1 ? atoi(argv[1]) : 2377;
-    int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    // Close-on-exec, every socket here: a daemon a command starts (nginx) would otherwise keep the listening socket,
+    // and a restarted relay could never bind its port again. (dup2 clears the flag on a command's stdin/out/err.)
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_vm a = {.svm_family = AF_VSOCK, .svm_port = (unsigned)port, .svm_cid = VMADDR_CID_ANY};
     if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 128)) {
         perror("harbor-relay");
@@ -285,7 +290,7 @@ int main(int argc, char **argv) {
     pthread_attr_setdetachstate(&thread_attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&thread_attr, 256 << 10);
     for (;;) {
-        int c = accept(fd, NULL, NULL);
+        int c = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
         if (c < 0) continue;
         if (spawn(serve, (void *)(intptr_t)c)) close(c);
     }

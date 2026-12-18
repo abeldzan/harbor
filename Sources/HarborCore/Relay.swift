@@ -212,11 +212,95 @@ final class Relay: @unchecked Sendable {
     }
 }
 
+/// A published UDP port on the Mac. Each client (address and port) gets its own connection through harbor-relay to a
+/// connected UDP socket in the VM, one datagram to a frame; a client quiet for two minutes is let go.
+/// shortcut: an empty datagram from the container ends its client's session (it reads as the end of the frames).
+final class UDPRelay: @unchecked Sendable {
+    private let fd: Int32
+    private let target: String
+    private let wildcard: Bool
+    private let closed = ManagedAtomicFlag()
+    private let lock = NSLock()
+    private var sessions: [String: (fd: Int32, last: Date)] = [:]
+
+    init(_ address: String, _ port: UInt16, to target: String) throws {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        inet_pton(AF_INET, address, &addr.sin_addr)
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+        guard fd >= 0, ok else {
+            let e = errno
+            if fd >= 0 { close(fd) }
+            throw POSIXError(POSIXErrorCode(rawValue: e) ?? .EIO)
+        }
+        self.fd = fd
+        self.target = target
+        wildcard = address == "0.0.0.0"
+        Thread { [self] in receive() }.start()
+    }
+
+    /// Stops within a quarter second (macOS doesn't wake a UDP socket's reader on shutdown, so the loop polls).
+    func stop() { _ = closed.set() }
+
+    private func receive() {
+        var buf = [UInt8](repeating: 0, count: 4 + 65536)
+        var swept = Date()
+        while !closed.isSet {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 250) > 0 {
+                var peer = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = buf.withUnsafeMutableBytes { b in
+                    withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, b.baseAddress! + 4, 65536, 0, $0, &len) } }
+                }
+                // Only this Mac, unless ports are open to the network (as Relay's TCP ports).
+                if n > 0, !wildcard || Relay.exposeToNetwork || Relay.isLocal(peer.sin_addr), let up = session(peer) {
+                    _ = Relay.sendFrame(up, &buf, n)
+                }
+            }
+            if Date().timeIntervalSince(swept) > 10 {
+                swept = Date()
+                lock.withLock { for s in sessions.values where swept.timeIntervalSince(s.last) > 120 { shutdown(s.fd, SHUT_RDWR) } }
+            }
+        }
+        lock.withLock { for s in sessions.values { shutdown(s.fd, SHUT_RDWR) } }
+        close(fd)
+    }
+
+    /// The client's connection into the VM, opened on its first datagram, with a thread that sends replies back.
+    private func session(_ peer: sockaddr_in) -> Int32? {
+        let key = "\(peer.sin_addr.s_addr):\(peer.sin_port)"
+        if let up = lock.withLock({ () -> Int32? in sessions[key]?.last = Date(); return sessions[key]?.fd }) { return up }
+        guard let up = Relay.open(target) else { return nil }
+        lock.withLock { sessions[key] = (up, Date()) }
+        Thread { [self] in
+            var buf = [UInt8](repeating: 0, count: 65536)
+            var peer = peer
+            while !closed.isSet {
+                let n = Relay.readFrame(up, &buf)
+                if n <= 0 { break }
+                lock.withLock { sessions[key]?.last = Date() }
+                _ = buf.withUnsafeBytes { b in
+                    withUnsafePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, b.baseAddress!, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+                }
+            }
+            // Only this thread closes the connection (the Mac closes first: see harbor-relay.c); others shut it down.
+            lock.withLock { if sessions[key]?.fd == up { sessions[key] = nil } }
+            close(up)
+        }.start()
+        return up
+    }
+}
+
 /// Keeps a localhost listener for each port containers publish, like Docker Desktop: `-p 8080:80` answers on the
-/// Mac's port 8080 (all interfaces for 0.0.0.0, only loopback for 127.0.0.1).
-/// shortcut: TCP only; UDP published ports are reachable on the VM's address (10.87.0.2) but not on localhost.
+/// Mac's port 8080 (all interfaces for 0.0.0.0, only loopback for 127.0.0.1), and `-p 5353:53/udp` likewise.
 final class PortForwards: @unchecked Sendable {
     private var relays: [String: Relay] = [:]
+    private var udp: [String: UDPRelay] = [:]
     private var failed: Set<String> = []
 
     /// Opens listeners for new ports and closes those no container or LoadBalancer service publishes any more.
@@ -227,12 +311,18 @@ final class PortForwards: @unchecked Sendable {
             relays[key] = nil
             trace("ports: stopped forwarding \(key)")
         }
+        for (key, relay) in udp where want[key] == nil {
+            relay.stop()
+            udp[key] = nil
+            trace("ports: stopped forwarding \(key)")
+        }
         failed.formIntersection(want.keys)
-        for (key, target) in want where relays[key] == nil && !failed.contains(key) {
-            let parts = key.split(separator: ":")
+        for (key, target) in want where relays[key] == nil && udp[key] == nil && !failed.contains(key) {
+            let isUDP = key.hasPrefix("udp:")
+            let parts = key.dropFirst(isUDP ? 4 : 0).split(separator: ":")
             guard parts.count == 2, let port = UInt16(parts[1]) else { continue }
             do {
-                relays[key] = try Relay.tcp(String(parts[0]), port, to: target)
+                if isUDP { udp[key] = try UDPRelay(String(parts[0]), port, to: target) } else { relays[key] = try Relay.tcp(String(parts[0]), port, to: target) }
                 trace("ports: forwarding \(key)")
             } catch {
                 failed.insert(key)
@@ -249,19 +339,23 @@ final class PortForwards: @unchecked Sendable {
         return out
     }
 
-    /// Each published TCP port of a running container. In the VM, docker-proxy listens on the address the port
-    /// was published on: 0.0.0.0, or only loopback for `127.0.0.1:8080:80` (as Compose files often write), so the
-    /// relay connects to the VM's loopback, which both answer on.
+    /// Each published TCP and UDP port of a running container (UDP keys start "udp:"). In the VM, docker-proxy
+    /// listens on the address the port was published on: 0.0.0.0, or only loopback for `127.0.0.1:8080:80` (as
+    /// Compose files often write), so the relay connects to the VM's loopback, which both answer on.
     static func wanted(_ containers: [ContainerView]) -> [String: String] {
         var out: [String: String] = [:]
         for c in containers where c.isRunning {
-            for p in c.ports where p.proto == "tcp" {
+            for p in c.ports where p.proto == "tcp" || p.proto == "udp" {
                 guard let pub = p.publicPort, !p.ip.contains(":") else { continue }
-                out["\(p.ip.isEmpty ? "0.0.0.0" : p.ip):\(pub)"] = "tcp:127.0.0.1:\(pub)"
+                let udp = p.proto == "udp" ? "udp:" : ""
+                out["\(udp)\(p.ip.isEmpty ? "0.0.0.0" : p.ip):\(pub)"] = "\(p.proto):127.0.0.1:\(pub)"
             }
         }
         // A port bound on all addresses also covers loopback.
-        for key in out.keys where key.hasPrefix("127.0.0.1:") && out["0.0.0.0:" + key.dropFirst(10)] != nil { out[key] = nil }
+        for key in out.keys {
+            let udp = key.hasPrefix("udp:") ? "udp:" : "", addr = key.dropFirst(udp.count)
+            if addr.hasPrefix("127.0.0.1:"), out[udp + "0.0.0.0:" + addr.dropFirst(10)] != nil { out[key] = nil }
+        }
         return out
     }
 }

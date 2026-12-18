@@ -7,7 +7,7 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 - **Domains**: `name.harbor.local`, and `service.project.harbor.local` for compose. Each container has its own IP,
   reachable from the Mac; unpublished ports work too. Inside containers, compose service names and
   `host.docker.internal` (the Mac) resolve.
-- **Ports**: published ports answer on localhost, like Docker Desktop. So do Kubernetes LoadBalancer services.
+- **Ports**: published ports (TCP and UDP) answer on localhost, like Docker Desktop. So do Kubernetes LoadBalancer services.
 - **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs). Edits on
   the Mac reach file watchers in containers (inotify), so hot reload works.
 - **docker CLI**: the app carries docker, compose and buildx; Settings → General links them in when no Docker is
@@ -67,5 +67,4 @@ closes first.
 
 ## Not yet
 
-Linux machines, the Files tab, UDP published ports on localhost (they work on the VM's address), x86 images
-(no Rosetta yet).
+Linux machines, x86 images (no Rosetta yet).
