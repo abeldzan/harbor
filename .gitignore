@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+*.xcodeproj/
+build/
+
+# Screenshots from UI design reviews.
+.impeccable/review/

@@ -1,0 +1,58 @@
+#!/bin/sh
+# Builds dist/Harbor.app (SwiftUI app, harbord, and harbor-vm with the Linux VM's guest scripts) and ad-hoc signs it.
+set -eu
+cd "$(dirname "$0")/.."
+CONFIG="${CONFIG:-release}"
+swift build -c "$CONFIG" --product Harbor
+swift build -c "$CONFIG" --product harbord
+swift build -c "$CONFIG" --product harbor-vm
+swift build -c "$CONFIG" --product HarborVMHooks
+BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+APP=dist/Harbor.app
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN/Harbor" "$APP/Contents/MacOS/Harbor"
+cp "$BIN/harbord" "$APP/Contents/MacOS/harbord"
+cp "$BIN/harbor-vm" "$APP/Contents/MacOS/harbor-vm"
+cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
+# libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).
+[ -f build/lib/libkrun.1.dylib ] || { echo "build/lib/libkrun.1.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
+cp build/lib/libkrun.1.dylib "$APP/Contents/MacOS/libkrun.1.dylib"
+# The Linux VM's kernel and read-only root: built by `just kernel` and `just rootfs` (not in git).
+mkdir -p "$APP/Contents/Resources/vm"
+for f in kernel root.erofs; do
+  [ -f "build/vm/$f" ] || { echo "build/vm/$f is missing: run \`just kernel\` and \`just rootfs\` first" >&2; exit 1; }
+  cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
+done
+cp Resources/harbor-vm.entitlements "$APP/Contents/Resources/harbor-vm.entitlements"
+# Asset catalog: app icon and the accent color system controls (selection, sidebar icons) use.
+xcrun actool Resources/Assets.xcassets --compile "$APP/Contents/Resources" --platform macosx \
+  --minimum-deployment-target 26.0 --app-icon AppIcon --accent-color AccentColor \
+  --output-partial-info-plist "$(mktemp -d)/assets.plist" >/dev/null
+# SwiftPM resource bundles (SwiftTerm ships some) must sit next to the executable.
+find "$BIN" -maxdepth 1 -name '*.bundle' -exec cp -R {} "$APP/Contents/Resources/" \;
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Harbor</string>
+  <key>CFBundleDisplayName</key><string>Harbor</string>
+  <key>CFBundleIdentifier</key><string>dev.harbor.app</string>
+  <key>CFBundleExecutable</key><string>Harbor</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSAccentColorName</key><string>AccentColor</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+codesign --force --deep --sign - "$APP"
+# harbor-vm needs Hypervisor.framework and vmnet; signed after --deep so its entitlements stay.
+codesign --force --sign - -i dev.harbor.vm --entitlements Resources/harbor-vm.entitlements "$APP/Contents/MacOS/harbor-vm"
+# Re-seal the app over the re-signed harbor-vm (without --deep, which would strip its entitlements).
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+echo "Built $APP"

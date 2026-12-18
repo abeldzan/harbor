@@ -1,0 +1,626 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4a2703b..1507720 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -725,6 +725,7 @@ version = "0.1.0-1.19.8"
+ dependencies = [
+  "crossbeam-channel",
+  "krun-arch",
++ "libc",
+  "libloading",
+  "log",
+ ]
+diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
+index 262755c..b14b619 100644
+--- a/src/devices/src/virtio/balloon/macos.rs
++++ b/src/devices/src/virtio/balloon/macos.rs
+@@ -5,7 +5,8 @@ use std::thread;
+ use crossbeam_channel::{unbounded, Receiver, Sender};
+ use utils::epoll::{EpollEvent, EventSet};
+ use utils::pollable_channel::{pollable_channel, PollableChannelReciever, PollableChannelSender};
+-use utils::worker_message::{WorkerMessage, RECLAIM_BLOCK_SIZE};
++use hvf::returned::PIECE;
++use utils::worker_message::WorkerMessage;
+ use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
+ use super::defs::QUEUE_SIZE;
+@@ -165,12 +166,11 @@ fn reclaim(
+     }
+ }
+ 
+-/// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
+-/// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
+-/// blocks. Linux reports 2 MiB blocks by default.
++/// Reports made of whole pieces (macOS pages) go to the VMM, which replaces the whole blocks in
++/// them and gives the other pieces back (see `hvf::returned`); unaligned ones are only madvise()d.
+ fn reclaimable(addr: GuestAddress, len: usize) -> bool {
+     let len = len as u64;
+-    len != 0 && addr.0.is_multiple_of(RECLAIM_BLOCK_SIZE) && len.is_multiple_of(RECLAIM_BLOCK_SIZE)
++    len != 0 && addr.0.is_multiple_of(PIECE) && len.is_multiple_of(PIECE)
+ }
+ 
+ impl Balloon {
+@@ -298,10 +298,12 @@ mod tests {
+     fn test_reclaimable() {
+         assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
+         assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
++        assert!(reclaimable(GuestAddress(0x8000_0000), 1 << 20));
++        assert!(reclaimable(GuestAddress(0x8010_0000), 3 << 20));
++        assert!(reclaimable(GuestAddress(0x8000_4000), 16 << 10));
+         assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
+-        assert!(!reclaimable(GuestAddress(0x8000_0000), 1 << 20));
+-        assert!(!reclaimable(GuestAddress(0x8000_0000), 3 << 20));
+-        assert!(!reclaimable(GuestAddress(0x8010_0000), 2 << 20));
++        assert!(!reclaimable(GuestAddress(0x8000_0000), 0x1000));
++        assert!(!reclaimable(GuestAddress(0x8000_1000), 16 << 10));
+     }
+ 
+     #[test]
+@@ -416,10 +418,11 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_small_reports_released_right_away() {
++    fn test_unaligned_reports_released_right_away() {
+         let mem = guest_memory();
+         let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
+-        dev.report(&[(0x40_0000, 1 << 20), (0x80_1000, 2 << 20)]);
++        // Not made of whole pieces (macOS pages), so only madvise()d.
++        dev.report(&[(0x40_0000, 0x1000), (0x80_1000, 2 << 20)]);
+         assert!(dev.balloon.process_frq());
+         assert_eq!(dev.used(), 1);
+         assert!(dev.worker.try_recv().is_err());
+diff --git a/src/hvf/Cargo.toml b/src/hvf/Cargo.toml
+index df740db..96953c1 100644
+--- a/src/hvf/Cargo.toml
++++ b/src/hvf/Cargo.toml
+@@ -9,6 +9,7 @@ repository = "https://github.com/containers/libkrun"
+ 
+ [dependencies]
+ crossbeam-channel = ">=0.5.15"
++libc = ">=0.2.39"
+ libloading = "0.8"
+ log = "0.4.0"
+ 
+diff --git a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
+index 2c6d5d0..fa76f26 100644
+--- a/src/hvf/src/lib.rs
++++ b/src/hvf/src/lib.rs
+@@ -8,6 +8,7 @@
+ #[allow(non_upper_case_globals)]
+ #[allow(deref_nullptr)]
+ pub mod bindings;
++pub mod returned;
+ 
+ #[macro_use]
+ extern crate log;
+@@ -99,6 +100,7 @@ const EC_AA64_HVC: u64 = 0x16;
+ const EC_AA64_SMC: u64 = 0x17;
+ #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+ const EC_SYSTEMREGISTERTRAP: u64 = 0x18;
++const EC_INSNABORT: u64 = 0x20;
+ const EC_DATAABORT: u64 = 0x24;
+ const EC_AA64_BKPT: u64 = 0x3c;
+ 
+@@ -346,6 +348,8 @@ pub enum VcpuExit<'a> {
+     HypervisorCall,
+     MmioRead(u64, &'a mut [u8]),
+     MmioWrite(u64, &'a [u8]),
++    /// The guest touched RAM that was given back to macOS; it's back, and the access is retried.
++    MemoryTakenBack,
+     PsciHandled,
+     Reset,
+     SecureMonitorCall,
+@@ -697,6 +701,11 @@ impl HvfVcpu<'_> {
+                 debug!("vcpu[{}]: BRK exit", self.vcpuid);
+                 Ok(VcpuExit::Breakpoint)
+             }
++            EC_DATAABORT | EC_INSNABORT
++                if returned::take_back(self.vcpu_exit.exception.physical_address).is_some() =>
++            {
++                Ok(VcpuExit::MemoryTakenBack)
++            }
+             EC_DATAABORT => {
+                 let isv: bool = (syndrome & (1 << 24)) != 0;
+                 let iswrite: bool = ((syndrome >> 6) & 1) != 0;
+diff --git a/src/hvf/src/returned.rs b/src/hvf/src/returned.rs
+new file mode 100644
+index 0000000..bcf82cb
+--- /dev/null
++++ b/src/hvf/src/returned.rs
+@@ -0,0 +1,201 @@
++//! Pieces of guest RAM smaller than a reclaim block that were given back to macOS while the guest
++//! had them free (free page reporting), and taken back when the guest touches them again.
++//!
++//! macOS frees memory without unmapping it only with `madvise(MADV_FREE_REUSABLE)`, and counts it
++//! against the process again only after `MADV_FREE_REUSE`. The guest can't call that, and its
++//! accesses don't go through the VMM. So a piece given back also loses its stage-2 permissions:
++//! the guest's first access to it then exits to the VMM, which reuses the piece, restores the
++//! permissions and resumes the guest. Each piece is either free and uncounted or in use and
++//! counted, and its contents are only ever what the guest wrote after taking it back (macOS keeps
++//! any page that was written, so a host-side write, such as a device's, is never lost either).
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::RwLock;
++
++use crate::bindings::{hv_vm_protect, HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_SUCCESS};
++
++/// The granularity of what is given back: the page size of macOS on Apple silicon.
++pub const PIECE: u64 = 16 << 10;
++
++struct Region {
++    guest_addr: u64,
++    len: u64,
++    host_addr: u64,
++    /// One bit per piece: set while the piece is given back.
++    given: Vec<AtomicU64>,
++}
++
++static REGIONS: RwLock<Vec<&'static Region>> = RwLock::new(Vec::new());
++static GIVEN: AtomicU64 = AtomicU64::new(0);
++static TAKEN: AtomicU64 = AtomicU64::new(0);
++
++/// Records guest RAM, as `(guest address, length, host address)` regions, so that pieces of it
++/// can be given back. Call before the guest runs.
++pub fn init(regions: &[(u64, u64, u64)]) {
++    let mut all = REGIONS.write().unwrap();
++    for &(guest_addr, len, host_addr) in regions {
++        all.push(Box::leak(Box::new(Region {
++            guest_addr,
++            len,
++            host_addr,
++            given: (0..(len / PIECE).div_ceil(64))
++                .map(|_| AtomicU64::new(0))
++                .collect(),
++        })));
++    }
++}
++
++fn region(guest_addr: u64) -> Option<&'static Region> {
++    REGIONS
++        .read()
++        .unwrap()
++        .iter()
++        .copied()
++        .find(|r| guest_addr >= r.guest_addr && guest_addr - r.guest_addr < r.len)
++}
++
++fn protect(guest_addr: u64, len: u64, flags: u32) -> bool {
++    // SAFETY: only changes the guest's permissions on its own RAM.
++    unsafe { hv_vm_protect(guest_addr, len as usize, flags.into()) == HV_SUCCESS }
++}
++
++/// Gives back the pieces in `guest_addr..guest_addr + len`, which the guest doesn't use (it
++/// reported them free and doesn't take them back before the report is done). Both must be
++/// multiples of [`PIECE`], within one region recorded by [`init`]. Returns whether it did.
++pub fn give_back(guest_addr: u64, len: u64) -> bool {
++    let Some(r) = region(guest_addr) else {
++        return false;
++    };
++    if len == 0
++        || !guest_addr.is_multiple_of(PIECE)
++        || !len.is_multiple_of(PIECE)
++        || guest_addr - r.guest_addr + len > r.len
++    {
++        return false;
++    }
++    // Permissions first, so the guest can't reach a piece macOS may take.
++    if !protect(guest_addr, len, 0) {
++        return false;
++    }
++    let first = (guest_addr - r.guest_addr) / PIECE;
++    for piece in first..first + len / PIECE {
++        r.given[(piece / 64) as usize].fetch_or(1 << (piece % 64), Ordering::AcqRel);
++    }
++    let host = (r.host_addr + guest_addr - r.guest_addr) as *mut libc::c_void;
++    // SAFETY: guest RAM whose contents the guest gave up; it stays mapped.
++    unsafe { libc::madvise(host, len as usize, libc::MADV_FREE_REUSABLE) };
++    count(&GIVEN, len, "given back");
++    true
++}
++
++/// Handles a guest access fault at `guest_addr`. `None`: not guest RAM, so it's MMIO. `Some(_)`:
++/// it was a piece given back, or one another vCPU is taking back right now; either way the
++/// guest can retry the access once this returns.
++pub fn take_back(guest_addr: u64) -> Option<()> {
++    let r = region(guest_addr)?;
++    let piece = (guest_addr - r.guest_addr) / PIECE;
++    let bit = 1 << (piece % 64);
++    if r.given[(piece / 64) as usize].fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
++        // Another vCPU took it back and is restoring the permissions.
++        std::thread::yield_now();
++        return Some(());
++    }
++    let guest_piece = r.guest_addr + piece * PIECE;
++    let host = (r.host_addr + piece * PIECE) as *mut libc::c_void;
++    // SAFETY: a piece of guest RAM, which stays mapped; this only makes macOS count it again.
++    unsafe { libc::madvise(host, PIECE as usize, libc::MADV_FREE_REUSE) };
++    if !protect(
++        guest_piece,
++        PIECE,
++        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC,
++    ) {
++        panic!("couldn't restore the guest's access to its RAM at 0x{guest_piece:x}");
++    }
++    count(&TAKEN, PIECE, "taken back");
++    Some(())
++}
++
++/// Whether the piece at `guest_addr` is given back.
++pub fn is_given(guest_addr: u64) -> bool {
++    region(guest_addr).is_some_and(|r| {
++        let piece = (guest_addr - r.guest_addr) / PIECE;
++        r.given[(piece / 64) as usize].load(Ordering::Acquire) & (1 << (piece % 64)) != 0
++    })
++}
++
++/// Forgets the pieces in a range whose memory was replaced and whose permissions were restored
++/// as a whole (a reclaimed block).
++pub fn forget(guest_addr: u64, len: u64) {
++    let Some(r) = region(guest_addr) else {
++        return;
++    };
++    let first = (guest_addr - r.guest_addr) / PIECE;
++    let end = (first + len.div_ceil(PIECE)).min(r.len / PIECE);
++    for piece in first..end {
++        r.given[(piece / 64) as usize].fetch_and(!(1 << (piece % 64)), Ordering::AcqRel);
++    }
++}
++
++/// Empties the VMM's own page table for guest RAM, keeping its memory: macOS charges a page of guest
++/// RAM twice while both the VMM and the guest have it mapped, and the VMM maps every page it reads
++/// or writes for the guest's devices. Replaces each region's mapping with itself (the same memory,
++/// shared), so the VMM faults pages back in as it touches them. Must not run while a block of guest
++/// RAM is being replaced, or the replacement would be undone.
++pub fn drop_host_mappings() {
++    extern "C" {
++        fn mach_vm_remap(
++            target: libc::mach_port_t,
++            address: *mut u64,
++            size: u64,
++            mask: u64,
++            flags: i32,
++            src_task: libc::mach_port_t,
++            src_address: u64,
++            copy: i32,
++            cur_protection: *mut i32,
++            max_protection: *mut i32,
++            inheritance: u32,
++        ) -> i32;
++    }
++    const VM_FLAGS_FIXED: i32 = 0;
++    const VM_FLAGS_OVERWRITE: i32 = 0x4000;
++    const VM_INHERIT_NONE: u32 = 2;
++    #[allow(deprecated)]
++    // SAFETY: plain Mach calls on this task.
++    let task = unsafe { libc::mach_task_self() };
++    for r in REGIONS.read().unwrap().iter() {
++        let (mut addr, mut cur, mut max) = (r.host_addr, 0, 0);
++        // SAFETY: maps the same memory, shared (copy = false), over itself.
++        let ret = unsafe {
++            mach_vm_remap(
++                task,
++                &mut addr,
++                r.len,
++                0,
++                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                task,
++                r.host_addr,
++                0,
++                &mut cur,
++                &mut max,
++                VM_INHERIT_NONE,
++            )
++        };
++        log::debug!("guest RAM: dropped the VMM's mapping of 0x{:x}: {ret}", r.guest_addr);
++        if ret != 0 || addr != r.host_addr {
++            log::warn!("guest RAM: couldn't drop the VMM's mapping of 0x{:x}: {ret}", r.guest_addr);
++        }
++    }
++}
++
++fn count(total: &AtomicU64, len: u64, what: &str) {
++    const EVERY: u64 = 1 << 30;
++    let before = total.fetch_add(len, Ordering::Relaxed);
++    if before / EVERY != (before + len) / EVERY {
++        log::info!(
++            "guest RAM: {} GiB {what} in pieces of {} KiB so far",
++            (before + len) / EVERY,
++            PIECE >> 10
++        );
++    }
++}
+diff --git a/src/utils/src/worker_message.rs b/src/utils/src/worker_message.rs
+index 6cf574f..747ca48 100644
+--- a/src/utils/src/worker_message.rs
++++ b/src/utils/src/worker_message.rs
+@@ -1,5 +1,4 @@
+-/// The granularity of [`WorkerMessage::ReclaimMemory`] in guest physical addresses: the VMM
+-/// replaces whole blocks only, and the balloon only asks for ranges of whole blocks.
++/// The blocks of guest RAM the VMM replaces with fresh memory in [`WorkerMessage::ReclaimMemory`].
+ #[cfg(target_os = "macos")]
+ pub const RECLAIM_BLOCK_SIZE: u64 = 2 << 20;
+ 
+@@ -23,9 +22,10 @@ pub enum WorkerMessage {
+     GpuAddMapping(crossbeam_channel::Sender<bool>, u64, u64, u64),
+     #[cfg(target_os = "macos")]
+     GpuRemoveMapping(crossbeam_channel::Sender<bool>, u64, u64),
+-    /// Gives the host pages backing a range of guest RAM back to the system; the range reads
+-    /// as zeroes afterwards. Replies whether they were given back. The range is made of whole
+-    /// blocks of [`RECLAIM_BLOCK_SIZE`], or the VMM leaves it as it is.
++    /// Gives the host pages backing a range of guest RAM back to the system. Replies whether they
++    /// were given back. The range is made of whole host pages, or the VMM leaves it as it is: the
++    /// whole blocks of [`RECLAIM_BLOCK_SIZE`] in it are replaced and read as zeroes afterwards; the
++    /// rest is given back until the guest touches it again (see `hvf::returned`).
+     #[cfg(target_os = "macos")]
+     ReclaimMemory(crossbeam_channel::Sender<bool>, u64, u64),
+     ConvertMemory(crossbeam_channel::Sender<bool>, MemoryProperties),
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 0281dd0..226c783 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -1477,6 +1477,9 @@ fn map_ram_in_blocks(
+     let ram = info.ram_start_addr..info.ram_last_addr;
+     match map(guest_mem, ram.clone()) {
+         Ok(()) => {
++            if let Err(e) = crate::macos::vstate::record_guest_ram(guest_mem, ram.clone()) {
++                warn!("guest RAM: couldn't record it, so only whole blocks go back: {e}");
++            }
+             info!(
+                 "guest RAM: mapped in {} blocks of {} MiB",
+                 (ram.end - ram.start).div_ceil(RECLAIM_BLOCK_SIZE),
+diff --git a/src/vmm/src/macos/vstate.rs b/src/vmm/src/macos/vstate.rs
+index f32080b..b7c9839 100644
+--- a/src/vmm/src/macos/vstate.rs
++++ b/src/vmm/src/macos/vstate.rs
+@@ -21,6 +21,7 @@ use crate::vmm_config::machine_config::CpuFeaturesTemplate;
+ use arch::ArchMemoryInfo;
+ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+ use devices::legacy::VcpuList;
++use hvf::returned::{self, PIECE};
+ use hvf::{HvfVcpu, HvfVm, VcpuExit, Vcpus};
+ use utils::eventfd::EventFd;
+ use utils::worker_message::RECLAIM_BLOCK_SIZE;
+@@ -151,6 +152,25 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) ->
+     Ok(())
+ }
+ 
++/// Records the regions of guest memory in `ram`, so that pieces of them can be given back (see
++/// `hvf::returned`).
++pub fn record_guest_ram(guest_mem: &GuestMemoryMmap, ram: Range<u64>) -> io::Result<()> {
++    let mut regions = Vec::new();
++    for region in guest_mem.iter() {
++        let start = region.start_addr().raw_value().max(ram.start);
++        let end = (region.start_addr().raw_value() + region.len()).min(ram.end);
++        if start >= end {
++            continue;
++        }
++        let host_addr = guest_mem
++            .get_host_address(GuestAddress(start))
++            .map_err(io::Error::other)?;
++        regions.push((start, end - start, host_addr as u64));
++    }
++    returned::init(&regions);
++    Ok(())
++}
++
+ /// A wrapper around creating and using a VM.
+ pub struct Vm {
+     hvf_vm: HvfVm,
+@@ -237,15 +257,26 @@ impl Vm {
+         guest_addr: u64,
+         len: u64,
+     ) -> Result<bool> {
+-        if len == 0
+-            || !guest_addr.is_multiple_of(RECLAIM_BLOCK_SIZE)
+-            || !len.is_multiple_of(RECLAIM_BLOCK_SIZE)
+-        {
++        if len == 0 || !guest_addr.is_multiple_of(PIECE) || !len.is_multiple_of(PIECE) {
+             warn!(
+-                "Not reclaiming memory that isn't made of whole blocks: guest_addr={guest_addr:x}, len={len}"
++                "Not reclaiming memory that isn't made of whole pieces: guest_addr={guest_addr:x}, len={len}"
+             );
+             return Ok(false);
+         }
++        // Whole blocks are replaced; the pieces around them are given back on their own.
++        let end = guest_addr + len;
++        let blocks = guest_addr.next_multiple_of(RECLAIM_BLOCK_SIZE)..end / RECLAIM_BLOCK_SIZE * RECLAIM_BLOCK_SIZE;
++        if blocks.start >= blocks.end {
++            return Ok(returned::give_back(guest_addr, len));
++        }
++        let mut reclaimed = true;
++        if blocks.start > guest_addr {
++            reclaimed &= returned::give_back(guest_addr, blocks.start - guest_addr);
++        }
++        if end > blocks.end {
++            reclaimed &= returned::give_back(blocks.end, end - blocks.end);
++        }
++        let (guest_addr, len) = (blocks.start, blocks.end - blocks.start);
+         // A range that isn't within a single region of guest memory would make mmap() replace
+         // whatever else the VMM has mapped after the region.
+         let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len as usize) else {
+@@ -262,7 +293,7 @@ impl Vm {
+ 
+         // SAFETY: the range is within one region of guest memory, so only guest memory is
+         // replaced, and it stays mapped for the VMM's accesses.
+-        let reclaimed = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
++        let replaced = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
+             Ok(()) => true,
+             Err(e) => {
+                 error!("Error replacing guest memory: {e}");
+@@ -273,7 +304,8 @@ impl Vm {
+         self.hvf_vm
+             .map_memory(host_addr as u64, guest_addr, len)
+             .map_err(Error::SetUserMemoryRegion)?;
+-        Ok(reclaimed)
++        returned::forget(guest_addr, len);
++        Ok(reclaimed && replaced)
+     }
+ }
+ 
+@@ -515,6 +547,7 @@ impl Vcpu {
+                     }
+                     Ok(VcpuEmulation::Handled)
+                 }
++                VcpuExit::MemoryTakenBack => Ok(VcpuEmulation::Handled),
+                 VcpuExit::PsciHandled => {
+                     debug!("vCPU {vcpuid} PSCI");
+                     Ok(VcpuEmulation::Handled)
+@@ -1012,7 +1045,74 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_reclaim_memory_refuses_what_is_not_whole_blocks() {
++    fn test_reclaim_memory_gives_back_pieces_until_the_guest_touches_them() {
++        // Whether macOS treats the page at a host address as reusable: freed, and not counted.
++        fn reusable(addr: u64) -> bool {
++            extern "C" {
++                fn mach_vm_page_query(
++                    map: libc::mach_port_t,
++                    addr: u64,
++                    disposition: *mut i32,
++                    ref_count: *mut i32,
++                ) -> i32;
++            }
++            const VM_PAGE_QUERY_PAGE_REUSABLE: i32 = 0x800;
++            let (mut disposition, mut ref_count) = (0, 0);
++            let ret = unsafe {
++                #[allow(deprecated)]
++                mach_vm_page_query(libc::mach_task_self(), addr, &mut disposition, &mut ref_count)
++            };
++            assert_eq!(ret, 0);
++            disposition & VM_PAGE_QUERY_PAGE_REUSABLE != 0
++        }
++
++        let mut vm = test_vm();
++        // Away from the RAM of the other tests: the record of given-back pieces is global.
++        let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (3 << 30), 16 * MIB);
++        map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
++        record_guest_ram(&gm, ram.clone()).unwrap();
++        vm.memory_init(&gm).unwrap();
++        touch(&gm, ram.clone(), 1);
++
++        // A piece before a block, the block, and a megabyte of pieces after it.
++        let (addr, len) = (ram.start + 2 * MIB - PIECE, PIECE + RECLAIM_BLOCK_SIZE + MIB);
++        assert!(vm.reclaim_memory(&gm, addr, len).unwrap());
++        let pieces = |range: Range<u64>| {
++            range
++                .step_by(PIECE as usize)
++                .map(|a| reusable(host_addr(&gm, a)))
++                .collect::<Vec<_>>()
++        };
++        // The pieces around the block were given back; the block was replaced.
++        assert!(pieces(addr..addr + PIECE).iter().all(|&r| r));
++        assert!(pieces(addr + PIECE + RECLAIM_BLOCK_SIZE..addr + len).iter().all(|&r| r));
++        assert!(!pieces(ram.start + 2 * MIB..ram.start + 4 * MIB).iter().any(|&r| r));
++
++        // The guest's first access to a given-back piece takes it back, once; RAM that was
++        // replaced or never given back, and addresses outside RAM, aren't taken back.
++        let piece = ram.start + 4 * MIB + PIECE;
++        assert!(returned::is_given(addr) && returned::is_given(piece));
++        assert!(!returned::is_given(ram.start + 2 * MIB));
++        assert!(!returned::is_given(addr + len));
++        assert!(returned::take_back(piece).is_some());
++        assert!(!returned::is_given(piece) && !reusable(host_addr(&gm, piece)));
++        assert!(reusable(host_addr(&gm, piece + PIECE)));
++        assert!(returned::take_back(0x1000).is_none());
++        touch(&gm, piece..piece + PIECE, 2);
++        assert!(reads(&gm, piece..piece + PIECE, 2));
++
++        // Dropping the VMM's mapping keeps the memory, and what was given back stays given back.
++        returned::drop_host_mappings();
++        assert!(reads(&gm, ram.start..ram.start + 2 * MIB - PIECE, 1));
++        assert!(reads(&gm, piece..piece + PIECE, 2));
++        assert!(reusable(host_addr(&gm, piece + PIECE)));
++        vm.hvf_vm
++            .unmap_memory(ram.start, ram.end - ram.start)
++            .unwrap();
++    }
++
++    #[test]
++    fn test_reclaim_memory_refuses_what_is_not_whole_pieces() {
+         let mut vm = test_vm();
+         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (2 << 30), 16 * MIB);
+         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+@@ -1029,15 +1129,13 @@ mod tests {
+         };
+         let before = objects();
+ 
+-        // Nothing, less than a block, a part of a block, a block that starts in the middle of
+-        // one, and a run that ends in the middle of one.
++        // Nothing, and ranges that aren't made of whole pieces (macOS pages): a guest page, one
++        // that starts in the middle of a piece, and a run of blocks that ends in one.
+         for (addr, len) in [
+             (ram.start + 2 * MIB, 0),
+-            (ram.start + 2 * MIB, MIB),
+-            (ram.start + 2 * MIB, RECLAIM_BLOCK_SIZE - page_size()),
+-            (ram.start + 3 * MIB, RECLAIM_BLOCK_SIZE),
+-            (ram.start + 2 * MIB, 3 * MIB),
+-            (ram.start + 2 * MIB, 6 * MIB + page_size()),
++            (ram.start + 2 * MIB, 0x1000),
++            (ram.start + 2 * MIB + 0x1000, PIECE),
++            (ram.start + 2 * MIB, 6 * MIB + 0x1000),
+         ] {
+             assert!(
+                 !vm.reclaim_memory(&gm, addr, len).unwrap(),
+diff --git a/src/vmm/src/worker.rs b/src/vmm/src/worker.rs
+index b7ae911..a7dca79 100644
+--- a/src/vmm/src/worker.rs
++++ b/src/vmm/src/worker.rs
+@@ -1,11 +1,12 @@
+ use std::io;
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ #[cfg(feature = "tee")]
+ use utils::worker_message::MemoryProperties;
+ use utils::worker_message::WorkerMessage;
+ 
+-use crossbeam_channel::Receiver;
++use crossbeam_channel::{Receiver, RecvTimeoutError};
+ #[cfg(feature = "tee")]
+ use crossbeam_channel::Sender;
+ #[cfg(feature = "tee")]
+@@ -27,18 +28,40 @@ pub fn start_worker_thread(
+     std::thread::Builder::new()
+         .name("vmm worker".into())
+         .spawn(move || {
++            const PERIOD: Duration = Duration::from_secs(5);
++            let mut next = Instant::now() + PERIOD;
+             // This ends once every sender is gone, as no message can arrive anymore.
+-            for message in receiver {
++            loop {
++                let message = match receiver.recv_deadline(next) {
++                    Ok(message) => Some(message),
++                    Err(RecvTimeoutError::Timeout) => None,
++                    Err(RecvTimeoutError::Disconnected) => break,
++                };
+                 let Some(vmm) = vmm.upgrade() else {
+                     break;
+                 };
+-                vmm.lock().unwrap().match_worker_message(message);
++                let mut vmm = vmm.lock().unwrap();
++                if let Some(message) = message {
++                    vmm.match_worker_message(message);
++                }
++                // Between messages, however many keep coming.
++                if Instant::now() >= next {
++                    vmm.periodic();
++                    next = Instant::now() + PERIOD;
++                }
+             }
+         })?;
+     Ok(())
+ }
+ 
+ impl super::Vmm {
++    /// Runs every few seconds, never while a message is handled.
++    fn periodic(&mut self) {
++        // Here, so that it never runs while a block of guest RAM is being replaced.
++        #[cfg(target_os = "macos")]
++        hvf::returned::drop_host_mappings();
++    }
++
+     fn match_worker_message(&mut self, msg: WorkerMessage) {
+         match msg {
+             #[cfg(target_os = "macos")]

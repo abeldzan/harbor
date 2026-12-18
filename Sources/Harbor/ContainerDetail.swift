@@ -1,0 +1,376 @@
+import AppKit
+import Charts
+import HarborCore
+import SwiftUI
+
+struct ContainerDetail: View {
+    @Environment(AppModel.self) private var model
+    let container: ContainerView
+
+    var body: some View {
+        @Bindable var model = model
+        Group {
+            switch model.tab {
+            case .info: InfoView(c: container)
+            case .files:
+                if container.isRunning {
+                    FilesView(root: .container(container.id), title: container.name).id(container.id)
+                } else {
+                    stoppedState("Files", "Start \(container.name) to browse its files.")
+                }
+            case .stats: StatsView(c: container)
+            case .logs: LogsView(c: container)
+            case .terminal:
+                if container.isRunning {
+                    VStack(spacing: 0) {
+                        Picker("Shell", selection: $model.debugShell) {
+                            Text("Shell").tag(false)
+                            Text("Debug Shell").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                        .help("Debug Shell: curl, vim, strace, tcpdump and more beside the container, even one without a shell")
+                        .padding(8)
+                        Divider()
+                        Group {
+                            if model.debugShell {
+                                DebugTerminal(containerID: container.id, name: container.name)
+                            } else {
+                                ContainerTerminal(containerID: container.id, name: container.name)
+                            }
+                        }
+                        .id("\(container.id)|\(model.debugShell)")
+                        .padding(.leading, 8)
+                        .padding(.top, 4)
+                    }
+                    .background(Color(nsColor: .textBackgroundColor))
+                } else {
+                    stoppedState("Terminal", "Start \(container.name) to open a shell in it.")
+                }
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                SegmentedTabs(selection: $model.tab)
+            }
+            ToolbarItemGroup {
+                let c = container
+                if model.busy.contains(c.id) {
+                    ProgressView().controlSize(.small)
+                } else if c.isRunning {
+                    Button { model.stop(c) } label: { Label("Stop", systemImage: "stop.fill") }.help("Stop \(c.name)")
+                    Button { model.restart(c) } label: { Label("Restart", systemImage: "arrow.clockwise") }.help("Restart \(c.name)")
+                } else {
+                    Button { model.start(c) } label: { Label("Start", systemImage: "play.fill") }.help("Start \(c.name)")
+                }
+                if c.isRunning, let url = c.webURL {
+                    Button { NSWorkspace.shared.open(url) } label: { Label("Open in Browser", systemImage: "safari") }
+                        .help("Open \(c.domain)")
+                }
+            }
+        }
+    }
+
+    func stoppedState(_ title: String, _ hint: String) -> some View {
+        ContentUnavailableView {
+            Label("\(container.name) is stopped", systemImage: "stop.circle")
+        } description: {
+            Text(hint)
+        } actions: {
+            Button("Start") { model.start(container) }
+        }
+    }
+}
+
+// MARK: Info
+
+struct InfoView: View {
+    let c: ContainerView
+
+    var body: some View {
+        Form {
+            Section {
+                DetailHeader(title: c.name, subtitle: c.image) {
+                    ImageBadge(image: c.image, imageID: c.imageID, size: Metrics.headerIcon, dim: !c.isRunning)
+                }
+            }
+            Section {
+                LabeledContent("Status") {
+                    // Ticks on its own; the model only republishes containers when something real changes.
+                    TimelineView(.periodic(from: .now, by: 15)) { _ in Text(c.statusText) }
+                }
+                LabeledContent("ID") { Text(c.shortID).monospaced().textSelection(.enabled) }
+                if let arch = c.architecture {
+                    LabeledContent("Architecture", value: c.isEmulated ? "\(arch), emulated (slower than native)" : arch)
+                }
+            }
+            Section {
+                LabeledContent(c.customDomains.isEmpty ? "Domain" : "Domains") {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if c.isRunning, let url = c.webURL { Link(c.domain, destination: url) } else { Text(c.domain).foregroundStyle(.secondary) }
+                        ForEach(c.customDomains, id: \.name) { d in
+                            if c.isRunning, let url = URL(string: "http://\(d.name)") { Link(d.name, destination: url) } else { Text(d.name).foregroundStyle(.secondary) }
+                        }
+                    }
+                }
+                LabeledContent("IP") { Text(c.ipAddress ?? "Not running").monospacedDigit().textSelection(.enabled) }
+            }
+            if !c.endpoints.isEmpty {
+                Section {
+                    ForEach(c.endpoints, id: \.port) { e in
+                        LabeledContent {
+                            VStack(alignment: .trailing, spacing: 4) {
+                                ForEach(c.addresses(e), id: \.self) { AddressRow(address: $0, web: e.proto == "tcp" && c.isRunning) }
+                            }
+                        } label: {
+                            Text(verbatim: "\(e.port)").monospacedDigit()
+                            Text(e.hostPorts.isEmpty ? e.proto.uppercased() : "\(e.proto.uppercased()) · published")
+                        }
+                    }
+                } header: {
+                    Text("Ports")
+                } footer: {
+                    Text("The domain reaches every port of the container; localhost reaches published ports.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !c.mountRows.isEmpty {
+                Section("Mounts") {
+                    ForEach(c.mountRows, id: \.self) { m in
+                        LabeledContent {
+                            Text(m.destination).textSelection(.enabled)
+                        } label: {
+                            Label {
+                                Text(m.source).lineLimit(1).truncationMode(.head)
+                                    .foregroundStyle(m.isVolume ? Color.accentColor : .primary)
+                            } icon: {
+                                Image(systemName: m.isVolume ? "externaldrive" : m.source == "tmpfs" ? "memorychip" : "folder")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            LabelsSection(labels: c.labels)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+// MARK: Stats
+
+struct StatPoint: Identifiable {
+    let time: Date
+    let cpu: Double
+    let memoryMiB: Double
+    var id: Date { time }
+}
+
+struct StatsView: View {
+    let c: ContainerView
+    @State private var points: [StatPoint] = []
+    @State private var last: StatsSample?
+
+    var body: some View {
+        if !c.isRunning {
+            ContentUnavailableView("\(c.name) is stopped", systemImage: "chart.xyaxis.line", description: Text("Stats appear while the container runs."))
+        } else {
+            Form {
+                Section {
+                    LabeledContent("CPU") { Text(points.last.map { String(format: "%.1f%%", $0.cpu) } ?? "Measuring…").monospacedDigit() }
+                    LabeledContent("Memory") { Text(last.map { "\(memory($0.memory)) of \(memory($0.memoryLimit))" } ?? "—").monospacedDigit() }
+                    LabeledContent("Network") { Text(last.map { "↓ \(memory($0.rx))   ↑ \(memory($0.tx))" } ?? "—").monospacedDigit() }
+                    LabeledContent("Processes") { Text(last.map { "\($0.processes)" } ?? "—").monospacedDigit() }
+                }
+                Section("CPU") { chart(\.cpu, unit: "%", color: .accentColor, atLeast: 5) }
+                Section("Memory") { chart(\.memoryMiB, unit: "MiB", color: .teal, atLeast: 16) }
+            }
+            .formStyle(.grouped)
+            .task(id: c.id) { await poll() }
+        }
+    }
+
+    @ViewBuilder func chart(_ value: KeyPath<StatPoint, Double>, unit: String, color: Color, atLeast: Double) -> some View {
+        if points.count < 2 {
+            Text("Collecting samples…").font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 130)
+        } else {
+            Chart(points) { p in
+                AreaMark(x: .value("Time", p.time), y: .value(unit, p[keyPath: value]))
+                    .foregroundStyle(color.opacity(0.18).gradient)
+                    .interpolationMethod(.monotone)
+                LineMark(x: .value("Time", p.time), y: .value(unit, p[keyPath: value]))
+                    .foregroundStyle(color)
+                    .interpolationMethod(.monotone)
+            }
+            .chartYAxis { AxisMarks(position: .leading) { v in
+                AxisGridLine()
+                AxisValueLabel { if let d = v.as(Double.self) { Text("\(d.formatted(.number.precision(.fractionLength(0...1)))) \(unit)") } }
+            } }
+            .chartXAxis { AxisMarks(values: .stride(by: .second, count: 30)) { _ in AxisGridLine() } }
+            // An idle container would otherwise get an axis of 0, 0, 0, 0.
+            .chartYScale(domain: 0...max(atLeast, points.map { $0[keyPath: value] }.max() ?? 0))
+            .frame(maxWidth: .infinity, minHeight: 130, maxHeight: 130)
+            .padding(.vertical, 6)
+        }
+    }
+
+    func poll() async {
+        while !Task.isCancelled {
+            if let s = try? await Engine.shared.sample(c) {
+                if let p = last {
+                    let wallUsec = s.time.timeIntervalSince(p.time) * 1_000_000
+                    let cpu = wallUsec > 0 ? Double(s.cpuUsec &- p.cpuUsec) / wallUsec * 100 : 0
+                    points.append(StatPoint(time: s.time, cpu: max(0, cpu), memoryMiB: Double(s.memory) / 1_048_576))
+                    if points.count > 120 { points.removeFirst(points.count - 120) }
+                }
+                last = s
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    func memory(_ n: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .memory) }
+}
+
+// MARK: Logs
+
+struct LogLine: Identifiable {
+    let id: Int
+    let time: Date?
+    let stderr: Bool
+    let text: String
+    /// The Compose service it came from, in a project's combined log.
+    var source: String? = nil
+}
+
+struct LogsView: View {
+    enum Source { case container(ContainerView), pod(PodRow) }
+    let source: Source
+    init(c: ContainerView) { source = .container(c) }
+    init(pod: PodRow) { source = .pod(pod) }
+    var sourceID: String {
+        switch source {
+        case .container(let c): c.id
+        case .pod(let p): p.id
+        }
+    }
+    var sourceName: String {
+        switch source {
+        case .container(let c): c.name
+        case .pod(let p): p.name
+        }
+    }
+    @State private var lines: [LogLine] = []
+    @State private var loaded = false
+    @State private var search = ""
+    @State private var follow = true
+    @State private var showTimes = true
+    @State private var cleared = 0
+    @AppStorage(FontPrefs.Key.logsFamily) private var fontFamily = FontPrefs.systemMono
+    @AppStorage(FontPrefs.Key.logsSize) private var fontSize = FontPrefs.defaultLogsSize
+    @AppStorage(FontPrefs.Key.logsSpacing) private var lineSpacing = FontPrefs.defaultLineSpacing
+    /// Changes whenever the rendered text must be rebuilt rather than appended to.
+    var generation: Int { search.hashValue ^ (showTimes ? 1 : 0) ^ (cleared << 1) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            LogTextView(
+                lines: visible, showTimes: showTimes, follow: follow, generation: generation,
+                font: FontPrefs.font(fontFamily, fontSize), lineSpacing: lineSpacing)
+                .background(Color(nsColor: .textBackgroundColor))
+                .overlay { emptyState }
+            Divider()
+            // A filter bar under the text, like Xcode's console, keeps the window toolbar for the container itself.
+            HStack(spacing: 6) {
+                SearchField(text: $search, prompt: "Filter", small: true).frame(maxWidth: 240)
+                Spacer()
+                if lines.contains(where: { $0.time != nil }) {
+                    Toggle(isOn: $showTimes) { Label("Timestamps", systemImage: "clock") }.help("Show timestamps")
+                }
+                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }.help("Scroll to new output as it arrives")
+                Button {
+                    lines = []
+                    cleared += 1
+                } label: { Label("Clear", systemImage: "trash") }
+                    .help("Clear the view (the logs are kept)")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .labelStyle(.iconOnly)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+        }
+        .task(id: sourceID) { await tail() }
+    }
+
+    @ViewBuilder var emptyState: some View {
+        if loaded && lines.isEmpty {
+            ContentUnavailableView(
+                "No output yet", systemImage: "text.alignleft",
+                description: Text("\(sourceName) hasn't written anything to stdout or stderr. New lines appear here as they arrive."))
+        } else if !lines.isEmpty && visible.isEmpty {
+            ContentUnavailableView.search(text: search)
+        }
+    }
+
+    var visible: [LogLine] { search.isEmpty ? lines : lines.filter { $0.text.localizedCaseInsensitiveContains(search) } }
+
+    func append(_ new: [LogLine]) {
+        lines += new
+        if lines.count > 5000 { lines.removeFirst(lines.count - 5000) }
+    }
+
+    /// Docker's log stream (stream + timestamp per line); it ends when the container stops.
+    func tail() async {
+        guard case .container(let c) = source else { return await tailPod() }
+        var next = 0
+        loaded = true
+        for await batch in Engine.shared.logs(c) {
+            append(batch.map { e in
+                next += 1
+                return LogLine(id: next, time: e.time, stderr: e.stream == "stderr", text: Self.stripANSI(e.text))
+            })
+        }
+    }
+
+    /// kubectl's log stream; it ends when the pod's containers stop.
+    func tailPod() async {
+        guard case .pod(let p) = source else { return }
+        var next = 0
+        loaded = true
+        for await batch in Kubernetes.logs(p) {
+            append(batch.map { e in
+                next += 1
+                return LogLine(id: next, time: e.time, stderr: false, text: Self.stripANSI(e.text))
+            })
+        }
+    }
+
+    static func stripANSI(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
+    }
+}
+
+/// An address to reach a port: selectable, with Copy and, for TCP, Open in Browser.
+struct AddressRow: View {
+    let address: String
+    let web: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(address).monospacedDigit().textSelection(.enabled).lineLimit(1).truncationMode(.head)
+            Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
+                .buttonStyle(.borderless)
+                .help("Copy \(address)")
+                .accessibilityLabel("Copy \(address)")
+            if web, let url = URL(string: address.contains("://") ? address : "http://\(address)") {
+                Button { NSWorkspace.shared.open(url) } label: { Image(systemName: "safari") }
+                    .buttonStyle(.borderless)
+                    .help("Open in Browser")
+                    .accessibilityLabel("Open \(address) in Browser")
+            }
+        }
+    }
+}

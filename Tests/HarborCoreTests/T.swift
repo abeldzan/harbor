@@ -1,0 +1,472 @@
+import Foundation
+import ImageIO
+import Security
+import Testing
+@testable import HarborCore
+import Yams
+
+@Test func dnsAnswersARecordForKnownName() {
+    let dns = DNSServer()
+    dns.update(records: ["web.harbor.local": ["192.168.64.10"]], networks: [])
+    // Query: id 0xBEEF, RD, one question web.harbor.local A IN
+    var q: [UInt8] = [0xBE, 0xEF, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in ["web", "harbor", "local"] { q.append(UInt8(label.count)); q += Array(label.utf8) }
+    q += [0, 0, 1, 0, 1]
+    let r = dns.respond(to: q, from: 0x7F00_0001)!
+    #expect(r[0] == 0xBE && r[1] == 0xEF)
+    #expect(r[3] & 0x0F == 0)  // NOERROR
+    #expect(r[7] == 1)  // one answer
+    #expect(Array(r.suffix(4)) == [192, 168, 64, 10])
+}
+
+@Test func dnsRefusesStrangersAndNXDomainsUnknownHarborNames() {
+    let dns = DNSServer()
+    dns.update(records: [:], networks: [(subnet: "192.168.64.0", prefix: 24, gateway: "192.168.64.1")])
+    var q: [UInt8] = [0, 1, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in ["nope", "harbor", "local"] { q.append(UInt8(label.count)); q += Array(label.utf8) }
+    q += [0, 0, 1, 0, 1]
+    #expect(dns.respond(to: q, from: 0x0A00_0005)![3] & 0x0F == 5)  // 10.0.0.5: REFUSED
+    #expect(dns.respond(to: q, from: 0xC0A8_4005)![3] & 0x0F == 3)  // container: NXDOMAIN
+}
+
+/// A `docker ps -a` entry, as Docker's API lists it.
+func summary(_ name: String, state: String = "running", status: String = "Up 2 minutes", labels: [String: String] = [:],
+             ports: [[String: Any]] = [], ip: String = "10.87.1.2", id: String = "abc123def456789") -> ContainerView {
+    ContainerView([
+        "Id": id, "Names": ["/\(name)"], "Image": "nginx:alpine", "ImageID": "sha256:1", "Labels": labels,
+        "State": state, "Status": status, "Created": 1_700_000_000, "Ports": ports,
+        "NetworkSettings": ["Networks": ["bridge": ["IPAddress": ip]]],
+        "Mounts": [["Type": "volume", "Name": "data", "Source": "/var/lib/docker/volumes/data/_data", "Destination": "/data"]],
+    ])
+}
+
+@Test func containersReadDockerSummaries() {
+    let web = summary("web", status: "Up 3 hours (unhealthy)", ports: [
+        ["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"],
+        ["IP": "::", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"],
+        ["PrivatePort": 443, "Type": "tcp"],
+    ])
+    #expect(web.name == "web" && web.isRunning && web.ipAddress == "10.87.1.2" && web.domain == "web.harbor.local")
+    #expect(web.health?.status == "unhealthy")
+    #expect(web.portRows == ["0.0.0.0:8080->80/tcp"])  // the IPv6 twin and the unpublished port are left out
+    #expect(web.webURL == URL(string: "http://web.harbor.local"))
+    // Exposed ports are listed too; each reaches the Mac by domain, and published ones by localhost.
+    #expect(web.endpoints.map(\.port) == [80, 443] && web.endpoints[0].hostPorts == [8080] && web.endpoints[1].hostPorts.isEmpty)
+    #expect(web.addresses(web.endpoints[0]) == ["web.harbor.local:80", "localhost:8080"])
+    #expect(web.mountRows == [MountRow(source: "data", destination: "/data", isVolume: true)])
+    let done = summary("job", state: "exited", status: "Exited (137) 5 minutes ago", labels: ["com.docker.compose.project": "app", "com.docker.compose.service": "job"])
+    #expect(!done.isRunning && done.exitCode == 137 && done.health == nil && done.domain == "job.app.harbor.local")
+    #expect(summary("k8s_web", labels: ["io.kubernetes.pod.namespace": "default"]).isKubernetes)
+}
+
+@Test func dockerLogFramesSplitAcrossChunks() {
+    func frame(_ stream: UInt8, _ s: String) -> Data {
+        let b = Array(s.utf8)
+        return Data([stream, 0, 0, 0, 0, 0, UInt8(b.count >> 8), UInt8(b.count & 0xFF)] + b)
+    }
+    let all = frame(1, "out line\n") + frame(2, "err line\n")
+    var buffer = all.prefix(12)  // the first frame is cut in its payload
+    #expect(Docker.demux(&buffer).isEmpty)
+    buffer.append(all.dropFirst(12))
+    let frames = Docker.demux(&buffer)
+    #expect(frames.map(\.stderr) == [false, true])
+    #expect(frames.map { String(decoding: $0.data, as: UTF8.self) } == ["out line\n", "err line\n"])
+    #expect(buffer.isEmpty)
+    let (time, text) = Docker.splitTimestamp("2026-12-17T03:09:36.133819583Z hello world")
+    #expect(text == "hello world" && time == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+}
+
+@Test func portForwardsFollowPublishedPorts() {
+    let a = summary("a", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"], ["IP": "127.0.0.1", "PrivatePort": 81, "PublicPort": 8080, "Type": "tcp"]])
+    let b = summary("b", ports: [["IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"], ["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 53, "Type": "udp"]])
+    let stopped = summary("c", state: "exited", status: "Exited (0)", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 9000, "Type": "tcp"]])
+    #expect(PortForwards.wanted([a, b, stopped]) == ["0.0.0.0:8080": "tcp:127.0.0.1:8080", "127.0.0.1:5432": "tcp:127.0.0.1:5432"])
+    let lb = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"web"},"spec":{"type":"LoadBalancer","ports":[{"port":8081,"protocol":"TCP"},{"port":53,"protocol":"UDP"}]}}]}"#)![0])
+    let plain = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"db"},"spec":{"type":"ClusterIP","ports":[{"port":5432}]}}]}"#)![0])
+    #expect(PortForwards.wanted([lb, plain]) == ["0.0.0.0:8081": "tcp:\(VM.guestIP):8081"])
+    // NodePorts open on localhost too, a LoadBalancer's included; the name reaches the cluster IP.
+    let np = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"web","namespace":"shop"},"spec":{"type":"NodePort","clusterIP":"10.87.20.43","ports":[{"port":80,"nodePort":30080,"protocol":"TCP"}]}}]}"#)![0])
+    let lb2 = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"api"},"spec":{"type":"LoadBalancer","ports":[{"port":18090,"nodePort":30650,"protocol":"TCP"}]}}]}"#)![0])
+    #expect(PortForwards.wanted([np, lb2, plain]) == ["0.0.0.0:30080": "tcp:\(VM.guestIP):30080", "0.0.0.0:18090": "tcp:\(VM.guestIP):18090", "0.0.0.0:30650": "tcp:\(VM.guestIP):30650"])
+    #expect(np.addresses(np.ports[0]) == ["web.shop.svc.harbor.local:80", "localhost:30080"])
+    #expect(DNSServer.records([], services: [np, plain])["web.shop.svc.harbor.local"] == ["10.87.20.43"])
+    #expect(DNSServer.records([], services: [np, plain])["k8s.harbor.local"] == [VM.guestIP])
+    #expect(DNSServer.records([], services: [])["k8s.harbor.local"] == nil)
+}
+
+@Test func dnsRecordsNameContainersAndComposeServices() {
+    let r = DNSServer.records([
+        summary("Web"),
+        summary("app-db-1", labels: ["com.docker.compose.project": "app", "com.docker.compose.service": "db"], ip: "10.87.128.3"),
+        summary("k8s_pod", labels: ["io.kubernetes.pod.namespace": "default"], ip: "10.87.64.9"),
+        summary("old", state: "exited", status: "Exited (0)"),
+    ])
+    #expect(r == ["web.harbor.local": ["10.87.1.2"], "db.app.harbor.local": ["10.87.128.3"], "app-db-1.harbor.local": ["10.87.128.3"], "app-db-1.app.harbor.local": ["10.87.128.3"]])
+}
+
+@Test func kubernetesParsesPodsAndServices() {
+    let pods = Kubernetes.items(#"""
+        {"items":[
+          {"metadata":{"name":"web","namespace":"default","labels":{"app":"web"},"creationTimestamp":"2026-12-17T02:55:36Z"},
+           "spec":{"containers":[{"name":"web","image":"nginx"}],"nodeName":"harbor"},
+           "status":{"phase":"Running","podIP":"10.244.0.4","containerStatuses":[{"name":"web","ready":true,"restartCount":0,"state":{"running":{}}}]}},
+          {"metadata":{"name":"bad","namespace":"default","labels":{"app":"web"}},
+           "spec":{"containers":[{"image":"a"},{"image":"b"}]},
+           "status":{"phase":"Running","containerStatuses":[{"ready":true,"restartCount":1,"state":{}},{"ready":false,"restartCount":4,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}},
+          {"metadata":{"name":"local","namespace":"default"},"spec":{"containers":[{"image":"app:dev"}]},
+           "status":{"phase":"Pending","containerStatuses":[{"ready":false,"image":"app:dev","state":{"waiting":{"reason":"ErrImageNeverPull"}}}]}}
+        ]}
+        """#)!.map(PodRow.init)
+    #expect(pods[0].status == "Running" && pods[0].ready == "1/1" && pods[0].isHealthy && pods[0].created != nil)
+    #expect(pods[1].status == "CrashLoopBackOff" && pods[1].ready == "1/2" && pods[1].restarts == 5 && !pods[1].isHealthy)
+    #expect(pods[0].containers == [PodRow.Container(name: "web", image: "nginx", state: "running", ready: true)])
+    #expect(pods[1].containers.map(\.state) == ["Waiting", "Waiting"])  // statuses here carry no names
+
+    let svc = ServiceRow(Kubernetes.items(#"""
+        {"items":[{"metadata":{"name":"web","namespace":"default"},
+          "spec":{"type":"NodePort","clusterIP":"10.96.0.10","selector":{"app":"web"},
+                  "ports":[{"port":80,"targetPort":"http","nodePort":31193,"protocol":"TCP"}]},
+          "status":{"loadBalancer":{"ingress":[{"ip":"192.168.64.151"}]}}}]}
+        """#)![0])
+    #expect(svc.ports == [ServiceRow.Port(port: 80, target: "http", nodePort: 31193, proto: "TCP")])
+    #expect(pods.prefix(2).allSatisfy(svc.selects) && !svc.selects(pods[2]) && !svc.isSystem)
+    #expect(svc.loadBalancerIP == "192.168.64.151")
+}
+
+@Test func kubernetesLogLinesSplitTimestamps() {
+    let (t, text) = Kubernetes.parseLogLine("2026-12-17T03:09:36.133819583Z 2026/12/17 [notice] start worker")
+    #expect(text == "2026/12/17 [notice] start worker")
+    #expect(t == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+    #expect(Kubernetes.parseLogLine("Error from server: not found") == (nil, "Error from server: not found"))
+}
+
+@Test func kubernetesMergesAndRemovesKubeconfig() throws {
+    let k3s = """
+        apiVersion: v1
+        clusters:
+        - cluster:
+            certificate-authority-data: Q0E=
+            server: https://127.0.0.1:6443
+          name: default
+        contexts:
+        - context: {cluster: default, user: default}
+          name: default
+        current-context: default
+        kind: Config
+        users:
+        - name: default
+          user: {client-certificate-data: Q0VSVA==, client-key-data: S0VZ}
+        """
+    let mine = """
+        apiVersion: v1
+        clusters:
+        - cluster: {server: https://127.0.0.1:26443}
+          name: other
+        contexts:
+        - context: {cluster: other, user: other}
+          name: other
+        current-context: other
+        kind: Config
+        users:
+        - name: other
+          user: {token: abc}
+        """
+    // Merging twice replaces Harbor's entries instead of duplicating them.
+    let merged = try Kubernetes.mergeKubeconfig(existing: try Kubernetes.mergeKubeconfig(existing: mine, k3s: k3s), k3s: k3s)
+    let m = try #require(try Yams.load(yaml: merged) as? [String: Any])
+    let clusters = try #require(m["clusters"] as? [[String: Any]])
+    #expect(clusters.compactMap { $0["name"] as? String } == ["other", "harbor"])
+    #expect((clusters[1]["cluster"] as? [String: Any])?["server"] as? String == "https://10.87.0.2:6443")
+    #expect((clusters[1]["cluster"] as? [String: Any])?["certificate-authority-data"] as? String == "Q0E=")
+    #expect(m["current-context"] as? String == "harbor")
+    #expect(((m["users"] as? [[String: Any]])?.last?["user"] as? [String: Any])?["client-key-data"] as? String == "S0VZ")
+
+    let removed = try #require(try Yams.load(yaml: try Kubernetes.removeFromKubeconfig(merged)) as? [String: Any])
+    #expect((removed["contexts"] as? [[String: Any]])?.compactMap { $0["name"] as? String } == ["other"])
+    #expect(removed["current-context"] as? String == "")
+    // No kubeconfig yet: Harbor writes a whole one.
+    #expect(try Kubernetes.mergeKubeconfig(existing: "", k3s: k3s).contains("current-context: harbor"))
+}
+
+@Test func apiLoginReadsTokenAndCAThroughNoise() throws {
+    let out = """
+        Warning: some exec noise
+        eyJhbGciOiJSUzI1NiJ9.e30.sig
+        -----BEGIN CERTIFICATE-----
+        MIIBVzCB/qADAgECAhQvH7Jnu0Z4BjbD10AXjTJoEPW/GjAKBggqhkjOPQQDAjAS
+        MRAwDgYDVQQDDAd0ZXN0LWNhMB4XDTI2MTIxNzAzNTQ1OFoXDTM2MTIxNDAzNTQ1
+        OFowEjEQMA4GA1UEAwwHdGVzdC1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+        BANCsNtjVFtOnsOCQ4tdDKksaiuFGk0F9oMEJeUoJAG3Dmqc5YoclvcJaDCWGYNO
+        XC5jYWNgaHuhNOygwB4VjeGjMjAwMB0GA1UdDgQWBBQ7LK/fOuHi/e1M2UXGUa+N
+        a96oVDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIQCJ823REAwE
+        9oIzVaDeqfEIAjGDChsxlzFsAibNodi5PQIgSGoUGyIX/4xsJRI7y3hC1BOpcnpO
+        7NvTILosjxMlyjM=
+        -----END CERTIFICATE-----
+        """
+    let (token, ca) = try #require(Kubernetes.parseLogin(out))
+    #expect(token == "eyJhbGciOiJSUzI1NiJ9.e30.sig")
+    #expect(SecCertificateCopySubjectSummary(ca) as String? == "test-ca")
+    // kubectl prints the token without a newline; the certificate then starts on the same line.
+    #expect(Kubernetes.parseLogin(out.replacingOccurrences(of: "sig\n-----BEGIN", with: "sig-----BEGIN"))?.token == "eyJhbGciOiJSUzI1NiJ9.e30.sig")
+    // kubectl failed (e.g. still starting): no token, no login.
+    #expect(Kubernetes.parseLogin("error: the server could not find the requested resource") == nil)
+}
+
+@Test func logoKeysNameTheRepositoryWithoutTagOrDigest() {
+    #expect(Logos.key("nginx:alpine") == "docker.io/library/nginx")
+    #expect(Logos.key("docker.io/library/postgres:17@sha256:abc") == "docker.io/library/postgres")
+    #expect(Logos.key("grafana/grafana:latest") == "docker.io/grafana/grafana")
+    #expect(Logos.key("ghcr.io/traefik/whoami:latest") == "ghcr.io/traefik/whoami")
+    #expect(Logos.key("localhost:5000/app:1") == "localhost:5000/app")
+    #expect(Logos.key("Redis") == "docker.io/library/redis")
+    #expect(Logos.key("sha256:0123abcd") == nil)
+    #expect(Logos.key("") == nil)
+}
+
+@Test func imagePlatformsListStoredVariantsOnly() {
+    let image: [String: Any] = ["Manifests": [
+        ["Kind": "image", "Available": true, "ImageData": ["Platform": ["architecture": "amd64"]]],
+        ["Kind": "image", "Available": false, "ImageData": ["Platform": ["architecture": "arm64"]]],
+        ["Kind": "attestation", "Available": true, "ImageData": ["Platform": ["architecture": "unknown"]]],
+        ["Kind": "image", "Available": true, "ImageData": ["Platform": ["architecture": "amd64"]]],
+    ]]
+    #expect(Engine.platforms(image) == ["amd64"])
+    #expect(Platform.isEmulated("amd64") && !Platform.isEmulated("arm64"))
+}
+
+@Test func buildLogsBecomeSteps() {
+    let log = """
+    #1 [internal] load build definition from Dockerfile
+    #1 transferring dockerfile: 1.14kB done
+    #1 DONE 0.0s
+
+    #7 [builder 2/3] RUN apk add git
+    #7 CACHED
+
+    #5 [builder 1/3] FROM golang
+    #5 DONE 0.1s
+
+    #9 [builder 3/3] RUN go build ./...
+    #9 0.812 compiling
+    #9 ERROR: process "/bin/sh -c go build ./..." did not complete successfully: exit code: 1
+
+    #8 [stage-1 1/2] RUN apt-get update
+    #8 1.233 Get:1 http://deb.debian.org/debian trixie InRelease
+    #8 CANCELED
+    #8 [stage-1 1/2] RUN apt-get update
+    """
+    let steps = BuildStep.parse(log)
+    // The builder stage (first scheduled as #5) in Dockerfile order, then stage-1.
+    #expect(steps.map(\.id) == [1, 5, 7, 9, 8])
+    #expect(steps[0].isInternal && steps[0].state == .done && steps[0].seconds == 0 && steps[0].output == ["transferring dockerfile: 1.14kB done"])
+    #expect(steps[2].state == .cached && !steps[2].isInternal)
+    #expect(steps[4].state == .canceled && steps[4].output == ["Get:1 http://deb.debian.org/debian trixie InRelease"])
+    #expect(steps[3].state == .failed && steps[3].output.count == 2 && steps[3].output[0] == "compiling")
+    let row = BuildRow(["ref": "default/default/abc", "name": "kluff/backend", "status": "Completed",
+                        "created_at": "2026-12-17T16:25:02.278371594Z", "completed_at": "2026-12-17T16:27:32.854982958Z"])
+    #expect(row?.id == "abc" && row?.service == "backend" && row?.duration == 150)
+}
+
+@Test func containersOutsideHarborsNetworkGetAnAlias() {
+    let pinned = summary("kluff-web-1", labels: ["com.docker.compose.project": "kluff", "com.docker.compose.service": "web"], ip: "172.30.80.10", id: "aaa")
+    let other = summary("db", ip: "172.30.80.11", id: "bbb")
+    let inside = summary("shop", ip: "10.87.128.2", id: "ccc")
+    let map = Aliases.assign([pinned, other, inside])
+    #expect(map.count == 2 && map["ccc"] == nil)
+    #expect(map["aaa"]?.target == "172.30.80.10" && map["aaa"]!.alias.hasPrefix("10.87.") && map["aaa"]!.alias != map["bbb"]!.alias)
+    let third = Int(map["aaa"]!.alias.split(separator: ".")[2])!
+    #expect((32..<64).contains(third))
+    // The same containers keep their aliases.
+    #expect(Aliases.assign([inside, other, pinned]).mapValues(\.alias) == map.mapValues(\.alias))
+    let r = DNSServer.records([pinned, inside], aliases: map.mapValues(\.alias))
+    #expect(r["web.kluff.harbor.local"] == [map["aaa"]!.alias] && r["shop.harbor.local"] == ["10.87.128.2"])
+    #expect(Aliases.script(map).contains("--to-destination 172.30.80.10"))
+    // On an app network and an internal one (Docker cuts that one off): the name goes to the app side.
+    let api = ContainerView([
+        "Id": "ddd", "Names": ["/kluff-api-1"], "State": "running", "Created": 1_700_000_000,
+        "Labels": ["com.docker.compose.project": "kluff", "com.docker.compose.service": "api"],
+        "NetworkSettings": ["Networks": ["kluff_app": ["IPAddress": "172.30.80.3"], "kluff_data": ["IPAddress": "10.87.129.2"]]],
+    ])
+    let both = Aliases.assign([api], closed: ["kluff_data"])
+    #expect(both["ddd"]?.target == "172.30.80.3")
+    #expect(DNSServer.records([api], aliases: both.mapValues(\.alias), closed: ["kluff_data"])["api.kluff.harbor.local"] == [both["ddd"]!.alias])
+}
+
+@Test func namesServeWebPagesOnPort80AndTheirSubdomains() {
+    // web listens on 8080 only, on a network outside Harbor's range; shop on 3000 inside it.
+    var web = summary("kluff-web-1", labels: ["com.docker.compose.project": "kluff", "com.docker.compose.service": "web",
+                                              "dev.harbor.domains": "kluff.local,admin.kluff@8081,*.app.harbor.local"],
+                      ports: [["PrivatePort": 8080, "Type": "tcp"]], ip: "172.30.80.10", id: "aaa")
+    let shop = summary("shop", ports: [["PrivatePort": 3000, "Type": "tcp"]], ip: "10.87.128.2", id: "bbb")
+    #expect(web.customDomains.map(\.name) == ["kluff.harbor.local", "admin.kluff.harbor.local", "app.harbor.local"])
+    #expect(web.customDomains.map(\.port) == [nil, 8081, nil])
+
+    let alias = Aliases.assign([web, shop])
+    #expect(alias.count == 2 && alias["aaa@admin.kluff.harbor.local"]?.target == "172.30.80.10")
+    let redirects = Aliases.webRedirects([web, shop], aliases: alias, closed: [], webPorts: ["aaa": 8080, "bbb": 3000])
+    #expect(Set(redirects.map { "\($0.ip)>\($0.target):\($0.port)" }) == [
+        "\(alias["aaa"]!.alias)>172.30.80.10:8080", "10.87.128.2>10.87.128.2:3000",
+        "\(alias["aaa@admin.kluff.harbor.local"]!.alias)>172.30.80.10:8081",
+    ])
+    #expect(Aliases.script(alias, web: redirects).contains("-A HARBOR-WEB -d 10.87.128.2 -p tcp --dport 80 -j DNAT --to-destination 10.87.128.2:3000"))
+
+    let r = DNSServer.records([web, shop], aliases: alias.mapValues(\.alias))
+    #expect(r["kluff.harbor.local"] == [alias["aaa"]!.alias] && r["admin.kluff.harbor.local"] == [alias["aaa@admin.kluff.harbor.local"]!.alias])
+    // Subdomains answer as their parent; unknown names under the domain still have none.
+    #expect(DNSServer.match("tenant1.web.kluff.harbor.local", in: r) == [alias["aaa"]!.alias])
+    #expect(DNSServer.match("x.app.harbor.local", in: r) == r["app.harbor.local"])
+    #expect(DNSServer.match("nope.harbor.local", in: r) == nil && DNSServer.match("example.com", in: r) == nil)
+
+    #expect(WebPorts.pick([50051, 4456, 8080]) == 8080 && WebPorts.pick([9001, 4321]) == 4321)
+    #expect(WebPorts.labelled(summary("x", labels: ["dev.harbor.http-port": "5000"])) == 5000)
+    web.webPort = 8080
+    #expect(web.webURL == URL(string: "http://web.kluff.harbor.local"))
+    #expect(web.addresses(web.endpoints[0]) == ["https://web.kluff.harbor.local", "web.kluff.harbor.local", "web.kluff.harbor.local:8080"])
+}
+
+/// Against the running VM: HARBOR_LIVE=1 swift test --filter transfers
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE"] == "1"))
+func transfersRoundTripThroughTheMac() async throws {
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/dev/native-docker/build/scratch/transfers")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    _ = try await Transfers.run("docker volume rm -f harbor-t1 harbor-t1-copy harbor-t1-back >/dev/null; docker volume create harbor-t1 >/dev/null && docker run --rm -v harbor-t1:/v alpine:3 sh -c 'echo hello > /v/a.txt && mkdir /v/d && echo deep > /v/d/b.txt'")
+    try await Transfers.cloneVolume("harbor-t1", to: "harbor-t1-copy")
+    #expect(try await Transfers.run("docker run --rm -v harbor-t1-copy:/v alpine:3 cat /v/d/b.txt") == "deep")
+    let tgz = dir.appendingPathComponent("harbor-t1.tar.gz")
+    try await Transfers.exportVolume("harbor-t1", to: tgz)
+    #expect(FileManager.default.fileExists(atPath: tgz.path))
+    try await Transfers.importVolume(tgz, as: "harbor-t1-back")
+    #expect(try await Transfers.run("docker run --rm -v harbor-t1-back:/v alpine:3 cat /v/a.txt") == "hello")
+    let tar = dir.appendingPathComponent("alpine.tar")
+    try await Transfers.exportImage("alpine:3", to: tar)
+    #expect(((try? FileManager.default.attributesOfItem(atPath: tar.path)[.size] as? Int) ?? 0) > 1_000_000)
+    #expect(try await Transfers.importImage(tar).contains("alpine:3"))
+    await #expect(throws: Docker.Failure.self) { try await Transfers.exportImage("alpine:3", to: URL(fileURLWithPath: "/Library/x.tar")) }
+    _ = try await Transfers.run("docker volume rm harbor-t1 harbor-t1-copy harbor-t1-back >/dev/null")
+    #expect(Transfers.freeName("data", taken: ["data", "data-2"]) == "data-3")
+}
+
+@Test func httpsRoutesEveryNameToItsWebPort() {
+    let web = summary("kluff-web-1", labels: ["com.docker.compose.project": "kluff", "com.docker.compose.service": "web",
+                                              "dev.harbor.domains": "kluff,admin@8081"],
+                      ports: [["PrivatePort": 8080, "Type": "tcp"]], ip: "172.30.80.10", id: "aaa")
+    let tls = summary("proxy", ports: [["PrivatePort": 443, "Type": "tcp"], ["PrivatePort": 80, "Type": "tcp"]], ip: "10.87.128.5", id: "bbb")
+    let db = summary("db", ports: [["PrivatePort": 5432, "Type": "tcp"]], ip: "10.87.128.6", id: "ccc")
+    let ports = ["aaa": 8080, "bbb": 80]
+    let routes = HTTPS.routes([web, tls, db], closed: [], webPorts: ports)
+    #expect(routes["web.kluff.harbor.local"] == "172.30.80.10:8080" && routes["kluff.harbor.local"] == "172.30.80.10:8080")
+    #expect(routes["admin.harbor.local"] == "172.30.80.10:8081" && routes["db.harbor.local"] == nil)
+    // A container serving 443 itself keeps it; the others' names lead to nginx.
+    let alias = Aliases.assign([web, tls, db])
+    let https = Set(Aliases.httpsAddresses([web, tls, db], aliases: alias, closed: [], webPorts: ports))
+    #expect(https == [alias["aaa"]!.alias, alias["aaa@admin.harbor.local"]!.alias])
+    #expect(Aliases.script(alias, https: Array(https)).contains("--dport 443 -j DNAT --to-destination \(VM.guestIP):\(HTTPS.port)"))
+    let script = HTTPS.script(routes)
+    #expect(script.contains("DNS:web.kluff.harbor.local,DNS:*.web.kluff.harbor.local") && script.contains("nameConstraints=critical,permitted;DNS:harbor.local"))
+    #expect(script.contains("        .web.kluff.harbor.local 172.30.80.10:8080;"))
+    // Heredoc terminators must start their lines.
+    #expect(script.contains("\nCONF\n") && script.contains("\nEXT\n"))
+}
+
+/// Writes the HTTPS script for a dry run: HARBOR_DUMP=dir swift test --filter dumpHTTPSScript
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_DUMP"] != nil))
+func dumpHTTPSScript() throws {
+    let routes = ["web.kluff.harbor.local": "127.0.0.1:8080", "kluff.harbor.local": "127.0.0.1:8080"]
+    try HTTPS.script(routes).write(toFile: ProcessInfo.processInfo.environment["HARBOR_DUMP"]! + "/https.sh", atomically: true, encoding: .utf8)
+    try HTTPS.trustScript(["$IDS"]).write(toFile: ProcessInfo.processInfo.environment["HARBOR_DUMP"]! + "/trust.sh", atomically: true, encoding: .utf8)
+}
+
+@Test func fileBrowserResolvesLinksInsideTheRoot() {
+    #expect(FileBrowser.resolve("usr/lib", in: "/") == "/usr/lib")
+    #expect(FileBrowser.resolve("../share/zoneinfo/UTC", in: "/usr/lib") == "/usr/share/zoneinfo/UTC")
+    #expect(FileBrowser.resolve("/usr/bin", in: "/bin") == "/usr/bin")
+    #expect(FileBrowser.resolve("../../../..", in: "/a") == "/")
+}
+
+/// Against the running VM: HARBOR_LIVE=1 swift test --filter fileBrowserLists
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE"] == "1"))
+func fileBrowserListsAContainer() async throws {
+    let c = try #require(try await Engine.shared.containers().first { $0.name == "kluff-web-1" })
+    let top = try await FileBrowser.list(.container(c.id), "/")
+    #expect(top.contains { $0.name == "etc" && $0.isDirectory })
+    let etc = try await FileBrowser.list(.container(c.id), "/etc/nginx")
+    #expect(etc.contains { $0.name == "nginx.conf" && !$0.isDirectory && $0.size > 0 })
+    let out = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harbor-nginx.conf")
+    try await FileBrowser.export(.container(c.id), "/etc/nginx/nginx.conf", isDirectory: false, to: out)
+    #expect(try String(contentsOf: out, encoding: .utf8).contains("http"))
+    try? FileManager.default.removeItem(at: out)
+}
+
+/// Uploads into a throwaway container and volume: HARBOR_LIVE=1 swift test --filter fileBrowserUploads
+@Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_LIVE"] == "1"))
+func fileBrowserUploads() async throws {
+    let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harbor-upload.txt")
+    try "hello".write(to: file, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let id = try await Transfers.run("docker run -d alpine:3 sleep 120").trimmingCharacters(in: .whitespacesAndNewlines)
+    try await FileBrowser.upload([file], to: .container(id), "/tmp")
+    #expect(try await FileBrowser.list(.container(id), "/tmp").contains { $0.name == "harbor-upload.txt" && $0.size == 5 })
+    try await Transfers.run("docker rm -f \(id)")
+
+    try await Transfers.run("docker volume create harbor-upload-test && docker run --rm -v harbor-upload-test:/v alpine:3 ln -s /etc /v/escape")
+    let mount = try await Transfers.run("docker volume inspect -f '{{.Mountpoint}}' harbor-upload-test").trimmingCharacters(in: .whitespacesAndNewlines)
+    try await FileBrowser.upload([file], to: .volume(mountpoint: mount), "/")
+    #expect(try await FileBrowser.list(.volume(mountpoint: mount), "/").contains { $0.name == "harbor-upload.txt" })
+    await #expect(throws: (any Error).self) { try await FileBrowser.upload([file], to: .volume(mountpoint: mount), "/escape") }
+    try await Transfers.run("docker volume rm harbor-upload-test")
+}
+
+@Test func onlyThisMacCountsAsLocal() {
+    func addr(_ s: String) -> in_addr { var a = in_addr(); inet_pton(AF_INET, s, &a); return a }
+    #expect(Relay.isLocal(addr("127.0.0.1")))
+    #expect(Relay.isLocal(addr("127.5.0.1")))
+    #expect(!Relay.isLocal(addr("8.8.8.8")))
+    if let mine = Host.current().addresses.first(where: { $0.contains(".") && !$0.hasPrefix("127.") }) {
+        #expect(Relay.isLocal(addr(mine)))
+    }
+}
+
+@Test func switchingContextKeepsTheRestOfTheKubeconfig() {
+    let text = "# mine\napiVersion: v1\ncurrent-context: other\ncontexts: []\n"
+    #expect(Kubernetes.withCurrentContext("harbor", in: text) == "# mine\napiVersion: v1\ncurrent-context: harbor\ncontexts: []\n")
+    #expect(Kubernetes.withCurrentContext("a b", in: "kind: Config") == "current-context: \"a b\"\nkind: Config")
+}
+
+@Test func sshAgentFollowsTheSSHConfig() {
+    let env = ["SSH_AUTH_SOCK": "/tmp/launchd.sock", "OTHER": "/tmp/other.sock"]
+    #expect(VM.agent(sshConfig: "user abel\nport 22\n", env: env) == "/tmp/launchd.sock")
+    #expect(VM.agent(sshConfig: "identityagent /Users/a/Library/Group Containers/x/agent.sock\n", env: env) == "/Users/a/Library/Group Containers/x/agent.sock")
+    #expect(VM.agent(sshConfig: "identityagent SSH_AUTH_SOCK\n", env: env) == "/tmp/launchd.sock")
+    #expect(VM.agent(sshConfig: "identityagent $OTHER\n", env: env) == "/tmp/other.sock")
+    #expect(VM.agent(sshConfig: "identityagent none\n", env: env) == nil)
+}
+
+@Test func logosRejectsSingleColorPlaceholders() {
+    /// A 32×32 PNG, blue all over, or with a white bar across it.
+    func png(bar: Bool) -> Data {
+        let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        if bar { ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1); ctx.fill(CGRect(x: 4, y: 12, width: 24, height: 8)) }
+        let out = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+        CGImageDestinationFinalize(dest)
+        return out as Data
+    }
+    #expect(Logos.isFlat(png(bar: false)))
+    #expect(!Logos.isFlat(png(bar: true)))
+    #expect(!Logos.isFlat(Data([0x89, 0x50, 0x4E, 0x47])))  // not decodable: left to the other checks
+}
+
+@Test func vmReadsDiskUsageFromDF() {
+    let out = """
+        Filesystem           1-blocks       Used Available Use% Mounted on
+        /dev/vdb             67049664512 55679647744 7917268992  88% /data
+
+        """
+    let d = VM.parseDF(out)
+    #expect(d?.size == 67_049_664_512 && d?.used == 55_679_647_744 && d?.free == 7_917_268_992)
+    #expect(VM.parseDF("sh: df: not found") == nil)
+}

@@ -1,0 +1,150 @@
+#!/bin/sh
+# Harbor VM init (run under tini): mounts, networking (vmnet),
+# dockerd, and harbor-relay on vsock 2377, which connects the Mac to dockerd, ports and shell commands.
+# Reaps orphans as tini's child (libkrun's init execs this with no arguments).
+[ -z "$HARBOR_TINI" ] && HARBOR_TINI=1 exec /sbin/tini -s -g /usr/local/sbin/harbor-init
+[ -n "$HARBOR_DEBUG" ] && set -x
+# k3s lives on the data disk (the root is read-only); everything started from here, shell commands from the Mac
+# included, finds it by name.
+export PATH="$PATH:/var/lib/harbor/bin"
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup
+# Let containers (dockerd, kubelet) use these controllers; the root cgroup may hold processes and still delegate.
+echo "+cpuset +cpu +io +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null
+mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
+mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
+mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777 shm /dev/shm
+# x86_64 (linux/amd64) programs run through QEMU's user-mode emulator, so amd64 images run and build next to arm64
+# ones. F opens the emulator now, so it works inside every container without being in their images (it is static);
+# O and C keep setuid programs such as sudo working. Magic and mask match an x86_64 ELF executable's header.
+mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+[ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ] || printf '%s' ':qemu-x86_64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-x86_64:OCF' \
+    > /proc/sys/fs/binfmt_misc/register
+# The root (/dev/vda) is Harbor's read-only image; what persists lives on the data disk (/dev/vdb), at the same
+# paths as on the disk older Harbor versions booted from, which serves as-is (its old system files go unused).
+# A new disk is all zeros: format it. Only a first MiB read whole and found empty counts; anything else is kept.
+if dd if=/dev/vdb of=/run/vdb-head bs=65536 count=16 2>/dev/null && [ "$(wc -c < /run/vdb-head)" -eq 1048576 ] &&
+    [ -z "$(tr -d '\000' < /run/vdb-head | head -c 1)" ]; then
+    mkfs.ext4 -q -L harbor-data /dev/vdb
+fi
+rm -f /run/vdb-head
+# Repairs what an I/O error left (the Mac's disk filling up makes writes fail); a clean disk is skipped at once.
+e2fsck -p /dev/vdb; rc=$?
+[ $rc -le 1 ] || echo "harbor-init: e2fsck -p /dev/vdb exited $rc"
+mount -o relatime /dev/vdb /data || { echo "harbor-init: cannot mount the data disk"; exec sleep 2147483647; }
+# Settings grew the disk: grow the filesystem into it, online (with nothing new, it does nothing).
+resize2fs /dev/vdb >/dev/null 2>&1 || echo "harbor-init: resize2fs /dev/vdb failed"
+mkdir -p /data/var/lib /data/var/log /data/root /data/etc/rancher
+mount --bind /data/var/lib /var/lib
+mount --bind /data/var/log /var/log
+mount --bind /data/root /root
+# /etc: the image's, with this boot's changes in memory (resolv.conf and daemon.json are rewritten below), except
+# k3s's node identity and config in /etc/rancher, which persist.
+mkdir -p /run/etc/upper /run/etc/work
+mount -t overlay overlay -o lowerdir=/etc,upperdir=/run/etc/upper,workdir=/run/etc/work /etc
+mount --bind /data/etc/rancher /etc/rancher
+# Older versions kept the k3s binary on the root.
+if [ -e /data/usr/local/bin/k3s ]; then
+    mkdir -p /var/lib/harbor/bin && mv /data/usr/local/bin/k3s /var/lib/harbor/bin/k3s
+fi
+# A machine ID that persists (kubelet identifies the node by it).
+[ -s /var/lib/harbor/machine-id ] || { mkdir -p /var/lib/harbor; tr -d - < /proc/sys/kernel/random/uuid > /var/lib/harbor/machine-id; }
+cp /var/lib/harbor/machine-id /etc/machine-id
+mount --make-rshared /
+# The Mac's folders at the same paths (harbor-vm --share), for bind mounts.
+for share in Users Volumes private; do
+    mount -t virtiofs $share /$share 2>/dev/null
+done
+hostname -F /etc/hostname
+ip link set lo up
+ip link set eth0 up
+if [ -n "$HARBOR_IP" ]; then
+    # vmnet: a static address on the Mac's network; the Mac (the gateway) also answers DNS (Harbor's server).
+    # Only the first /24 is on-link here: dockerd skips address pools that overlap a route, and the Mac still sees
+    # the whole /16 as on-link and reaches the rest (containers, pods, services) through proxy ARP below.
+    ip addr add "${HARBOR_IP%/*}/24" dev eth0
+    ip route add default via "$HARBOR_GATEWAY"
+    echo "nameserver $HARBOR_GATEWAY" > /etc/resolv.conf
+    # Containers, pods and services get addresses inside this subnet (see below); answering ARP for them lets
+    # the Mac reach every one directly, with no route on the Mac.
+    sysctl -qw net.ipv4.conf.eth0.proxy_arp=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.eth0.rp_filter=0
+    NET=$(echo "$HARBOR_IP" | cut -d. -f1-2)  # e.g. 10.77 of 10.77.0.2/16
+    cat > /etc/docker/daemon.json <<JSON
+{
+  "bip": "$NET.1.1/24",
+  "default-address-pools": [{ "base": "$NET.128.0/17", "size": 24 }],
+  "host-gateway-ip": "$HARBOR_GATEWAY",
+  "allow-direct-routing": true,
+  "default-network-opts": { "bridge": { "com.docker.network.bridge.gateway_mode_ipv4": "nat-unprotected" } },
+  "features": { "buildkit": true },
+  "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+JSON
+    echo "$NET" > /run/harbor-net
+    # Every port of every container answers on its IP, as with one VM per container. User networks get this from
+    # nat-unprotected above; the default bridge ignores that option, so accept here (dockerd keeps DOCKER-USER).
+    iptables -N DOCKER-USER 2>/dev/null
+    iptables -C DOCKER-USER -i eth0 -o docker0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i eth0 -o docker0 -j ACCEPT
+fi
+sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+fstrim /data >/dev/null 2>&1
+# Free memory goes back to macOS in pieces as small as a Mac page, 16 KiB: Harbor's libkrun (vm/libkrun/patches)
+# replaces whole 2 MiB blocks with fresh memory, and gives smaller pieces back until the guest touches them again.
+# MGLRU picks the coldest pages when the cache is trimmed below.
+echo y > /sys/kernel/mm/lru_gen/enabled
+PAGE_KB=$(awk '/KernelPageSize/ { print $2; exit }' /proc/self/smaps)
+ORDER_2M=0; while [ $((PAGE_KB << ORDER_2M)) -lt 2048 ]; do ORDER_2M=$((ORDER_2M + 1)); done
+ORDER_16K=0; while [ $((PAGE_KB << ORDER_16K)) -lt 16 ]; do ORDER_16K=$((ORDER_16K + 1)); done
+echo $ORDER_16K > /sys/module/page_reporting/parameters/page_reporting_order
+# Expedited RCU grace periods: every iptables change (dockerd makes about a hundred at start) and every container
+# network teardown waits for one, 10 ms each otherwise. Idle CPUs pay nothing: no grace period, no IPI.
+echo 1 > /sys/kernel/rcu_expedited
+
+respawn() { while true; do "$@"; sleep 1; done; }
+respawn dockerd >>/var/log/dockerd.log 2>&1 &
+# The Mac reaches the VM over vsock only (macOS keeps apps off the VM's IPs without Local Network access):
+# harbor-relay connects it to dockerd, ports and shell commands (see harbor-relay.c).
+respawn /usr/local/sbin/harbor-relay 2377 >>/var/log/bridge.log 2>&1 &
+# The Mac's SSH agent, where Docker Desktop puts it: `-v /run/host-services/ssh-auth.sock:/agent.sock
+# -e SSH_AUTH_SOCK=/agent.sock`. Each connection goes to vsock port 2378 on the host, which harbor-vm connects to
+# the agent's socket (harbor-vm --vsock-connect).
+mkdir -p /run/host-services
+respawn socat UNIX-LISTEN:/run/host-services/ssh-auth.sock,fork,mode=0666,unlink-early VSOCK-CONNECT:2:2378 >>/var/log/ssh-agent.log 2>&1 &
+[ -e /var/lib/harbor/k3s.enabled ] && /usr/local/sbin/harbor-k3s start >/dev/null 2>&1 &
+# Discard freed disk blocks now and then, so the disk image on the Mac shrinks.
+respawn sh -c 'sleep 3600; fstrim /data >/dev/null 2>&1' &
+# Caches only duplicate macOS's own cache of the disk image, which serves re-reads at GB/s: every 5 seconds, reclaim
+# half of the page cache, buffers and inode cache above a floor, coldest first. The floor starts at 48 MiB. When
+# trimmed pages are read back, what is cached is in use (idle, about 120 MiB: the daemons' code and the files they
+# read at each of the app's requests, evicted and read back every few seconds otherwise): the floor rises to it, up
+# to 128 MiB, and sinks back by 1/32 every 5 seconds nothing is. While pages are being read back fast, a workload
+# uses the cache, and none is trimmed. Then compact, also whenever free memory is scattered again (a big process's
+# exit leaves a few pages in use in many 2 MiB blocks), so it forms whole blocks.
+stats() {
+    # cache (KiB), file refaults (pages), free memory outside whole 2 MiB blocks (KiB)
+    awk -v page=$PAGE_KB -v order=$ORDER_2M '/^(Cached|Buffers|SReclaimable):/ { cache += $2 } /^MemFree:/ { free = $2 }
+        /^workingset_refault_file / { refaults = $2 }
+        /zone/ { for (o = order; 5 + o <= NF; o++) big += $(5 + o) * page * 2 ^ o }
+        END { printf "%d %d %d\n", cache, refaults, free - big }' /proc/meminfo /proc/vmstat /proc/buddyinfo
+}
+trim() {
+    set -- $(stats); seen=$2 scattered=0 floor=49152
+    while sleep 5; do
+        set -- $(stats)
+        refaults=$(($2 - seen)); seen=$2
+        if [ "$refaults" -ge 256 ]; then
+            [ "$1" -gt $floor ] && floor=$1; [ $floor -gt 131072 ] && floor=131072
+        elif [ $floor -gt 49152 ]; then
+            floor=$((floor - floor / 32))
+        fi
+        if [ "$refaults" -lt 2048 ] && [ "$1" -gt $((floor + 8192)) ]; then
+            echo "$((($1 - floor) / 2))K" > /sys/fs/cgroup/memory.reclaim
+        elif [ "$3" -lt $((scattered + 65536)) ]; then
+            continue
+        fi
+        echo 1 > /proc/sys/vm/compact_memory
+        set -- $(stats); scattered=$3
+    done
+}
+respawn trim 2>/dev/null &
+wait

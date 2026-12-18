@@ -1,0 +1,299 @@
+import Foundation
+import HarborCore
+import Observation
+import SwiftUI
+
+enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
+    case containers = "Containers", volumes = "Volumes", images = "Images", builds = "Builds", networks = "Networks"
+    case pods = "Pods", services = "Services"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .containers: "shippingbox"
+        case .volumes: "externaldrive"
+        case .images: "square.stack.3d.up"
+        case .builds: "hammer"
+        case .networks: "point.3.connected.trianglepath.dotted"
+        case .pods: "cube"
+        case .services: "dot.radiowaves.left.and.right"
+        }
+    }
+}
+
+enum DetailTab: String, CaseIterable, Identifiable {
+    case info = "Info", stats = "Stats", logs = "Logs", terminal = "Terminal", files = "Files"
+    var id: String { rawValue }
+}
+
+@MainActor
+@Observable
+final class AppModel {
+    let engine = Engine.shared
+    var containers: [ContainerView] = []
+    var images: [ImageRow] = []
+    var volumes: [VolumeRow] = []
+    var networks: [NetworkRow] = []
+    /// BuildKit's build history, read while the Builds section is shown (nil until then).
+    var builds: [BuildRow]?
+    /// The Kubernetes cluster (nil when it's off), and its pods and services while the Kubernetes sections are shown.
+    var kube: Kubernetes.Status?
+    var pods: [PodRow] = []
+    var services: [ServiceRow] = []
+    var loaded = false
+
+    var section: SidebarItem? = .containers {
+        didSet { if oldValue != section { Task { await refresh() } } }
+    }
+    /// Each list's selected rows: shift-, ⌘-click or drag over rows to select several.
+    var selections: [SidebarItem: Set<String>] = [:]
+    /// A list's selected row when exactly one is selected (what its detail pane shows).
+    var selectedID: String? { get { single(.containers) } set { select(.containers, newValue) } }
+    var selectedImage: String? { get { single(.images) } set { select(.images, newValue) } }
+    var selectedVolume: String? { get { single(.volumes) } set { select(.volumes, newValue) } }
+    var selectedNetwork: String? { get { single(.networks) } set { select(.networks, newValue) } }
+    var selectedBuild: String? { get { single(.builds) } set { select(.builds, newValue) } }
+    var selectedPod: String? { get { single(.pods) } set { select(.pods, newValue) } }
+    var selectedService: String? { get { single(.services) } set { select(.services, newValue) } }
+
+    private func single(_ list: SidebarItem) -> String? {
+        let s = selections[list] ?? []
+        return s.count == 1 ? s.first : nil
+    }
+    private func select(_ list: SidebarItem, _ id: String?) { selections[list] = id.map { [$0] } ?? [] }
+
+    func selection(_ list: SidebarItem) -> Binding<Set<String>> {
+        Binding { self.selections[list] ?? [] } set: { self.selections[list] = $0 }
+    }
+
+    /// What a context-menu action on row `id` applies to: the whole selection when the row is in it, else that row.
+    func targets(_ list: SidebarItem, _ id: String) -> Set<String> {
+        let s = selections[list] ?? []
+        return s.contains(id) ? s : [id]
+    }
+
+    /// Drops deleted rows from a selection.
+    func deselect(_ list: SidebarItem, _ id: String) { selections[list]?.remove(id) }
+    var tab: DetailTab = .info
+    /// The Terminal tab opens the Debug Shell instead of `docker exec`.
+    var debugShell = false
+
+    var serviceProblem: String?
+    var daemonNote: String?
+    var error: String?
+    var busy: Set<String> = []
+
+    var selected: ContainerView? { containers.first { $0.id == selectedID } }
+    /// A Kubernetes container row in the Containers list is tagged `k8s:<namespace>/<pod>/<container>`.
+    var selectedKubePod: PodRow? {
+        guard let tag = selectedID, tag.hasPrefix("k8s:") else { return nil }
+        let parts = tag.dropFirst(4).split(separator: "/")
+        guard parts.count >= 2 else { return nil }
+        return pods.first { $0.id == "\(parts[0])/\(parts[1])" }
+    }
+    var runningCount: Int { containers.filter(\.isRunning).count }
+
+    /// Whether `ref` came from a registry; only those get a logo looked up, so names of images built here stay on this Mac.
+    func isPulled(_ ref: String, imageID: String? = nil) -> Bool {
+        let key = Logos.key(ref)
+        return images.contains { $0.pulled && ($0.id == imageID || $0.tags.contains { Logos.key($0) == key }) }
+    }
+
+    init() {
+        // HARBOR_UI=section/name/tab opens a screen directly (used for screenshots).
+        if let ui = ProcessInfo.processInfo.environment["HARBOR_UI"] {
+            openSettingsOnLaunch = ui.hasPrefix("settings")
+            let parts = ui.split(separator: "/").map(String.init)
+            section = parts.first.flatMap { SidebarItem(rawValue: $0.capitalized) } ?? .containers
+            pendingSelection = parts.count > 1 ? parts[1] : nil
+            if parts.count > 2, let t = DetailTab(rawValue: parts[2].capitalized) { tab = t }
+        }
+        // Runs for the app's lifetime, not a window's: the menu bar menu stays current with every window closed.
+        Task { await boot() }
+    }
+
+    private var pendingSelection: String?
+    var openSettingsOnLaunch = false
+
+    /// Compose projects first, then standalone containers.
+    var groups: (running: [ContainerGroup], stopped: [ContainerGroup]) {
+        var byGroup: [String: [ContainerView]] = [:]
+        var singles: [ContainerView] = []
+        for c in containers {
+            if let p = c.project { byGroup[p, default: []].append(c) } else { singles.append(c) }
+        }
+        var groups = byGroup.map { ContainerGroup(project: $0.key, containers: $0.value.sorted { $0.name < $1.name }) }
+        groups.sort { $0.title < $1.title }
+        groups += singles.sorted { $0.name < $1.name }.map { ContainerGroup(project: nil, containers: [$0]) }
+        return (groups.filter(\.anyRunning), groups.filter { !$0.anyRunning })
+    }
+
+    /// buildx keeps each builder's layer cache in a `buildx_buildkit_<builder>_state` volume.
+    static func isBuildKitCache(_ volume: String) -> Bool {
+        volume.hasPrefix("buildx_buildkit_") && volume.hasSuffix("_state")
+    }
+
+    /// What the UI shows of a container; a refresh that doesn't change this isn't a change.
+    static func signature(_ c: ContainerView) -> String {
+        [c.id, c.name, c.state, c.statusText, c.ipAddress ?? "", c.image,
+         c.portRows.joined(separator: ","), "\(c.mountRows.count)", "\(c.labels.count)", "\(c.webPort ?? 0)"]
+            .joined(separator: "|")
+    }
+
+    private func boot() async {
+        if Daemon.isSocketLive() {
+            daemonNote = "Using the harbord already serving \(Harbor.socketPath)"
+        } else {
+            // The first start installs the Linux VM (about a minute); later starts take under a second.
+            busy.insert("service")
+            Task.detached {
+                do { try await Daemon.run() } catch {
+                    await MainActor.run {
+                        self.busy.remove("service")
+                        self.error = "Harbor could not start its Linux VM: \(error)"
+                    }
+                }
+            }
+        }
+        // Docker events come in bursts (a `docker run` fires ~6); coalesce them into one container refresh.
+        let events = engine.events()
+        Task { for await _ in events { scheduleRefresh() } }
+        while true {
+            // Docker events drive refreshes; this catches what they don't (uptimes, health, pods) every 10 s, and
+            // images, volumes and networks every 30 s in the background. Polling faster keeps the VM busy.
+            await refresh(everything: Date().timeIntervalSince(lastFullRefresh) > 30)
+            try? await Task.sleep(for: .seconds(10))
+        }
+    }
+
+    private var refreshScheduled = false
+    private var lastFullRefresh = Date.distantPast
+
+    func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            refreshScheduled = false
+            await refresh()
+        }
+    }
+
+    /// Reads what the UI shows. The engine also serves docker requests, so the app reads only what's on screen:
+    /// containers always, and the visible resource section (all of them when `everything`).
+    func refresh(everything: Bool = false) async {
+        serviceProblem = await engine.serviceProblem()
+        guard serviceProblem == nil else { return }
+        busy.remove("service")
+        let all = everything || !loaded
+        if all { lastFullRefresh = Date() }
+        // Assign only real changes, without animation: replacing equal data made the list replay
+        // its row-reload slide on every refresh.
+        var quiet = Transaction()
+        quiet.disablesAnimations = true
+        // buildx's BuildKit builders are plumbing, and Kubernetes' containers show as pods (and its system ones in
+        // the Kubernetes group): docker ps lists them, the app's container list doesn't.
+        let web = Harbor.readWebPorts()
+        let c = try? await engine.containers().filter { !$0.name.hasPrefix("buildx_buildkit_") && !$0.isKubernetes && $0.labels["dev.harbor.debug"] == nil }
+            .map { c in var c = c; c.webPort = web[c.id]; return c }
+        let i = all || section == .images ? try? await engine.imageRows() : nil
+        let v = all || section == .volumes ? try? await engine.volumeRows().filter { !Self.isBuildKitCache($0.name) } : nil
+        let n = all || section == .networks ? try? await engine.networkRows() : nil
+        // Read with the CLI in the VM (a process per read), so only while it's on screen.
+        let b = section == .builds ? await Builds.list() : nil
+        // The Containers screen shows Kubernetes' containers too.
+        let showingKube = section == .pods || section == .services || section == .containers
+        let k = all || showingKube ? await Kubernetes.status() : kube
+        let running = k?.isRunning == true && showingKube && !busy.contains("kubernetes")
+        let p = running ? await Kubernetes.pods() : nil
+        let s = running ? await Kubernetes.services() : nil
+        withTransaction(quiet) {
+            if let c, c.map(Self.signature) != containers.map(Self.signature) { containers = c }
+            if let i, i != images { images = i }
+            if let v, v != volumes { volumes = v }
+            if let n, n != networks { networks = n }
+            if let b, b != builds { builds = b }
+            if k != kube { kube = k }
+            if k?.isRunning != true, !pods.isEmpty || !services.isEmpty { pods = []; services = [] }
+            if let p, p != pods { pods = p }
+            if let s, s != services { services = s }
+        }
+        loaded = true
+        if let want = pendingSelection {
+            pendingSelection = nil
+            switch section {
+            case .images: selectedImage = images.first { $0.tags.contains(want) || $0.name == want }?.id
+            case .volumes: selectedVolume = want
+            case .networks: selectedNetwork = want
+            case .builds: selectedBuild = builds?.first { $0.id == want || $0.service == want }?.id
+            case .pods: selectedPod = pods.first { $0.name == want }?.id
+            case .services: selectedService = services.first { $0.name == want }?.id
+            default: selectedID = containers.first { $0.name == want }?.id
+            }
+        }
+    }
+
+    /// Runs an action, shows its error, then refreshes.
+    func act(_ key: String, _ work: @escaping @Sendable () async throws -> Void) {
+        busy.insert(key)
+        Task {
+            do { try await work() } catch { self.error = String(describing: error) }
+            busy.remove(key)
+            await refresh(everything: true)
+        }
+    }
+
+    func start(_ c: ContainerView) { act(c.id) { [engine] in try await engine.start(c.id) } }
+    func stop(_ c: ContainerView) { act(c.id) { [engine] in try await engine.stop(c.id) } }
+    func restart(_ c: ContainerView) { act(c.id) { [engine] in try await engine.restart(c.id, timeout: nil) } }
+    func remove(_ c: ContainerView) {
+        deselect(.containers, c.id)
+        act(c.id) { [engine] in try await engine.remove(c.id, force: true) }
+    }
+
+    func stopAll(_ g: ContainerGroup) { for c in g.containers where c.isRunning { stop(c) } }
+    func startAll(_ g: ContainerGroup) { for c in g.containers where !c.isRunning { start(c) } }
+    func removeAll(_ g: ContainerGroup) { for c in g.containers { remove(c) } }
+
+    /// Starts the cluster (creating it the first time) or stops it, keeping its workloads.
+    func setKubernetes(_ on: Bool) {
+        act("kubernetes") { if on { try await Kubernetes.enable() } else { try await Kubernetes.stop() } }
+    }
+
+    /// Deletes the cluster and starts a fresh one.
+    func resetKubernetes() {
+        act("kubernetes") {
+            try await Kubernetes.delete()
+            try await Kubernetes.enable()
+        }
+    }
+
+    func deletePod(_ p: PodRow) {
+        deselect(.pods, p.id)
+        act(p.id) { try await Kubernetes.deletePod(p) }
+    }
+
+    func startService() {
+        act("service") { try await VM.start() }
+    }
+
+    /// Restarts the Linux VM, applying the CPU and memory settings.
+    func restartVM() {
+        act("service") {
+            await VM.stop()
+            try await VM.start()
+        }
+    }
+}
+
+struct ContainerGroup: Identifiable {
+    let project: String?
+    let containers: [ContainerView]
+    var id: String { project.map { "group:\($0)" } ?? containers[0].id }
+    var title: String { project ?? containers[0].name }
+    var anyRunning: Bool { containers.contains { $0.isRunning } }
+}
+
+struct HarborUIError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
+}

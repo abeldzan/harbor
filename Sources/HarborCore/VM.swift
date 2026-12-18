@@ -1,0 +1,355 @@
+import Foundation
+
+/// Harbor's Linux machine: one libkrun microVM (harbor-vm) running dockerd and, when enabled, k3s. It has its own
+/// vmnet network: the Mac is 10.87.0.1, the VM 10.87.0.2, and containers, pods and services get addresses in the
+/// same /16, so the Mac reaches each one directly. Memory the guest frees goes back to macOS (free page reporting).
+/// The VM outlives the app (its containers keep running); the app finds it again by its control socket.
+public enum VM {
+    public static let hostIP = "10.87.0.1", guestIP = "10.87.0.2", prefix = 16
+
+    public static var dir: URL { Harbor.root.appendingPathComponent("vm") }
+    public static var disk: URL { dir.appendingPathComponent("disk.img") }
+    static var kernel: URL { dir.appendingPathComponent("kernel") }
+    /// harbor-relay in the guest: dockerd's socket, TCP ports and shell commands, for the Mac (see Relay).
+    static let relaySocket = dir.appendingPathComponent("relay.sock").path
+    static var pidFile: URL { dir.appendingPathComponent("vm.pid") }
+    public static var log: URL { dir.appendingPathComponent("vm.log") }
+
+    /// Gives space freed in the VM back to the Mac now (the guest also trims at boot and hourly).
+    public static func trim() async { _ = try? await run("fstrim /data", timeout: 300) }
+
+    public struct Failure: Error, CustomStringConvertible {
+        public let description: String
+        init(_ d: String) { description = d }
+    }
+
+    /// The VM's size; it takes memory from the Mac only as the guest uses it, and gives back what it frees. But each GiB
+    /// of the ceiling costs about 16 MB however little is used (the guest kernel's page descriptors), so by default it's
+    /// half the Mac's memory, at most 10 GiB (Settings can raise it).
+    public static var cpus: Int { UserDefaults.standard.object(forKey: "vm.cpus") as? Int ?? ProcessInfo.processInfo.activeProcessorCount }
+    public static var memoryMiB: Int {
+        UserDefaults.standard.object(forKey: "vm.memoryMiB") as? Int ?? Int(min(ProcessInfo.processInfo.physicalMemory / 2, 10 << 30) >> 20)
+    }
+
+    /// The data disk's size. Settings can grow it, never shrink it (an ext4 filesystem in use only grows): the file
+    /// grows when the VM next boots, and the guest grows its filesystem to match.
+    public static var diskGiB: Int { max(UserDefaults.standard.object(forKey: "vm.diskGiB") as? Int ?? 64, diskFileGiB) }
+    /// The disk file's size now (sparse: what it takes on the Mac is what the guest has written).
+    public static var diskFileGiB: Int { ((try? FileManager.default.attributesOfItem(atPath: disk.path)[.size] as? Int) ?? 0) >> 30 }
+
+    /// The data disk's filesystem in bytes, from df in the guest; nil while the VM is down.
+    public static func diskUsage() async -> (size: Int, used: Int, free: Int)? {
+        guard let out = try? await run("df -B1 /data", timeout: 10) else { return nil }
+        return parseDF(out)
+    }
+
+    /// The numbers in `df -B1`'s last line: size, used, available (less than size minus used: ext4 keeps some back).
+    static func parseDF(_ out: String) -> (size: Int, used: Int, free: Int)? {
+        let f = out.split(separator: "\n").last?.split(whereSeparator: \.isWhitespace) ?? []
+        guard f.count >= 4, let size = Int(f[1]), let used = Int(f[2]), let free = Int(f[3]) else { return nil }
+        return (size, used, free)
+    }
+
+    /// dockerd answers.
+    public static func isUp() async -> Bool {
+        guard let base = Docker.base else { return false }
+        let req = URLRequest(url: base.appendingPathComponent("_ping"), timeoutInterval: 1)
+        guard let (_, resp) = try? await quickSession.data(for: req) else { return false }
+        return (resp as? HTTPURLResponse)?.statusCode == 200
+    }
+
+    private static let quickSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 1
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+
+    /// harbor-vm's pid while it runs.
+    static func runningPID() -> pid_t? {
+        guard let s = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+            kill(pid, 0) == 0
+        else { return nil }
+        return pid
+    }
+
+    private static let starting = StartGate()
+
+    /// Boots the VM if it isn't running (installing it on first use) and waits for dockerd. Safe to call repeatedly.
+    public static func start() async throws {
+        if await isUp() { return }
+        try await starting.run {
+            if await isUp() { return }
+            if runningPID() == nil {
+                try install()
+                try launch()
+            }
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline {
+                if await isUp() { return }
+                if runningPID() == nil { throw Failure("The Linux VM exited: \(tail(of: log))") }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw Failure("Docker did not start in the Linux VM: \(tail(of: log))")
+        }
+    }
+
+    /// Powers the guest off (dockerd stops its containers first) and waits for harbor-vm to exit.
+    public static func stop() async {
+        guard let pid = runningPID() else { return }
+        // dockerd stops its containers on TERM; those with a restart policy come back on the next boot.
+        _ = try? await run("kill -TERM $(pidof dockerd) 2>/dev/null; for i in $(seq 1 200); do pidof dockerd >/dev/null || break; sleep 0.1; done; sync; poweroff -f", timeout: 30)
+        for _ in 0..<50 where kill(pid, 0) == 0 { try? await Task.sleep(for: .milliseconds(100)) }
+        if kill(pid, 0) == 0 { kill(pid, SIGTERM) }
+    }
+
+    // MARK: Install
+
+    /// The guest's read-only root (erofs: Alpine with Docker and Harbor's guest programs, see vm/rootfs.sh).
+    static var rootImage: URL { dir.appendingPathComponent("root.erofs") }
+
+    /// Puts the kernel and the root image the app ships into ~/.harbor/vm (the VM can't use them from the bundle:
+    /// vmnet and macOS's privacy rules refuse files in folders like Desktop, where a source checkout often lives),
+    /// and creates the data disk the first time. Nothing is downloaded.
+    static func install() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let res = resources else {
+            throw Failure("The Linux VM's kernel and root image are missing from the app (just kernel rootfs builds them).")
+        }
+        try copyIfChanged(res.appendingPathComponent("kernel"), to: kernel)
+        try copyIfChanged(res.appendingPathComponent("root.erofs"), to: rootImage)
+        // Sparse: takes space on the Mac only as the guest writes, and fstrim in the guest gives it back. The guest
+        // formats it on first boot. An older version's disk (it was the root then) keeps serving: see harbor-init.
+        if !fm.fileExists(atPath: disk.path), !fm.createFile(atPath: disk.path, contents: nil) {
+            throw Failure("Could not create \(disk.path)")
+        }
+        // New, or made bigger in Settings (diskGiB is never below the file's size, so this only grows it).
+        if diskFileGiB < diskGiB, truncate(disk.path, off_t(diskGiB) << 30) != 0 {
+            throw Failure("Could not resize \(disk.path) to \(diskGiB) GB")
+        }
+        // What older versions installed from.
+        for old in ["installer", "installed", "scripts.sha256"] { try? fm.removeItem(at: dir.appendingPathComponent(old)) }
+    }
+
+    /// Copies by size and date (a clone on APFS, so it costs nothing), through a rename: a running VM keeps the
+    /// file it booted, and the new one takes effect at the next boot.
+    static func copyIfChanged(_ source: URL, to dest: URL) throws {
+        let fm = FileManager.default
+        let a = try fm.attributesOfItem(atPath: source.path)
+        let b = try? fm.attributesOfItem(atPath: dest.path)
+        if let b, a[.size] as? Int == b[.size] as? Int, a[.modificationDate] as? Date == b[.modificationDate] as? Date { return }
+        let part = dest.appendingPathExtension("part")
+        try? fm.removeItem(at: part)
+        try fm.copyItem(at: source, to: part)
+        _ = try fm.replaceItemAt(dest, withItemAt: part)
+    }
+
+    /// Resources/vm in the app bundle (bundle.sh), else build/vm in the source tree (swift run).
+    static var resources: URL? {
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("vm")
+        if let bundled, FileManager.default.fileExists(atPath: bundled.appendingPathComponent("root.erofs").path) { return bundled }
+        let built = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../build/vm").standardized
+        return FileManager.default.fileExists(atPath: built.appendingPathComponent("root.erofs").path) ? built : nil
+    }
+
+    // MARK: Launch
+
+    /// harbor-vm, copied to ~/.harbor/bin: vmnet refuses binaries in folders macOS protects (Desktop, Documents…),
+    /// which is where a source checkout often lives.
+    static func binary() throws -> URL {
+        let names = [Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("harbor-vm")].compactMap { $0 }
+        guard let source = names.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw Failure("harbor-vm is missing next to \(Bundle.main.executablePath ?? "Harbor").")
+        }
+        let bin = Harbor.root.appendingPathComponent("bin")
+        let copy = bin.appendingPathComponent("harbor-vm")
+        let fm = FileManager.default
+        if !fm.contentsEqual(atPath: source.path, andPath: copy.path) {
+            try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+            try? fm.removeItem(at: copy)
+            try fm.copyItem(at: source, to: copy)
+            // A development build isn't signed with the hypervisor and vmnet entitlements that app bundling adds.
+            if !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", copy.path]).contains("com.apple.security.hypervisor"),
+                let ent = [
+                    Bundle.main.resourceURL?.appendingPathComponent("harbor-vm.entitlements"),
+                    URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources/harbor-vm.entitlements").standardized,
+                ].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) })
+            {
+                Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.vm", "--entitlements", ent.path, copy.path])
+            }
+        }
+        // Harbor's libkrun, which harbor-vm loads from next to itself: in the app, else build/lib (`just libkrun`).
+        let libkrun = [
+            source.deletingLastPathComponent().appendingPathComponent(libkrunName),
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../build/lib/\(libkrunName)").standardized,
+        ].first(where: { fm.fileExists(atPath: $0.path) })
+        guard let libkrun else { throw Failure("\(libkrunName) is missing next to harbor-vm: run `just libkrun`.") }
+        // And its libkrun hooks (see Sources/HarborVMHooks), inserted at launch.
+        for lib in [libkrun, source.deletingLastPathComponent().appendingPathComponent(hooksName)] {
+            let libCopy = bin.appendingPathComponent(lib.lastPathComponent)
+            if fm.fileExists(atPath: lib.path), !fm.contentsEqual(atPath: lib.path, andPath: libCopy.path) {
+                try? fm.removeItem(at: libCopy)
+                try fm.copyItem(at: lib, to: libCopy)
+            }
+        }
+        return copy
+    }
+
+    static let hooksName = "libHarborVMHooks.dylib"
+    static let libkrunName = "libkrun.1.dylib"
+
+    /// harbor-vm's environment: its libkrun hooks.
+    static var environment: [String: String] {
+        let hooks = Harbor.root.appendingPathComponent("bin").appendingPathComponent(hooksName).path
+        return FileManager.default.fileExists(atPath: hooks) ? ["DYLD_INSERT_LIBRARIES": hooks] : [:]
+    }
+
+    /// Mac folders the VM mounts at the same paths, so `docker run -v ~/src:/src` works as on the Mac (the tag is
+    /// the guest mount point's name; harbor-init mounts each).
+    static let shares = [("Users", "/Users"), ("Volumes", "/Volumes"), ("private", "/private")]
+        .filter { FileManager.default.fileExists(atPath: $0.1) }.map { (tag: $0.0, path: $0.1) }
+
+    /// The Mac's SSH agent, as ssh itself would pick it for github.com (cloning is what containers mostly need it
+    /// for): an IdentityAgent from ~/.ssh/config, such as 1Password's or Secretive's, else SSH_AUTH_SOCK. Read when
+    /// the VM starts.
+    static var sshAgent: String? {
+        let env = ProcessInfo.processInfo.environment
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        p.arguments = ["-G", "github.com"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        let config = (try? p.run()).map { String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) } ?? ""
+        p.waitUntilExit()
+        return agent(sshConfig: config, env: env).flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+    }
+
+    /// The agent socket in `ssh -G` output: a path, "none", or the name of an environment variable holding the path.
+    static func agent(sshConfig: String, env: [String: String]) -> String? {
+        let line = sshConfig.split(separator: "\n").first { $0.lowercased().hasPrefix("identityagent ") }
+        guard let value = line.map({ String($0.dropFirst("identityagent ".count)) }) else { return env["SSH_AUTH_SOCK"] }
+        if value == "none" { return nil }
+        if value.hasPrefix("/") { return value }
+        return env[value.hasPrefix("$") ? String(value.dropFirst()) : value]
+    }
+
+    static func launch() throws {
+        try? FileManager.default.removeItem(atPath: relaySocket)
+        var args = [
+            "--cpus", "\(cpus)", "--memory", "\(memoryMiB)", "--kernel", kernel.path, "--root", rootImage.path, "--disk", disk.path,
+            "--vmnet", "\(hostIP)/\(prefix)", "--vsock", "2377:\(relaySocket)",
+        ]
+        if let agent = sshAgent { args += ["--vsock-connect", "2378:\(agent)"] }
+        args += shares.flatMap { ["--share", "\($0.tag):\($0.path)"] }
+        args += ["--", "/usr/local/sbin/harbor-init"]
+        let pid = try spawnDetached(try binary().path, args, log: log.path, env: environment.map { "\($0.key)=\($0.value)" })
+        try "\(pid)\n".write(to: pidFile, atomically: true, encoding: .utf8)
+        trace("vm: started (pid \(pid), \(cpus) CPUs, up to \(memoryMiB) MiB)")
+    }
+
+    static func spawnDetached(_ path: String, _ args: [String], log: String, env: [String]) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        // CLOEXEC_DEFAULT: the VM inherits only stdin/out/err, not the caller's DNS and relay sockets.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        posix_spawn_file_actions_adddup2(&actions, 1, 2)
+        let argv = ([path] + args).map { strdup($0) } + [nil]
+        let envp = (env + ["PATH=/usr/bin:/bin"]).map { strdup($0) } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &actions, &attr, argv, envp)
+        guard rc == 0 else { throw Failure("Could not start harbor-vm: \(String(cString: strerror(rc)))") }
+        return pid
+    }
+
+    static func tail(of url: URL) -> String {
+        let s = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        return s.split(separator: "\n").suffix(5).joined(separator: "\n")
+    }
+
+    // MARK: Control channel
+
+    /// Runs a shell command in the VM (as root) and returns its output (stdout and stderr).
+    @discardableResult
+    public static func run(_ command: String, timeout: TimeInterval = 120) async throws -> String {
+        var out = Data()
+        for try await chunk in stream(command, timeout: timeout) { out.append(chunk) }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// A command's output as it's written; cancelling the stream ends the command.
+    public static func stream(_ command: String, timeout: TimeInterval = .infinity) -> AsyncThrowingStream<Data, Error> {
+        AsyncThrowingStream { cont in
+            // One line per connection: a multi-line script goes base64-encoded.
+            let script = command.contains("\n") ? "echo \(Data(command.utf8).base64EncodedString()) | base64 -d | sh" : command
+            guard let fd = Relay.open("sh:" + script) else {
+                return cont.finish(throwing: Failure("The Linux VM is not running."))
+            }
+            var none = [UInt8](repeating: 0, count: 4)
+            _ = Relay.sendFrame(fd, &none, 0)  // no input
+            let closed = ManagedAtomicFlag()
+            let thread = Thread {
+                let deadline = Date().addingTimeInterval(timeout)
+                var buf = [UInt8](repeating: 0, count: 65536)
+                while !closed.isSet {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 250) == 0 {
+                        if Date() > deadline { cont.finish(throwing: Failure("Timed out: \(command.prefix(60))")); break }
+                        continue
+                    }
+                    let n = Relay.readFrame(fd, &buf)
+                    if n <= 0 { cont.finish(); break }
+                    cont.yield(Data(buf[0..<n]))
+                }
+                if closed.set() { close(fd) }
+            }
+            cont.onTermination = { _ in
+                if closed.set() { close(fd) }
+            }
+            thread.start()
+        }
+    }
+
+    static func connectUnix(_ fd: Int32, _ path: String) -> Bool {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) }) }
+        return withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        } == 0
+    }
+
+    /// Quotes a word for the guest's shell.
+    public static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+}
+
+/// Set once; `set()` returns true only for the first caller.
+final class ManagedAtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() -> Bool { lock.withLock { defer { value = true }; return !value } }
+}
+
+/// Runs one start at a time; callers that arrive meanwhile wait for it.
+actor StartGate {
+    private var current: Task<Void, Error>?
+    func run(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        if let current { return try await current.value }
+        let t = Task { try await work() }
+        current = t
+        defer { current = nil }
+        try await t.value
+    }
+}

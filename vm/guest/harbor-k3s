@@ -1,0 +1,44 @@
+#!/bin/sh
+# harbor-k3s install|start|stop|reset|status: Kubernetes (k3s) in the Harbor VM, using Docker for containers and images.
+VERSION=v1.31.4+k3s1
+BIN=/var/lib/harbor/bin/k3s  # on the data disk: the root is read-only
+case "$1" in
+install)
+    [ -x $BIN ] && exit 0
+    mkdir -p "${BIN%/*}"
+    wget -q -O $BIN.part "https://github.com/k3s-io/k3s/releases/download/$(echo $VERSION | sed 's/+/%2B/')/k3s-arm64" &&
+        chmod +x $BIN.part && mv $BIN.part $BIN ;;
+start)
+    "$0" install || { echo "k3s download failed"; exit 1; }
+    touch /var/lib/harbor/k3s.enabled
+    pgrep -f "k3s server" >/dev/null && exit 0
+    # Pods and services get addresses inside the Mac's network (harbor-init answers ARP for them), so the Mac
+    # reaches pod and service IPs directly.
+    NETFLAGS=""
+    if [ -s /run/harbor-net ]; then
+        NET=$(cat /run/harbor-net); IP=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+        NETFLAGS="--node-ip=$IP --flannel-iface=eth0 --cluster-cidr=$NET.64.0/18 --service-cidr=$NET.16.0/20 --cluster-dns=$NET.16.10 --tls-san=$IP"
+        ip link show harbor-svc >/dev/null 2>&1 || { ip link add harbor-svc type bridge; ip link set harbor-svc up; ip route add $NET.16.0/20 dev harbor-svc; }
+    fi
+    # Idle cost matters on a laptop: metrics-server (kubectl top) polls every pod's stats through Docker every 15 s,
+    # and there is no cloud for the cloud controller nor bundled charts for the Helm controller.
+    setsid $BIN server --docker --disable=traefik,metrics-server --disable-cloud-controller --disable-helm-controller \
+        --tls-san=127.0.0.1 --node-name=harbor $NETFLAGS \
+        --write-kubeconfig-mode=600 >>/var/log/k3s.log 2>&1 &
+    ;;
+stop)
+    rm -f /var/lib/harbor/k3s.enabled
+    pkill -f "k3s server"
+    # Pods' containers run in Docker and outlive k3s; stop them (they come back when k3s starts).
+    docker ps -q --filter label=io.kubernetes.pod.namespace | xargs -r docker stop -t 10 >/dev/null
+    ;;
+reset)
+    "$0" stop
+    docker ps -aq --filter label=io.kubernetes.pod.namespace | xargs -r docker rm -f >/dev/null
+    awk '$2 ~ "^/var/lib/kubelet" {print $2}' /proc/mounts | sort -r | xargs -r umount
+    rm -rf /var/lib/rancher/k3s /etc/rancher/k3s /var/lib/kubelet /var/lib/cni /run/flannel
+    ;;
+status)
+    pgrep -f "k3s server" >/dev/null && echo running || { [ -e /var/lib/harbor/k3s.enabled ] && echo starting || echo stopped; } ;;
+*) echo "usage: harbor-k3s install|start|stop|reset|status"; exit 2 ;;
+esac

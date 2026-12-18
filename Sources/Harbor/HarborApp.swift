@@ -1,0 +1,186 @@
+import AppKit
+import HarborCore
+import SwiftUI
+
+@main
+struct HarborApp: App {
+    @State private var model = AppModel()
+    @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
+
+    init() {
+        // Running as a bare SwiftPM binary still gets a Dock icon and focus.
+        NSApplication.shared.setActivationPolicy(.regular)
+        signal(SIGPIPE, SIG_IGN)
+    }
+
+    var body: some Scene {
+        WindowGroup("Harbor", id: "main") {
+            RootView()
+                .environment(model)
+                .frame(minWidth: 1020, minHeight: 640)
+        }
+        .defaultSize(width: 1280, height: 800)
+        .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(before: .windowList) { OpenActivity() }
+        }
+
+        WindowGroup("Logs", id: "project-logs", for: String.self) { $project in
+            if let project { ProjectLogsView(project: project).environment(model).frame(minWidth: 640, minHeight: 300) }
+        }
+        .defaultSize(width: 980, height: 600)
+
+        Window("Activity", id: "activity") {
+            ActivityView().frame(minWidth: 640, minHeight: 300)
+        }
+        .defaultSize(width: 980, height: 480)
+
+        Settings {
+            SettingsView().environment(model)
+        }
+
+        MenuBarExtra("Harbor", systemImage: "shippingbox.fill", isInserted: $showMenuBarExtra) {
+            HarborMenu().environment(model)
+        }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            List(selection: $model.section) {
+                Section("Docker") {
+                    ForEach([SidebarItem.containers, .volumes, .images, .builds, .networks]) { i in
+                        Label(i.rawValue, systemImage: i.symbol).tag(i)
+                    }
+                }
+                Section("Kubernetes") {
+                    ForEach([SidebarItem.pods, .services]) { i in
+                        Label(i.rawValue, systemImage: i.symbol).tag(i)
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
+            .safeAreaInset(edge: .bottom, spacing: 0) { StatusFooter() }
+        } content: {
+            Group {
+                switch model.section ?? .containers {
+                case .containers: ContainersList()
+                case .volumes: VolumesList()
+                case .images: ImagesList()
+                case .builds: BuildsList()
+                case .networks: NetworksList()
+                case .pods: PodsList()
+                case .services: ServicesList()
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 520)
+            // Esc clears the selection, as in Finder.
+            .onExitCommand { model.selections[model.section ?? .containers] = [] }
+        } detail: {
+            detail
+                // A detail column with no toolbar items of its own takes the list's (search, filter) to the window's trailing edge.
+                .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }.sharedBackgroundVisibility(.hidden) }
+        }
+        .task {
+            if model.openSettingsOnLaunch { openSettings() }
+            // HARBOR_UI=activity or logs/<project> (screenshots).
+            let ui = ProcessInfo.processInfo.environment["HARBOR_UI"] ?? ""
+            if ui == "activity" { openWindow(id: "activity") }
+            if ui.hasPrefix("logs/") { openWindow(id: "project-logs", value: String(ui.dropFirst(5))) }
+        }
+        .alert("Harbor", isPresented: .init(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            Button("OK") { model.error = nil }
+        } message: {
+            Text(model.error ?? "")
+        }
+    }
+
+    @ViewBuilder var detail: some View {
+        let section = model.section ?? .containers
+        let count = model.selections[section]?.count ?? 0
+        if count > 1 {
+            Text("\(count) \(section.rawValue) Selected")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            single(section)
+        }
+    }
+
+    @ViewBuilder func single(_ section: SidebarItem) -> some View {
+        switch section {
+        case .containers:
+            if let c = model.selected {
+                ContainerDetail(container: c).id(c.id)
+            } else if let p = model.selectedKubePod {
+                PodDetail(pod: p).id(p.id)
+            } else {
+                NoSelection(noun: "container")
+            }
+        case .images:
+            if let i = model.images.first(where: { $0.id == model.selectedImage }) { ImageDetail(image: i) } else { NoSelection(noun: "image") }
+        case .volumes:
+            if let v = model.volumes.first(where: { $0.name == model.selectedVolume }) { VolumeDetail(volume: v) } else { NoSelection(noun: "volume") }
+        case .builds:
+            if let b = model.builds?.first(where: { $0.id == model.selectedBuild }) { BuildDetail(build: b) } else { NoSelection(noun: "build") }
+        case .networks:
+            if let n = model.networks.first(where: { $0.name == model.selectedNetwork }) { NetworkDetail(network: n) } else { NoSelection(noun: "network") }
+        case .pods:
+            if let id = model.selectedPod, let p = model.pods.first(where: { $0.id == id }) { PodDetail(pod: p) } else { NoSelection(noun: "pod") }
+        case .services:
+            if let id = model.selectedService, let s = model.services.first(where: { $0.id == id }) { ServiceDetail(service: s) } else { NoSelection(noun: "service") }
+        }
+    }
+}
+
+struct NoSelection: View {
+    let noun: String
+    var body: some View {
+        Text("No \(noun.capitalized) Selected")
+            .font(.title2)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Shown at the bottom of the sidebar only while the Linux VM starts or when it's down.
+struct StatusFooter: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.busy.contains("service") {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Starting Linux VM…").font(.callout).lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        } else if model.serviceProblem != nil {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Linux VM stopped").font(.callout).lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Start") { model.startService() }.controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+    }
+}
+
+/// Window ▸ Activity (⌥⌘A): every running container's CPU, memory and network in one table.
+struct OpenActivity: View {
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Button("Activity") { openWindow(id: "activity") }.keyboardShortcut("a", modifiers: [.command, .option])
+    }
+}

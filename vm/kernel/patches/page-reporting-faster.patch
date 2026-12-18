@@ -1,0 +1,21 @@
+--- a/mm/page_reporting.c	2026-12-17 10:29:19
++++ b/mm/page_reporting.c	2026-12-17 10:29:20
+@@ -47,7 +47,8 @@
+  */
+ EXPORT_SYMBOL_GPL(page_reporting_order);
+ 
+-#define PAGE_REPORTING_DELAY	(2 * HZ)
++/* Harbor: memory a guest frees goes back to the Mac within a second, not over tens of seconds. */
++#define PAGE_REPORTING_DELAY	(HZ / 4)
+ static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
+ 
+ enum {
+@@ -178,7 +179,7 @@
+ 	 * The division here should be cheap since PAGE_REPORTING_CAPACITY
+ 	 * should always be a power of 2.
+ 	 */
+-	budget = DIV_ROUND_UP(area->nr_free, PAGE_REPORTING_CAPACITY * 16);
++	budget = DIV_ROUND_UP(area->nr_free, PAGE_REPORTING_CAPACITY * 4);
+ 
+ 	/* loop through free list adding unreported pages to sg list */
+ 	list_for_each_entry_safe(page, next, list, lru) {
