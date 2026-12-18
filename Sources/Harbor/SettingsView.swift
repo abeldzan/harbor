@@ -155,6 +155,21 @@ private struct GeneralSettings: View {
                 Text("Harbor serves Docker, container names and ports while it's open, so they're ready as soon as you log in. With the window closed, the menu bar menu keeps containers a click away.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if dockerDesktop {
+                Section {
+                    LabeledContent("Docker Desktop") {
+                        if let importing {
+                            HStack(spacing: 6) { ProgressView().controlSize(.small); Text(importing).foregroundStyle(.secondary) }
+                        } else {
+                            Button("Import Images and Volumes") { importFromDockerDesktop() }
+                        }
+                    }
+                    if !imported.isEmpty { Text(imported).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                } footer: {
+                    Text("Copies Docker Desktop's images, and the volumes Harbor doesn't have, while Docker Desktop is running. Containers aren't copied: docker compose up recreates them.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Toggle("Ports reachable from other devices", isOn: $exposeToNetwork)
             } footer: {
@@ -164,6 +179,7 @@ private struct GeneralSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .task { dockerDesktop = await Task.detached { DockerDesktop.isRunning }.value }
         .onAppear {
             current = DockerContext.current
             cli = Daemon.cliInstalled
@@ -172,8 +188,23 @@ private struct GeneralSettings: View {
     }
 
     @State private var login = SMAppService.mainApp.status
+    @State private var dockerDesktop = false
+    @State private var importing: String?
+    @State private var imported = ""
     @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
     @AppStorage("ports.exposeToNetwork") private var exposeToNetwork = true
+
+    func importFromDockerDesktop() {
+        importing = "Starting…"
+        Task {
+            do {
+                imported = try await DockerDesktop.importAll { line in Task { @MainActor in importing = line } }
+            } catch {
+                imported = "Import stopped: \(error)"
+            }
+            importing = nil
+        }
+    }
 
     func setLogin(_ on: Bool) {
         do {

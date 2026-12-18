@@ -12,6 +12,7 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
   the Mac reach file watchers in containers (inotify), so hot reload works.
 - **docker CLI**: the app carries docker, compose and buildx; Settings → General links them in when no Docker is
   installed. The VM uses the Mac's proxy and the certificate authorities it trusts, and keeps its clock after sleep.
+- **From Docker Desktop**: Settings → General copies its images and volumes while it runs.
 - **Kubernetes**: Settings → Kubernetes runs k3s on the same Docker (images you build are usable by pods right away).
   Pod, service and cluster DNS IPs are reachable from the Mac, and `harbor` becomes the kubectl context.
 - **Memory**: the VM takes memory only as containers use it and gives back what they free within seconds.
