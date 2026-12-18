@@ -31,7 +31,7 @@ public struct ContainerView: Sendable, Identifiable {
     public var project: String? { labels["com.docker.compose.project"] }
     public var service: String? { labels["com.docker.compose.service"] }
     public var isRunning: Bool { state == "running" || state == "paused" || state == "restarting" }
-    /// Runs x86_64 code through the VM's emulator (QEMU), slower than native.
+    /// Runs x86_64 code through the VM's translator (FEX), slower than native.
     public var isEmulated: Bool { architecture.map(Platform.isEmulated) ?? false }
     /// Kubernetes runs pods as Docker containers; the app shows them under Pods instead.
     public var isKubernetes: Bool { labels["io.kubernetes.pod.namespace"] != nil }
@@ -199,6 +199,6 @@ public struct StatsSample: Sendable {
 }
 
 public enum Platform {
-    /// The VM is arm64; amd64 and 386 code runs through QEMU.
+    /// The VM is arm64; amd64 code runs through FEX (and 386 code not at all).
     public static func isEmulated(_ architecture: String) -> Bool { architecture == "amd64" || architecture == "386" }
 }

@@ -32,6 +32,10 @@ rootfs:
 kernel:
     ./scripts/build-kernel.sh
 
+# Build FEX, the translator amd64 programs run through, as one static binary (build/vm/fex), in a container.
+fex:
+    ./scripts/build-fex.sh
+
 # Download the docker CLI, compose and buildx the app carries (build/bin).
 cli:
     ./scripts/fetch-docker-cli.sh

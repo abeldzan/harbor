@@ -1,0 +1,15 @@
+--- a/Source/Common/FEXServerClient.cpp
++++ b/Source/Common/FEXServerClient.cpp
+@@ -245,6 +245,12 @@ void UnlinkServerSocketPath() {
+ }
+ 
+ bool SetupClient(std::string_view InterpreterPath) {
++  // Harbor runs FEX for x86 programs in containers: none holds FEXServer, the VM's is out of reach (its socket is per
++  // network namespace), and the container's own root is the x86 root. What the server adds (a separate RootFS, logs
++  // sent to it, the experimental code cache) goes unused, and each caller copes with no server.
++  (void)InterpreterPath;
++  return true;
++
+   ServerFD = FEXServerClient::ConnectToAndStartServer(InterpreterPath);
+   if (ServerFD == -1) {
+     return false;

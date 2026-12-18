@@ -25,7 +25,8 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 ```sh
 just libkrun                # libkrun with Harbor's patches, into build/lib (needs Rust and Xcode)
 just cli                    # docker, compose and buildx for the app, into build/bin (bundling does it too)
-just kernel && just rootfs  # the VM's kernel and root image, into build/vm (needs a running `docker`: Harbor or another)
+just kernel                 # the VM's kernel, into build/vm (needs a running `docker`: Harbor or another)
+just fex && just rootfs     # its x86 translator, then its root image (which carries it), into build/vm
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
 swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context
 sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' > /etc/resolver/harbor.local"
@@ -68,4 +69,4 @@ closes first.
 
 ## Not yet
 
-Linux machines, x86 images (no Rosetta yet).
+Linux machines, 32-bit x86 programs (x86-64 ones run through FEX).

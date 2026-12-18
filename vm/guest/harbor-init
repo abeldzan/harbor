@@ -14,11 +14,12 @@ mountpoint -q /run || mount -t tmpfs -o mode=755 tmpfs /run
 mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
 mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
 mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777 shm /dev/shm
-# x86_64 (linux/amd64) programs run through QEMU's user-mode emulator, so amd64 images run and build next to arm64
-# ones. F opens the emulator now, so it works inside every container without being in their images (it is static);
-# O and C keep setuid programs such as sudo working. Magic and mask match an x86_64 ELF executable's header.
+# x86_64 (linux/amd64) programs run through FEX, which translates them to arm64 (several times faster than QEMU's
+# emulator was), so amd64 images run and build next to arm64 ones. F opens it now, so it works inside every container
+# without being in their images (it is static); O and C keep setuid programs such as sudo working; P keeps argv[0],
+# as FEX expects. Name, magic and mask are FEX's own: it checks for its name to know the kernel hands it x86 children.
 mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-[ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ] || printf '%s' ':qemu-x86_64:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-x86_64:OCF' \
+[ -e /proc/sys/fs/binfmt_misc/FEX-x86_64 ] || printf '%s' ':FEX-x86_64:M:0:\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/fex:POCF' \
     > /proc/sys/fs/binfmt_misc/register
 # The root (/dev/vda) is Harbor's read-only image; what persists lives on the data disk (/dev/vdb), at the same
 # paths as on the disk older Harbor versions booted from, which serves as-is (its old system files go unused).
