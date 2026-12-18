@@ -13,7 +13,7 @@ cp -r /etc/apk/keys $R/etc/apk/
 cp /etc/apk/repositories $R/etc/apk/
 apk add -q -U --root $R --initdb --cache-dir $CACHE \
     alpine-baselayout alpine-release busybox busybox-suid musl apk-tools alpine-keys ca-certificates tzdata \
-    docker docker-cli-buildx iptables ip6tables iproute2 tini e2fsprogs e2fsprogs-extra util-linux-misc \
+    docker docker-cli-buildx iptables ip6tables iproute2 tini e2fsprogs e2fsprogs-extra btrfs-progs btrfs-progs-extra util-linux-misc \
     qemu-x86_64 nginx openssl socat
 
 # Harbor's guest programs.

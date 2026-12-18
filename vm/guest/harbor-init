@@ -25,15 +25,37 @@ mountpoint -q /proc/sys/fs/binfmt_misc || mount -t binfmt_misc binfmt_misc /proc
 # A new disk is all zeros: format it. Only a first MiB read whole and found empty counts; anything else is kept.
 if dd if=/dev/vdb of=/run/vdb-head bs=65536 count=16 2>/dev/null && [ "$(wc -c < /run/vdb-head)" -eq 1048576 ] &&
     [ -z "$(tr -d '\000' < /run/vdb-head | head -c 1)" ]; then
-    mkfs.ext4 -q -L harbor-data /dev/vdb
+    mkfs.btrfs -q -L harbor-data /dev/vdb
 fi
 rm -f /run/vdb-head
-# Repairs what an I/O error left (the Mac's disk filling up makes writes fail); a clean disk is skipped at once.
-e2fsck -p /dev/vdb; rc=$?
-[ $rc -le 1 ] || echo "harbor-init: e2fsck -p /dev/vdb exited $rc"
-mount -o relatime /dev/vdb /data || { echo "harbor-init: cannot mount the data disk"; exec sleep 2147483647; }
-# Settings grew the disk: grow the filesystem into it, online (with nothing new, it does nothing).
-resize2fs /dev/vdb >/dev/null 2>&1 || echo "harbor-init: resize2fs /dev/vdb failed"
+# btrfs compresses what it stores (images and build output shrink to about a third). A disk an older version
+# formatted is ext4 and serves as it is, until Settings asks to compress it (a file on the disk): converted in place.
+# ext4 stays valid until btrfs-convert's last write, so a failure or a power cut leaves the disk as it was.
+ext4() { blkid /dev/vdb | grep -q 'TYPE="ext4"'; }
+if ext4; then
+    # Repairs what an I/O error left (the Mac's disk filling up makes writes fail); a clean disk is skipped at once.
+    e2fsck -p /dev/vdb; rc=$?
+    [ $rc -le 1 ] || echo "harbor-init: e2fsck -p /dev/vdb exited $rc"
+    if mount -t ext4 -o relatime /dev/vdb /data && [ -e /data/var/lib/harbor/compress ]; then
+        rm -f /data/var/lib/harbor/compress
+        umount /data
+        echo "harbor-init: converting the data disk to btrfs"
+        btrfs-convert -L /dev/vdb || echo "harbor-init: btrfs-convert failed: the data disk stays ext4"
+    fi
+fi
+if ext4; then
+    mountpoint -q /data || mount -t ext4 -o relatime /dev/vdb /data || { echo "harbor-init: cannot mount the data disk"; exec sleep 2147483647; }
+    # Settings grew the disk: grow the filesystem into it, online (with nothing new, it does nothing).
+    resize2fs /dev/vdb >/dev/null 2>&1 || echo "harbor-init: resize2fs /dev/vdb failed"
+else
+    mount -t btrfs -o noatime,compress=zstd:1 /dev/vdb /data || { echo "harbor-init: cannot mount the data disk"; exec sleep 2147483647; }
+    btrfs filesystem resize max /data >/dev/null 2>&1 || echo "harbor-init: btrfs filesystem resize /data failed"
+    # Just converted: the copy of ext4 kept for rolling back holds every old block, so it goes, and what ext4 wrote
+    # is rewritten compressed once the daemons are up (below).
+    if [ -d /data/ext2_saved ]; then
+        btrfs subvolume delete /data/ext2_saved >/dev/null && touch /data/var/lib/harbor/recompress
+    fi
+fi
 mkdir -p /data/var/lib /data/var/log /data/root /data/etc/rancher
 mount --bind /data/var/lib /var/lib
 mount --bind /data/var/log /var/log
@@ -111,6 +133,12 @@ respawn /usr/local/sbin/harbor-relay 2377 >>/var/log/bridge.log 2>&1 &
 mkdir -p /run/host-services
 respawn socat UNIX-LISTEN:/run/host-services/ssh-auth.sock,fork,mode=0666,unlink-early VSOCK-CONNECT:2:2378 >>/var/log/ssh-agent.log 2>&1 &
 [ -e /var/lib/harbor/k3s.enabled ] && /usr/local/sbin/harbor-k3s start >/dev/null 2>&1 &
+# After a conversion from ext4: rewrite every file compressed (new writes already are), then give the old blocks back.
+# shortcut: a boot that interrupts it starts over from the first file; record progress if disks get much bigger.
+[ -e /var/lib/harbor/recompress ] && {
+    find /data -xdev -type f -exec btrfs filesystem defragment -czstd -L 1 {} + >/dev/null 2>&1
+    rm -f /var/lib/harbor/recompress; fstrim /data >/dev/null 2>&1
+} &
 # Discard freed disk blocks now and then, so the disk image on the Mac shrinks.
 respawn sh -c 'sleep 3600; fstrim /data >/dev/null 2>&1' &
 # Caches only duplicate macOS's own cache of the disk image, which serves re-reads at GB/s: every 5 seconds, reclaim

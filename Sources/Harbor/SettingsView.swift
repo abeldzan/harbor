@@ -453,6 +453,8 @@ private struct VMSettings: View {
     @AppStorage("vm.diskGiB") private var diskGiB = VM.diskGiB
     /// The data disk's filesystem, from the guest.
     @State private var disk: (size: Int, used: Int, free: Int)?
+    @State private var diskIsExt4 = false
+    @State private var confirmCompress = false
     /// What the running VM was started with; changes apply on restart.
     @State private var applied = (cpus: VM.cpus, memoryMiB: VM.memoryMiB)
     @State private var confirmRestart = false
@@ -556,6 +558,14 @@ private struct VMSettings: View {
                     }
                 }
                 LabeledContent("On this Mac", value: onMac > 0 ? bytes(onMac) : "–")
+                if diskIsExt4 {
+                    HStack {
+                        Label("This disk predates compression, which stores images and builds in about a third of the space.", systemImage: "archivebox")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Compress…") { confirmCompress = true }.disabled(restarting)
+                    }
+                }
                 usageRow("Images", "ImageUsage", unused: "unused", clean: .images)
                 usageRow("Build cache", "BuildCacheUsage", unused: "reclaimable", clean: .buildCache)
                 usageRow("Volumes", "VolumeUsage", unused: "unused", clean: nil)
@@ -585,6 +595,12 @@ private struct VMSettings: View {
             Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
         } message: {
             Text("Running containers stop, and those with a restart policy start again. Builds in progress are canceled.")
+        }
+        .confirmationDialog("Compress the disk?", isPresented: $confirmCompress) {
+            Button("Restart and Compress", role: .destructive) { model.compressDisk() }
+            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+        } message: {
+            Text("The Linux VM restarts and converts its disk, which takes several minutes: containers stay stopped meanwhile, and those with a restart policy start again. Space comes back over the following minutes. It can't be undone, so first copy anything in a volume you could not lose.")
         }
         .confirmationDialog("Remove \(confirmClean?.rawValue.lowercased() ?? "")?", isPresented: .init(get: { confirmClean != nil }, set: { if !$0 { confirmClean = nil } }), presenting: confirmClean) { c in
             Button("Remove", role: .destructive) { clean(c) }
@@ -617,6 +633,7 @@ private struct VMSettings: View {
         let size = try? VM.disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
         onMac = size ?? 0
         disk = await VM.diskUsage()
+        diskIsExt4 = await VM.diskIsExt4()
         if let d = try? await Docker.get("/system/df") as? [String: Any] { usage = d }
     }
 

@@ -28,8 +28,8 @@ sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' >
 
 The app bundle carries the VM's kernel and a read-only root image (erofs: Alpine, Docker and Harbor's guest side),
 so the first start downloads nothing and takes as long as any other, about two seconds. The VM boots from the root
-image and keeps everything it writes (images, containers, volumes, k3s) on a sparse data disk, `~/.harbor/vm/disk.img`;
-an app update replaces the root image and keeps the disk.
+image and keeps everything it writes (images, containers, volumes, k3s) on a sparse, compressed (btrfs) data disk,
+`~/.harbor/vm/disk.img`; an app update replaces the root image and keeps the disk.
 
 Headless alternative to the app: `swift run harbord` (run one or the other, not both). `harbord stop` powers the VM
 off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` runs a command in the VM.

@@ -31,7 +31,24 @@ public enum VM {
         UserDefaults.standard.object(forKey: "vm.memoryMiB") as? Int ?? Int(min(ProcessInfo.processInfo.physicalMemory / 2, 10 << 30) >> 20)
     }
 
-    /// The data disk's size. Settings can grow it, never shrink it (an ext4 filesystem in use only grows): the file
+    /// Whether the data disk is still ext4, as older versions formatted it: new ones are btrfs, which compresses.
+    public static func diskIsExt4() async -> Bool { (try? await run("stat -f -c %T /data", timeout: 10))?.contains("ext") == true }
+
+    /// Converts an ext4 data disk to btrfs in place: the guest does it at its next boot when it finds this file (see
+    /// harbor-init), and reads the whole disk first, so the boot takes minutes.
+    public static func compressDisk() async throws {
+        try await run("mkdir -p /var/lib/harbor && touch /var/lib/harbor/compress && sync")
+        await stop()
+        try await start()
+    }
+
+    /// harbor-init is converting the disk right now, by what it has logged this boot.
+    static var converting: Bool {
+        let s = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        return s.contains("converting the data disk") && !s.contains("Conversion complete") && !s.contains("btrfs-convert failed")
+    }
+
+    /// The data disk's size. Settings can grow it, never shrink it (a filesystem in use only grows): the file
     /// grows when the VM next boots, and the guest grows its filesystem to match.
     public static var diskGiB: Int { max(UserDefaults.standard.object(forKey: "vm.diskGiB") as? Int ?? 64, diskFileGiB) }
     /// The disk file's size now (sparse: what it takes on the Mac is what the guest has written).
@@ -85,7 +102,8 @@ public enum VM {
                 try launch()
             }
             let deadline = Date().addingTimeInterval(60)
-            while Date() < deadline {
+            // A boot that converts the disk (compressDisk) takes as long as reading it does, whoever started the VM.
+            while Date() < deadline || converting {
                 if await isUp() { return }
                 if runningPID() == nil { throw Failure("The Linux VM exited: \(tail(of: log))") }
                 try await Task.sleep(for: .milliseconds(100))
@@ -120,7 +138,7 @@ public enum VM {
         try copyIfChanged(res.appendingPathComponent("kernel"), to: kernel)
         try copyIfChanged(res.appendingPathComponent("root.erofs"), to: rootImage)
         // Sparse: takes space on the Mac only as the guest writes, and fstrim in the guest gives it back. The guest
-        // formats it on first boot. An older version's disk (it was the root then) keeps serving: see harbor-init.
+        // formats it on first boot (btrfs, compressed). An older version's disk (it was the root then) keeps serving: see harbor-init.
         if !fm.fileExists(atPath: disk.path), !fm.createFile(atPath: disk.path, contents: nil) {
             throw Failure("Could not create \(disk.path)")
         }

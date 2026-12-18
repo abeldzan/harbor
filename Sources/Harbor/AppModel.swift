@@ -277,6 +277,8 @@ final class AppModel {
     }
 
     /// Restarts the Linux VM, applying the CPU and memory settings.
+    func compressDisk() { act("service") { try await VM.compressDisk() } }
+
     func restartVM() {
         act("service") {
             await VM.stop()
