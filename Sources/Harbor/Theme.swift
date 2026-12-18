@@ -413,31 +413,82 @@ struct SegmentedTabs: NSViewRepresentable {
 
 /// A group's header row with a chevron at its end; clicking the row or the chevron expands and collapses it.
 /// Plain rows that come and go, rather than DisclosureGroup, whose outline animation stutters inside a refreshing List.
-struct GroupHeader<Row: View>: View {
-    let title: String
+/// A collapsible group in a list: its header row, then its rows one step in, joined to it by a light tree. It uses
+/// the list's own outline, so opening slides the rows below down (plain `if open { rows }` made them jump). Clicking
+/// anywhere on the header toggles it too. Mark the rows with `groupChild(last:)`.
+struct GroupHeader<Row: View, Content: View>: View {
     let expanded: Bool
     let toggle: () -> Void
     @ViewBuilder let row: () -> Row
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        HStack(spacing: 4) {
+        DisclosureGroup(isExpanded: .init(get: { expanded }, set: { if $0 != expanded { toggle() } })) {
+            content()
+        } label: {
             row()
-            Button(action: toggle) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help(expanded ? "Collapse" : "Expand")
-            .accessibilityLabel(expanded ? "Collapse \(title)" : "Expand \(title)")
+                .background(alignment: .leading) { if expanded { GroupTree(header: true).stroke(GroupTree.ink, style: GroupTree.stroke).transition(.opacity) } }
+                // The list lines its arrow up with the label's first text baseline; this puts it at the row's middle.
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                .contentShape(Rectangle())
+                .onTapGesture(perform: toggle)
+                .selectionDisabled()
+                .listRowSeparator(.hidden)
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: toggle)
-        .listRowSeparator(.hidden)
-        .accessibilityAction(named: expanded ? "Collapse" : "Expand", toggle)
+    }
+}
+
+/// The light tree joining a group's rows to its header: a line down from under the header's icon with a square
+/// branch into each row. Each row draws its own slice, reaching a little past its edges so the slices meet.
+struct GroupTree: Shape {
+    var header = false
+    var last = false
+
+    /// The header's icon centre, in its row; the list's outline indents rows 13 pt, so in a row it's at x - 13.
+    static let x: CGFloat = 13.5, outline: CGFloat = 13
+    /// Extra indent for a group's rows, room for the branch.
+    static let indent: CGFloat = 12
+    static let ink = Color.primary.opacity(0.12)
+    static let stroke = StrokeStyle(lineWidth: 1)
+
+    func path(in r: CGRect) -> Path {
+        let reach: CGFloat = 6
+        var p = Path()
+        if header {
+            p.move(to: CGPoint(x: Self.x, y: r.midY + Metrics.rowIcon / 2 + 4))
+            p.addLine(to: CGPoint(x: Self.x, y: r.maxY + reach))
+            return p
+        }
+        // A square tree: ├ into each row, └ into the last.
+        let x = Self.x - Self.outline
+        p.move(to: CGPoint(x: x, y: r.minY - reach))
+        p.addLine(to: CGPoint(x: x, y: r.midY))
+        p.addLine(to: CGPoint(x: Self.indent - 4, y: r.midY))
+        if !last {
+            p.move(to: CGPoint(x: x, y: r.midY))
+            p.addLine(to: CGPoint(x: x, y: r.maxY + reach))
+        }
+        return p
+    }
+}
+
+extension View {
+    /// A row inside an open group: indented, with its branch of the group's tree.
+    func groupChild(last: Bool) -> some View {
+        padding(.leading, GroupTree.indent)
+            .background(alignment: .leading) { GroupTree(last: last).stroke(GroupTree.ink, style: GroupTree.stroke) }
+    }
+}
+
+/// Which groups of a list are collapsed, kept across launches. Lists hold it in @State and change it inside
+/// withAnimation: an @AppStorage write doesn't carry the animation.
+enum CollapsedGroups {
+    static func load(_ key: String) -> Set<String> {
+        Set((UserDefaults.standard.string(forKey: key) ?? "").split(separator: "\n").map(String.init))
+    }
+
+    static func save(_ groups: Set<String>, _ key: String) {
+        UserDefaults.standard.set(groups.sorted().joined(separator: "\n"), forKey: key)
     }
 }
 

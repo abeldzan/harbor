@@ -8,9 +8,8 @@ struct ContainersList: View {
     @AppStorage("showStopped") private var showStopped = true
     @AppStorage("sortByCreated") private var sortByCreated = false
     @State private var confirmGroup: ContainerGroup?
-    /// Collapsed groups, kept across launches (newline-separated).
-    @AppStorage("collapsedGroups") private var collapsedList = ""
-    var collapsed: Set<String> { Set(collapsedList.split(separator: "\n").map(String.init)) }
+    /// Collapsed compose projects (and the Kubernetes group), kept across launches.
+    @State private var collapsed = CollapsedGroups.load("collapsedGroups")
 
     var body: some View {
         @Bindable var model = model
@@ -108,22 +107,16 @@ struct ContainersList: View {
 
     @ViewBuilder func kubernetesGroup(_ rows: [(tag: String, pod: PodRow, container: PodRow.Container)]) -> some View {
         let open = isOpen("kubernetes")
-        GroupHeader(title: "Kubernetes", expanded: open, toggle: { toggle("kubernetes") }) { KubernetesGroupRow(count: rows.count) }
-            .selectionDisabled()
-        if open {
-            ForEach(rows, id: \.tag) { r in PodContainerRow(pod: r.pod, container: r.container).padding(.leading, Self.indent).tag(r.tag) }
+        GroupHeader(expanded: open, toggle: { toggle("kubernetes") }) { KubernetesGroupRow(count: rows.count) } content: {
+            ForEach(rows, id: \.tag) { r in PodContainerRow(pod: r.pod, container: r.container).groupChild(last: r.tag == rows.last?.tag).tag(r.tag) }
         }
     }
-
-    /// Children of a group sit one step in, so their icons start under the group's title.
-    static let indent: CGFloat = 16
 
     func isOpen(_ key: String) -> Bool { !collapsed.contains(key) || !search.isEmpty }
 
     func toggle(_ key: String) {
-        withAnimation(.smooth(duration: 0.28)) {
-            collapsedList = collapsed.symmetricDifference([key]).sorted().joined(separator: "\n")
-        }
+        withAnimation(.smooth(duration: 0.28)) { collapsed.formSymmetricDifference([key]) }
+        CollapsedGroups.save(collapsed, "collapsedGroups")
     }
 
     func newest(_ g: ContainerGroup) -> Date { g.containers.map(\.created).max() ?? .distantPast }
@@ -131,10 +124,8 @@ struct ContainersList: View {
     @ViewBuilder func group(_ g: ContainerGroup) -> some View {
         if let project = g.project {
             let open = isOpen(project)
-            GroupHeader(title: g.title, expanded: open, toggle: { toggle(project) }) { GroupRow(group: g) { confirmGroup = g } }
-                .selectionDisabled()
-            if open {
-                ForEach(g.containers) { c in ContainerRow(container: c, inGroup: true).padding(.leading, Self.indent).tag(c.id) }
+            GroupHeader(expanded: open, toggle: { toggle(project) }) { GroupRow(group: g) { confirmGroup = g } } content: {
+                ForEach(g.containers) { c in ContainerRow(container: c, inGroup: true).groupChild(last: c.id == g.containers.last?.id).tag(c.id) }
             }
         } else {
             ContainerRow(container: g.containers[0], inGroup: false).tag(g.containers[0].id)

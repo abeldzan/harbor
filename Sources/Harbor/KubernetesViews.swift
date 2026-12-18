@@ -8,14 +8,12 @@ struct PodsList: View {
     @Environment(AppModel.self) private var model
     @State private var search = ""
     @AppStorage("showSystemKube") private var showSystem = false
-    /// Collapsed namespaces, kept across launches (newline-separated).
-    @AppStorage("collapsedNamespaces") private var collapsedList = ""
-    var collapsed: Set<String> { Set(collapsedList.split(separator: "\n").map(String.init)) }
+    /// Collapsed namespaces, kept across launches.
+    @State private var collapsed = CollapsedGroups.load("collapsedNamespaces")
 
     func toggle(_ ns: String) {
-        withAnimation(.smooth(duration: 0.28)) {
-            collapsedList = collapsed.symmetricDifference([ns]).sorted().joined(separator: "\n")
-        }
+        withAnimation(.smooth(duration: 0.28)) { collapsed.formSymmetricDifference([ns]) }
+        CollapsedGroups.save(collapsed, "collapsedNamespaces")
     }
 
     var body: some View {
@@ -25,10 +23,8 @@ struct PodsList: View {
         List(selection: model.selection(.pods)) {
             ForEach(namespaces, id: \.key) { ns, pods in
                 let open = !collapsed.contains(ns) || !search.isEmpty
-                GroupHeader(title: ns, expanded: open, toggle: { toggle(ns) }) { NamespaceRow(namespace: ns, pods: pods) }
-                    .selectionDisabled()
-                if open {
-                    ForEach(pods) { p in row(p).padding(.leading, ContainersList.indent) }
+                GroupHeader(expanded: open, toggle: { toggle(ns) }) { NamespaceRow(namespace: ns, pods: pods) } content: {
+                    ForEach(pods) { p in row(p).groupChild(last: p.id == pods.last?.id) }
                 }
             }
         }
