@@ -4,9 +4,10 @@ import Foundation
 /// Edits made on the Mac reach bind-mounted files in containers, but not inotify: the change didn't happen in the
 /// VM, so hot reload (vite, webpack, nodemon, air…) never hears of it. This watches the bind mounts of running
 /// containers with FSEvents and repeats each change in the VM so watchers there see the event Linux would give:
-/// - a changed file: its mtime set to what it already is (contents and times stay the same): IN_MODIFY;
-/// - a new file or folder: renamed away and back: IN_MOVED_TO, which watchers take as created;
-/// - a deleted one: made again in the VM only if nothing is there, then deleted: IN_DELETE.
+/// a changed or new file gets its times set to what they already are, and a deleted one's folder does. That is an
+/// event on the name (or its folder) and nothing more: watchers look again and find the edit, the new file or the
+/// gap. Nothing on the Mac is ever made, renamed or deleted for it: the folders are the Mac's own, through virtiofs,
+/// and a file briefly gone or made there would break whatever is writing it (a database's journal, an editor's save).
 /// What was made and deleted between two reports (an editor's temporary file) is skipped.
 final class FileEvents: @unchecked Sendable {
     private let queue = DispatchQueue(label: "harbor.file-events")
@@ -68,31 +69,33 @@ final class FileEvents: @unchecked Sendable {
     static func script(_ changes: [(path: String, change: Change)]) -> String {
         func paths(_ c: Change) -> String { changes.filter { $0.change == c }.map { VM.quote($0.path) }.joined(separator: " ") }
         var out = ""
-        let m = paths(.modified), c = paths(.created), r = paths(.removed), d = paths(.removedFolder)
-        if !m.isEmpty { out += "for f in \(m); do touch -c -m -r \"$f\" \"$f\"; done\n" }
-        if !c.isEmpty { out += "for f in \(c); do mv -- \"$f\" \"$f\(marker)\" && mv -- \"$f\(marker)\" \"$f\"; done\n" }
-        if !r.isEmpty { out += "for f in \(r); do [ -e \"$f\" ] || { (set -C; : > \"$f\") && rm -f -- \"$f\"; }; done\n" }
-        if !d.isEmpty { out += "for f in \(d); do [ -e \"$f\" ] || { mkdir -- \"$f\" && rmdir -- \"$f\"; }; done\n" }
+        let files = [paths(.modified), paths(.created)].filter { !$0.isEmpty }.joined(separator: " ")
+        let gone = [paths(.removed), paths(.removedFolder)].filter { !$0.isEmpty }.joined(separator: " ")
+        if !files.isEmpty { out += "for f in \(files); do touch -c -m -r \"$f\" \"$f\"; done\n" }
+        if !gone.isEmpty { out += "for f in \(gone); do d=$(dirname -- \"$f\"); touch -c -m -r \"$d\" \"$d\"; done\n" }
         return "{\n\(out)} 2>/dev/null"
     }
-
-    /// The name a new path is renamed to and back from; its own events are skipped.
-    static let marker = ".harbor~"
 
     /// The changes to repeat for these FSEvents, each inside a root: a path not passed on before and made `since`
     /// the watch began is new (FSEvents' created flag lingers on a new file's later edits, so its birth time
     /// decides); one that's gone was removed (unless it was also made since the last report); otherwise it changed,
-    /// unless its mtime is what it was when last passed on (the VM's own touch or rename, echoed back).
+    /// unless its mtime is what it was when last passed on (the VM's own touch, echoed back).
     static func targets(_ events: [(String, FSEventStreamEventFlags)], roots: [String], since: timespec, sent: inout [String: timespec]) -> [(path: String, change: Change)] {
         if sent.count > 50_000 { sent.removeAll() }
         func has(_ f: FSEventStreamEventFlags, _ flag: Int) -> Bool { f & FSEventStreamEventFlags(flag) != 0 }
         var out: [(path: String, change: Change)] = []
-        for (p, f) in events where !p.contains("/.git/") && !p.hasSuffix(marker) && roots.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) {
+        // ~/Library churns all day (caches, app databases) and no dev server watches it; a machine mounts all of /Users.
+        let library = NSHomeDirectory() + "/Library/"
+        for (p, f) in events where !p.contains("/.git/") && !p.hasPrefix(library) && roots.contains(where: { p == $0 || p.hasPrefix($0 + "/") }) {
             var st = stat()
             guard stat(p, &st) == 0 else {
                 let made = has(f, kFSEventStreamEventFlagItemCreated)
                 if sent.removeValue(forKey: p) != nil || !made {
                     out.append((p, has(f, kFSEventStreamEventFlagItemIsDir) ? .removedFolder : .removed))
+                    // The folder's touch echoes back too: as already passed on.
+                    let dir = (p as NSString).deletingLastPathComponent
+                    var ds = stat()
+                    if stat(dir, &ds) == 0 { sent[dir] = ds.st_mtimespec }
                 }
                 continue
             }

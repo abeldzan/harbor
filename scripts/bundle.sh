@@ -1,10 +1,11 @@
 #!/bin/sh
-# Builds dist/Harbor.app (SwiftUI app, harbord, and harbor-vm with the Linux VM's guest scripts) and ad-hoc signs it.
+# Builds dist/Harbor.app (SwiftUI app, harbord, the hb command, and harbor-vm with the Linux VM's guest scripts) and ad-hoc signs it.
 set -eu
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
 swift build -c "$CONFIG" --product Harbor
 swift build -c "$CONFIG" --product harbord
+swift build -c "$CONFIG" --product hb
 swift build -c "$CONFIG" --product harbor-vm
 swift build -c "$CONFIG" --product HarborVMHooks
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
@@ -13,6 +14,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/Harbor" "$APP/Contents/MacOS/Harbor"
 cp "$BIN/harbord" "$APP/Contents/MacOS/harbord"
+cp "$BIN/hb" "$APP/Contents/MacOS/hb"
 cp "$BIN/harbor-vm" "$APP/Contents/MacOS/harbor-vm"
 cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
 # libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).

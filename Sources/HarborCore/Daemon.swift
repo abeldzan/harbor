@@ -81,6 +81,8 @@ public enum Daemon {
     static let systemCLI = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker"]
     /// A docker command is on the PATH (macOS's default one).
     public static var cliInstalled: Bool { systemCLI.contains(where: FileManager.default.isExecutableFile(atPath:)) }
+    /// Harbor's hb command is on the PATH.
+    public static var hbInstalled: Bool { FileManager.default.isExecutableFile(atPath: "/usr/local/bin/hb") }
 
     /// docker, docker-compose or docker-buildx as the app carries it (bundle.sh), else build/bin (`just cli`).
     static func bundled(_ name: String) -> String? {
@@ -90,8 +92,8 @@ public enum Daemon {
     }
 
     /// Links Harbor's docker CLI and plugins in where none works: `docker compose` and `docker buildx` in
-    /// ~/.docker/cli-plugins (missing, or a link an uninstalled Docker Desktop left), and `docker` in /usr/local/bin
-    /// when no docker is installed (macOS asks for an admin password). Returns what went wrong, if anything.
+    /// ~/.docker/cli-plugins (missing, or a link an uninstalled Docker Desktop left), and `docker` (when no docker is
+    /// installed) and `hb` in /usr/local/bin (macOS asks for an admin password). Returns what went wrong, if anything.
     public static func linkCLI() -> String {
         let fm = FileManager.default
         let plugins = fm.homeDirectoryForCurrentUser.appendingPathComponent(".docker/cli-plugins")
@@ -104,8 +106,10 @@ public enum Daemon {
             try? fm.removeItem(atPath: link)
             try? fm.createSymbolicLink(atPath: link, withDestinationPath: source)
         }
-        guard let docker = bundled("docker"), !cliInstalled else { return "" }
-        return asAdmin("mkdir -p /usr/local/bin && ln -sf \(VM.quote(docker)) /usr/local/bin/docker")
+        var links: [String] = []
+        if let docker = bundled("docker"), !cliInstalled { links.append("ln -sf \(VM.quote(docker)) /usr/local/bin/docker") }
+        if let hb = bundled("hb"), !hbInstalled { links.append("ln -sf \(VM.quote(hb)) /usr/local/bin/hb") }
+        return links.isEmpty ? "" : asAdmin((["mkdir -p /usr/local/bin"] + links).joined(separator: " && "))
     }
 
     /// The one admin step: tell macOS to send *.harbor.local lookups to Harbor's DNS.

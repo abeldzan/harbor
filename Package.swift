@@ -8,6 +8,7 @@ let package = Package(
     platforms: [.macOS("26")],
     products: [
         .executable(name: "harbord", targets: ["harbord"]),
+        .executable(name: "hb", targets: ["hb"]),
         .executable(name: "Harbor", targets: ["Harbor"]),
         .executable(name: "harbor-vm", targets: ["harbor-vm"]),
         .library(name: "HarborVMHooks", type: .dynamic, targets: ["HarborVMHooks"]),
@@ -23,6 +24,7 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(name: "harbord", dependencies: ["HarborCore"]),
+        .executableTarget(name: "hb", dependencies: ["HarborCore"]),
         // libkrun with Harbor's patches, built by `just libkrun` into build/lib; at run time it sits next to harbor-vm.
         .executableTarget(
             name: "harbor-vm",

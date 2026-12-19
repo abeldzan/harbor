@@ -99,6 +99,7 @@ private struct Pane<Content: View>: View {
 private struct GeneralSettings: View {
     @State private var current = DockerContext.current
     @State private var cli = Daemon.cliInstalled
+    @State private var hb = Daemon.hbInstalled
     @State private var output = ""
 
     var body: some View {
@@ -125,6 +126,18 @@ private struct GeneralSettings: View {
                         Button("Install") {
                             output = Daemon.linkCLI()
                             cli = Daemon.cliInstalled
+                            hb = Daemon.hbInstalled
+                        }
+                    }
+                }
+                LabeledContent("hb command") {
+                    if hb {
+                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Button("Install") {
+                            output = Daemon.linkCLI()
+                            cli = Daemon.cliInstalled
+                            hb = Daemon.hbInstalled
                         }
                     }
                 }
@@ -137,10 +150,10 @@ private struct GeneralSettings: View {
                     }
                 }
             } footer: {
-                Text("The docker and docker compose commands talk to Harbor while its context is active. Without Docker installed, Install links Harbor's own into /usr/local/bin (macOS asks for your password).")
+                Text("The docker and docker compose commands talk to Harbor while its context is active. Without Docker installed, Install links Harbor's own into /usr/local/bin (macOS asks for your password). hb opens a shell in a machine, container or pod from any terminal: run hb to see what it does.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !output.isEmpty, current != Harbor.name || !cli {
+            if !output.isEmpty, current != Harbor.name || !cli || !hb {
                 Section { Text(output).font(.caption.monospaced()).foregroundStyle(.secondary) }
             }
             Section {
@@ -183,6 +196,7 @@ private struct GeneralSettings: View {
         .onAppear {
             current = DockerContext.current
             cli = Daemon.cliInstalled
+            hb = Daemon.hbInstalled
             login = SMAppService.mainApp.status
         }
     }

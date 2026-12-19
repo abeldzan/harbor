@@ -493,14 +493,17 @@ func fileBrowserUploads() async throws {
     var since = timespec()  // the watch began before a.js was made
     func changes(_ events: [(String, FSEventStreamEventFlags)]) -> [String] { FileEvents.targets(events, roots: [dir], since: since, sent: &sent).map { "\($0.change) \($0.path)" } }
     #expect(changes([(f, created), ("/elsewhere/x", created), (dir + "/.git/index", modified)]) == ["created \(f)"])
-    #expect(changes([(f, created)]) == [])  // the VM's rename, echoed: same mtime
-    #expect(changes([(f + FileEvents.marker, removed)]) == [])
+    #expect(changes([(f, created)]) == [])  // the VM's touch, echoed: same mtime
     try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: f)
     #expect(changes([(f, created | modified)]) == ["modified \(f)"])  // a real edit, of a file already passed on
     try FileManager.default.removeItem(atPath: f)
     #expect(changes([(f, removed)]) == ["removed \(f)"])
     #expect(changes([(dir + "/b.swp", created | removed)]) == [])  // made and gone between two reports
     #expect(FileEvents.script([(f, .modified)]).contains("touch -c -m"))
+    #expect(changes([(dir, modified)]) == [])  // the folder's touch for a deletion, echoed
+    // Nothing is ever made, renamed or deleted: the files are the Mac's own.
+    let all = FileEvents.script([(f, .modified), (f, .created), (f, .removed), (dir + "/d", .removedFolder)])
+    #expect(!all.contains("mv ") && !all.contains("rm ") && !all.contains("mkdir"))
     // A file older than the watch, edited for the first time since: a change, though FSEvents may still say created.
     let g = dir + "/b.js"
     try "1".write(toFile: g, atomically: false, encoding: .utf8)
