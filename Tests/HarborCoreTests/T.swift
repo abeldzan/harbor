@@ -80,7 +80,10 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     let a = summary("a", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"], ["IP": "127.0.0.1", "PrivatePort": 81, "PublicPort": 8080, "Type": "tcp"]])
     let b = summary("b", ports: [["IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"], ["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 53, "Type": "udp"]])
     let stopped = summary("c", state: "exited", status: "Exited (0)", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 9000, "Type": "tcp"]])
-    #expect(PortForwards.wanted([a, b, stopped]) == ["0.0.0.0:8080": "tcp:127.0.0.1:8080", "127.0.0.1:5432": "tcp:127.0.0.1:5432", "udp:0.0.0.0:53": "udp:127.0.0.1:53"])
+    #expect(PortForwards.wanted([a, b, stopped]) == ["0.0.0.0:8080": "tcp:127.0.0.1:8080", "127.0.0.1:5432": "tcp:127.0.0.1:5432", "udp:0.0.0.0:53": "dgram:10.87.1.2:53"])
+    // UDP goes to the container's own address (docker-proxy drops empty datagrams); one with none, to the VM's port.
+    let hostNet = summary("h", ports: [["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 5353, "Type": "udp"]], ip: "")
+    #expect(PortForwards.wanted([hostNet]) == ["udp:0.0.0.0:5353": "dgram:127.0.0.1:5353"])
     let lb = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"web"},"spec":{"type":"LoadBalancer","ports":[{"port":8081,"protocol":"TCP"},{"port":53,"protocol":"UDP"}]}}]}"#)![0])
     let plain = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"db"},"spec":{"type":"ClusterIP","ports":[{"port":5432}]}}]}"#)![0])
     #expect(PortForwards.wanted([lb, plain]) == ["0.0.0.0:8081": "tcp:\(VM.guestIP):8081"])
@@ -92,6 +95,13 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(DNSServer.records([], services: [np, plain])["web.shop.svc.harbor.local"] == ["10.87.20.43"])
     #expect(DNSServer.records([], services: [np, plain])["k8s.harbor.local"] == [VM.guestIP])
     #expect(DNSServer.records([], services: [])["k8s.harbor.local"] == nil)
+    // A headless service answers with its running pods' IPs, and each pod by name under it.
+    let headless = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"db","namespace":"shop"},"spec":{"clusterIP":"None","selector":{"app":"db"}}}]}"#)![0])
+    let pods = Kubernetes.items(#"{"items":[{"metadata":{"name":"db-0","namespace":"shop","labels":{"app":"db"}},"status":{"phase":"Running","podIP":"10.87.30.5"}},{"metadata":{"name":"web-1","namespace":"shop","labels":{"app":"web"}},"status":{"phase":"Running","podIP":"10.87.30.6"}}]}"#)!.map(PodRow.init)
+    let r = DNSServer.records([], services: [headless], pods: pods)
+    #expect(r["db.shop.svc.harbor.local"] == ["10.87.30.5"])
+    #expect(r["db-0.db.shop.svc.harbor.local"] == ["10.87.30.5"])
+    #expect(r["web-1.db.shop.svc.harbor.local"] == nil)
 }
 
 @Test func dnsRecordsNameContainersAndComposeServices() {
@@ -471,19 +481,44 @@ func fileBrowserUploads() async throws {
     #expect(VM.parseDF("sh: df: not found") == nil)
 }
 
-@Test func fileEventsSkipTheirOwnEchoAndTouchTheFolderOfAGoneFile() throws {
+@Test func fileEventsRepeatEachChangeOnceAndSkipTheirOwnEcho() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(atPath: dir) }
     let f = dir + "/a.js"
     try "1".write(toFile: f, atomically: false, encoding: .utf8)
+    let created = FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated), modified = FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)
+    let removed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved)
     var sent: [String: timespec] = [:]
-    #expect(FileEvents.targets([f, "/elsewhere/x", dir + "/.git/index"], roots: [dir], sent: &sent) == [f])
-    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [])  // the VM's touch, echoed: same mtime
+    var since = timespec()  // the watch began before a.js was made
+    func changes(_ events: [(String, FSEventStreamEventFlags)]) -> [String] { FileEvents.targets(events, roots: [dir], since: since, sent: &sent).map { "\($0.change) \($0.path)" } }
+    #expect(changes([(f, created), ("/elsewhere/x", created), (dir + "/.git/index", modified)]) == ["created \(f)"])
+    #expect(changes([(f, created)]) == [])  // the VM's rename, echoed: same mtime
+    #expect(changes([(f + FileEvents.marker, removed)]) == [])
     try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: f)
-    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [f])  // a real edit
+    #expect(changes([(f, created | modified)]) == ["modified \(f)"])  // a real edit, of a file already passed on
     try FileManager.default.removeItem(atPath: f)
-    #expect(FileEvents.targets([f], roots: [dir], sent: &sent) == [dir])
+    #expect(changes([(f, removed)]) == ["removed \(f)"])
+    #expect(changes([(dir + "/b.swp", created | removed)]) == [])  // made and gone between two reports
+    #expect(FileEvents.script([(f, .modified)]).contains("touch -c -m"))
+    // A file older than the watch, edited for the first time since: a change, though FSEvents may still say created.
+    let g = dir + "/b.js"
+    try "1".write(toFile: g, atomically: false, encoding: .utf8)
+    since = timespec(tv_sec: time(nil) + 60, tv_nsec: 0)
+    #expect(changes([(g, created | modified)]) == ["modified \(g)"])
+}
+
+@Test func autoProxyFollowsAPACFile() throws {
+    let js = "function FindProxyForURL(url, host) { return host == 'registry-1.docker.io' ? 'PROXY corp.example:3128; DIRECT' : 'DIRECT'; }"
+    let inline = VM.autoProxy(["ProxyAutoConfigEnable": 1, "ProxyAutoConfigJavaScript": js])
+    #expect(inline?.0 == "corp.example" && inline?.1 == 3128)
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pac")
+    try js.write(to: file, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let fetched = VM.autoProxy(["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": file.absoluteString])
+    #expect(fetched?.0 == "corp.example" && fetched?.1 == 3128)
+    #expect(VM.autoProxy(["ProxyAutoConfigEnable": 1, "ProxyAutoConfigJavaScript": "function FindProxyForURL(u, h) { return 'DIRECT'; }"]) == nil)
+    #expect(VM.autoProxy([:]) == nil)
 }
 
 @Test func proxyEnvPointsTheGuestAtTheMacsProxies() {

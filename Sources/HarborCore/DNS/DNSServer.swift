@@ -199,10 +199,18 @@ extension DNSServer {
     /// Names answer with the addresses the Mac can reach: those in Harbor's network, or the container's alias
     /// (`Aliases`) when it has none there.
     static func records(_ containers: [ContainerView], aliases: [String: String] = [:], closed: Set<String> = [],
-                        services: [ServiceRow] = []) -> [String: [String]] {
+                        services: [ServiceRow] = [], pods: [PodRow] = []) -> [String: [String]] {
         var r: [String: [String]] = [:]
-        // shortcut: headless services (no cluster IP) get no name; give them their pods' IPs if anyone needs one.
-        for s in services { if let name = s.domain, let ip = s.clusterIP { r[name.lowercased()] = [ip] } }
+        for s in services {
+            guard let name = s.domain?.lowercased() else { continue }
+            if let ip = s.clusterIP { r[name] = [ip]; continue }
+            // Headless: its running pods' IPs, and each pod by name under it (how a StatefulSet's pods are reached).
+            for p in pods where s.selects(p) && p.status == "Running" {
+                guard let ip = p.ip else { continue }
+                r[name, default: []].append(ip)
+                r["\(p.name.lowercased()).\(name)"] = [ip]
+            }
+        }
         // k8s.harbor.local and every name under it: the VM's address, where k3s puts LoadBalancer services, such as
         // an ingress controller on 80 and 443. (`services` is empty while Kubernetes is off; it always has "kubernetes".)
         if !services.isEmpty { r["k8s.\(Harbor.domain)"] = [VM.guestIP] }

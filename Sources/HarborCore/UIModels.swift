@@ -35,6 +35,8 @@ public struct ContainerView: Sendable, Identifiable {
     public var isEmulated: Bool { architecture.map(Platform.isEmulated) ?? false }
     /// Kubernetes runs pods as Docker containers; the app shows them under Pods instead.
     public var isKubernetes: Bool { labels["io.kubernetes.pod.namespace"] != nil }
+    /// A Linux machine (`Machines`): the distribution's id.
+    public var machine: String? { labels[Machines.label] }
 
     public var exitCode: Int32 {
         guard let open = statusText.range(of: "Exited ("), let close = statusText[open.upperBound...].firstIndex(of: ")") else { return 0 }

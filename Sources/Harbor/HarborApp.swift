@@ -65,6 +65,9 @@ struct RootView: View {
                         Label(i.rawValue, systemImage: i.symbol).tag(i)
                     }
                 }
+                Section("Linux") {
+                    Label(SidebarItem.machines.rawValue, systemImage: SidebarItem.machines.symbol).tag(SidebarItem.machines)
+                }
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
             .safeAreaInset(edge: .bottom, spacing: 0) { StatusFooter() }
@@ -78,6 +81,7 @@ struct RootView: View {
                 case .networks: NetworksList()
                 case .pods: PodsList()
                 case .services: ServicesList()
+                case .machines: MachinesList()
                 }
             }
             .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 520)
@@ -137,6 +141,12 @@ struct RootView: View {
             if let id = model.selectedPod, let p = model.pods.first(where: { $0.id == id }) { PodDetail(pod: p) } else { NoSelection(noun: "pod") }
         case .services:
             if let id = model.selectedService, let s = model.services.first(where: { $0.id == id }) { ServiceDetail(service: s) } else { NoSelection(noun: "service") }
+        case .machines:
+            if let id = model.selections[.machines]?.first, let m = model.machines.first(where: { $0.id == id }) {
+                ContainerDetail(container: m).id(m.id)
+            } else {
+                NoSelection(noun: "machine")
+            }
         }
     }
 }

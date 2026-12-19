@@ -53,8 +53,10 @@ public enum Daemon {
                 published = webPorts
                 Harbor.writeWebPorts(webPorts)
             }
-            let k8s = await Kubernetes.status()?.isRunning == true ? await Kubernetes.services() ?? [] : []
-            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s), networks: network)
+            let kubeUp = await Kubernetes.status()?.isRunning == true
+            let k8s = kubeUp ? await Kubernetes.services() ?? [] : []
+            let pods = kubeUp && k8s.contains { $0.clusterIP == nil } ? await Kubernetes.pods() ?? [] : []
+            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods), networks: network)
             ports.sync(all, services: k8s)
             files.watch(FileEvents.sources(all))
             await https.trust(all)  // last: it copies files, and names and ports matter first

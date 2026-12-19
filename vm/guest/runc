@@ -1,0 +1,27 @@
+#!/bin/sh
+# runc, with the Mac's proxy added to the environment of each container and build step that doesn't set it, as
+# Docker's own "proxies" setting does. It's ahead of /usr/bin/runc in dockerd's PATH, so containers and BuildKit's
+# RUN steps both start through it. harbor-init writes the proxy to /run/harbor/proxy (empty without one).
+# Kubernetes' pods are left alone: their cluster names would go through the proxy.
+P=/run/harbor/proxy
+if [ -s $P ]; then
+    case " $* " in *" create "* | *" run "*)
+        bundle= prev=
+        for a; do
+            case $prev in --bundle | -b) bundle=$a ;; esac
+            case $a in --bundle=*) bundle=${a#--bundle=} ;; esac
+            prev=$a
+        done
+        c=$bundle/config.json
+        if [ -f "$c" ] && ! grep -q '"KUBERNETES_SERVICE_HOST=' "$c"; then
+            add=
+            while IFS= read -r kv; do
+                grep -q "\"${kv%%=*}=" "$c" || add="$add\"$kv\","
+            done < $P
+            # Docker writes config.json on one line, process.env first: insert at the start of that list.
+            [ -n "$add" ] && sed -i "s|\"env\":\[|&$(printf '%s' "$add" | sed 's/[\\&|]/\\&/g')|" "$c"
+        fi
+        ;;
+    esac
+fi
+exec /usr/bin/runc "$@"

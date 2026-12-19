@@ -21,6 +21,7 @@ mkdir -p $R/usr/local/sbin
 gcc -static -O2 -Wall -Werror -o $R/usr/local/sbin/harbor-relay /src/guest/harbor-relay.c
 strip $R/usr/local/sbin/harbor-relay
 install -m 755 /src/guest/harbor-init /src/guest/harbor-k3s $R/usr/local/sbin/
+install -D -m 755 /src/guest/runc $R/usr/local/bin/runc  # adds the Mac's proxy to containers (see the file)
 # The x86-64 translator harbor-init registers: built by `just fex` (scripts/build-fex.sh) into the same folder.
 [ -f /out/fex ] || { echo "build/vm/fex is missing: run \`just fex\` first" >&2; exit 1; }
 install -D -m 755 /out/fex $R/usr/local/bin/fex

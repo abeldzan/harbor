@@ -242,7 +242,9 @@ struct ServiceDetail: View {
                 Text("Ports")
             } footer: {
                 Text(service.domain == nil
-                     ? "A headless service has no cluster IP; reach its pods by their IPs."
+                     ? "A headless service with no selector has no name; reach its pods by their IPs."
+                     : service.clusterIP == nil
+                     ? "A headless service: the name answers with its pods' addresses, and each pod is pod-name.\(service.domain!)."
                      : "The name reaches the service from this Mac on every port; localhost reaches LoadBalancer and NodePort ports.")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -6,6 +6,7 @@ import SwiftUI
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
     case containers = "Containers", volumes = "Volumes", images = "Images", builds = "Builds", networks = "Networks"
     case pods = "Pods", services = "Services"
+    case machines = "Machines"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -16,6 +17,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .networks: "point.3.connected.trianglepath.dotted"
         case .pods: "cube"
         case .services: "dot.radiowaves.left.and.right"
+        case .machines: "desktopcomputer"
         }
     }
 }
@@ -90,7 +92,9 @@ final class AppModel {
         guard parts.count >= 2 else { return nil }
         return pods.first { $0.id == "\(parts[0])/\(parts[1])" }
     }
-    var runningCount: Int { containers.filter(\.isRunning).count }
+    var runningCount: Int { containers.filter { $0.isRunning && $0.machine == nil }.count }
+    /// Linux machines: containers the Containers list leaves out.
+    var machines: [ContainerView] { containers.filter { $0.machine != nil }.sorted { $0.name < $1.name } }
 
     /// Whether `ref` came from a registry; only those get a logo looked up, so names of images built here stay on this Mac.
     func isPulled(_ ref: String, imageID: String? = nil) -> Bool {
@@ -118,7 +122,7 @@ final class AppModel {
     var groups: (running: [ContainerGroup], stopped: [ContainerGroup]) {
         var byGroup: [String: [ContainerView]] = [:]
         var singles: [ContainerView] = []
-        for c in containers {
+        for c in containers where c.machine == nil {
             if let p = c.project { byGroup[p, default: []].append(c) } else { singles.append(c) }
         }
         var groups = byGroup.map { ContainerGroup(project: $0.key, containers: $0.value.sorted { $0.name < $1.name }) }
@@ -227,6 +231,7 @@ final class AppModel {
             case .builds: selectedBuild = builds?.first { $0.id == want || $0.service == want }?.id
             case .pods: selectedPod = pods.first { $0.name == want }?.id
             case .services: selectedService = services.first { $0.name == want }?.id
+            case .machines: selections[.machines] = Set(machines.filter { $0.name == want }.map(\.id))
             default: selectedID = containers.first { $0.name == want }?.id
             }
         }
@@ -248,6 +253,19 @@ final class AppModel {
     func remove(_ c: ContainerView) {
         deselect(.containers, c.id)
         act(c.id) { [engine] in try await engine.remove(c.id, force: true) }
+    }
+
+    /// Creates a machine (pulling its image the first time), then selects it.
+    func createMachine(_ name: String, _ distro: Machines.Distro, x86: Bool) {
+        act("new-machine:\(name)") {
+            try await Machines.create(name: name, distro: distro, x86: x86)
+            await MainActor.run { self.pendingSelection = name }
+        }
+    }
+
+    func removeMachine(_ m: ContainerView) {
+        deselect(.machines, m.id)
+        act(m.id) { [engine] in try await engine.remove(m.id, force: true) }
     }
 
     func stopAll(_ g: ContainerGroup) { for c in g.containers where c.isRunning { stop(c) } }

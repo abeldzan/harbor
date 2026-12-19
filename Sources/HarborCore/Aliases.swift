@@ -123,10 +123,13 @@ final class AliasSync: @unchecked Sendable {
 /// Finds the port each container serves web pages on: a `dev.harbor.http-port` label, else 80 when it listens
 /// there, else the first of its TCP ports that answers an HTTP request (asked from inside the VM).
 final class WebPorts: @unchecked Sendable {
-    /// Container ID → (its ports, the web port found or nil, first and last try).
-    private var known: [String: (ports: [Int], port: Int?, first: Date, last: Date)] = [:]
-    /// Web servers often start a few seconds after their container: keep asking for this long.
+    /// Container ID → (its ports, the web port found or nil, first and last try, where the next try starts).
+    private var known: [String: (ports: [Int], port: Int?, first: Date, last: Date, next: Int)] = [:]
+    /// Web servers often start a few seconds after their container: keep asking for this long, and until every port
+    /// was asked once.
     static let patience: TimeInterval = 180
+    /// Ports asked a container each try: a container exposing a range is asked it over several tries.
+    static let batch = 16
 
     /// Container ID → web port, for every running container that has one.
     func detect(_ containers: [ContainerView], closed: Set<String>) async -> [String: Int] {
@@ -135,19 +138,23 @@ final class WebPorts: @unchecked Sendable {
         let now = Date()
         let running = containers.filter { $0.isRunning && !$0.isKubernetes }
         for c in running {
-            let ports = Array(Set(c.ports.filter { $0.proto == "tcp" }.map(\.privatePort))).sorted()
+            let ports = Self.order(Array(Set(c.ports.filter { $0.proto == "tcp" }.map(\.privatePort))))
             if let p = Self.labelled(c) { out[c.id] = p; continue }
             if ports.contains(80) { out[c.id] = 80; continue }
             guard let ip = Aliases.open(c, closed: closed).first, !ports.isEmpty else { continue }
+            var start = 0
             if let k = known[c.id], k.ports == ports {
                 if let p = k.port { out[c.id] = p; continue }
-                guard now.timeIntervalSince(k.first) < Self.patience, now.timeIntervalSince(k.last) > 15 else { continue }
+                // next is 0 again once every port was asked.
+                guard now.timeIntervalSince(k.first) < Self.patience || k.next != 0, now.timeIntervalSince(k.last) > 15 else { continue }
+                start = k.next
                 known[c.id]?.last = now
             } else {
-                known[c.id] = (ports, nil, now, now)
+                known[c.id] = (ports, nil, now, now, 0)
             }
-            // shortcut: at most 8 ports a container; a container exposing a range gets its first 8 asked.
-            for p in ports.prefix(8) { probes.append((c.id, ip, p)) }
+            let chunk = ports[start..<min(start + Self.batch, ports.count)]
+            known[c.id]?.next = chunk.endIndex == ports.count ? 0 : chunk.endIndex
+            for p in chunk { probes.append((c.id, ip, p)) }
         }
         known = known.filter { k in running.contains { $0.id == k.key } }
         guard !probes.isEmpty else { return out }
@@ -174,10 +181,14 @@ final class WebPorts: @unchecked Sendable {
         c.labels["dev.harbor.http-port"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
     }
 
+    static let usual = [8080, 3000, 8000, 5000, 4000, 5173, 4200, 8888, 8081, 9000]
+
     /// The usual web ports first, then the lowest.
-    static func pick(_ ports: [Int]) -> Int {
-        let usual = [8080, 3000, 8000, 5000, 4000, 5173, 4200, 8888, 8081, 9000]
-        return usual.first(where: ports.contains) ?? ports.min()!
+    static func pick(_ ports: [Int]) -> Int { order(ports)[0] }
+
+    /// These ports in the order they're asked: the usual web ports, then the rest from the lowest.
+    static func order(_ ports: [Int]) -> [Int] {
+        usual.filter(ports.contains) + ports.filter { !usual.contains($0) }.sorted()
     }
 }
 

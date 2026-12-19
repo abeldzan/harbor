@@ -374,8 +374,9 @@ public struct ServiceRow: Sendable, Identifiable, Hashable {
     public let ports: [Port]
     public let selector: [String: String]
 
-    /// `web.default.svc.harbor.local`: the Mac's name for the cluster IP, which answers on every service port.
-    public var domain: String? { clusterIP.map { _ in "\(name).\(namespace).svc.\(Harbor.domain)" } }
+    /// `web.default.svc.harbor.local`: the Mac's name for the cluster IP, which answers on every service port; a
+    /// headless service's name answers with its pods' IPs. Nil for a headless service with no selector.
+    public var domain: String? { clusterIP != nil || !selector.isEmpty ? "\(name).\(namespace).svc.\(Harbor.domain)" : nil }
 
     /// The ports this service opens on the Mac's localhost, as Docker Desktop does: a LoadBalancer's own TCP
     /// ports, and every NodePort (a LoadBalancer has those too).

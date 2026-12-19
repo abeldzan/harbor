@@ -21,7 +21,13 @@ struct ContainerDetail: View {
             case .stats: StatsView(c: container)
             case .logs: LogsView(c: container)
             case .terminal:
-                if container.isRunning {
+                if container.isRunning, container.machine != nil {
+                    MachineTerminal(machine: container)
+                        .id(container.id)
+                        .padding(.leading, 8)
+                        .padding(.top, 4)
+                        .background(Color(nsColor: .textBackgroundColor))
+                } else if container.isRunning {
                     VStack(spacing: 0) {
                         Picker("Shell", selection: $model.debugShell) {
                             Text("Shell").tag(false)

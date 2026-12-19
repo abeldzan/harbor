@@ -7,14 +7,20 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 - **Domains**: `name.harbor.local`, and `service.project.harbor.local` for compose. Each container has its own IP,
   reachable from the Mac; unpublished ports work too. Inside containers, compose service names and
   `host.docker.internal` (the Mac) resolve.
+- **x86 images**: `linux/amd64` and `linux/386` images run and build next to arm64 ones, translated by FEX.
 - **Ports**: published ports (TCP and UDP) answer on localhost, like Docker Desktop. So do Kubernetes LoadBalancer services.
-- **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs). Edits on
-  the Mac reach file watchers in containers (inotify), so hot reload works.
+- **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs). Edits,
+  new files and deletions on the Mac reach file watchers in containers (inotify), so hot reload works.
 - **docker CLI**: the app carries docker, compose and buildx; Settings → General links them in when no Docker is
-  installed. The VM uses the Mac's proxy and the certificate authorities it trusts, and keeps its clock after sleep.
+  installed. The VM uses the Mac's proxy (a PAC file's too) and the certificate authorities it trusts, and keeps its
+  clock after sleep. Containers and builds get the proxy too, unless they set their own.
 - **From Docker Desktop**: Settings → General copies its images and volumes while it runs.
 - **Kubernetes**: Settings → Kubernetes runs k3s on the same Docker (images you build are usable by pods right away).
-  Pod, service and cluster DNS IPs are reachable from the Mac, and `harbor` becomes the kubectl context.
+  Pod, service and cluster DNS IPs are reachable from the Mac, and `harbor` becomes the kubectl context. Services are
+  `name.namespace.svc.harbor.local` (a headless one's name answers with its pods, each also `pod.name.namespace…`).
+- **Linux machines**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user (sudo, no password),
+  your Mac's files at /Users, and `name.harbor.local`. A shell from the app's Terminal tab or
+  `docker exec -it -u $USER name bash -l`. No systemd: they're containers.
 - **Memory**: the VM takes memory only as containers use it and gives back what they free within seconds.
   The memory setting is a ceiling, not a reservation.
 - **App**: containers grouped by compose project, with Info / Stats / Logs / Terminal tabs, plus images, volumes,
@@ -69,4 +75,4 @@ closes first.
 
 ## Not yet
 
-Linux machines, 32-bit x86 programs (x86-64 ones run through FEX).
+systemd in Linux machines.

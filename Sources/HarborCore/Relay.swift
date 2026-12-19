@@ -213,8 +213,8 @@ final class Relay: @unchecked Sendable {
 }
 
 /// A published UDP port on the Mac. Each client (address and port) gets its own connection through harbor-relay to a
-/// connected UDP socket in the VM, one datagram to a frame; a client quiet for two minutes is let go.
-/// shortcut: an empty datagram from the container ends its client's session (it reads as the end of the frames).
+/// connected UDP socket in the VM ("dgram:" target), one datagram to a frame; a client quiet for two minutes is let go.
+/// Each frame starts with a 0 byte, so an empty datagram isn't the empty frame that ends a connection.
 final class UDPRelay: @unchecked Sendable {
     private let fd: Int32
     private let target: String
@@ -247,7 +247,7 @@ final class UDPRelay: @unchecked Sendable {
     func stop() { _ = closed.set() }
 
     private func receive() {
-        var buf = [UInt8](repeating: 0, count: 4 + 65536)
+        var buf = [UInt8](repeating: 0, count: 5 + 65536)
         var swept = Date()
         while !closed.isSet {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -255,11 +255,12 @@ final class UDPRelay: @unchecked Sendable {
                 var peer = sockaddr_in()
                 var len = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = buf.withUnsafeMutableBytes { b in
-                    withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, b.baseAddress! + 4, 65536, 0, $0, &len) } }
+                    withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, b.baseAddress! + 5, 65536, 0, $0, &len) } }
                 }
                 // Only this Mac, unless ports are open to the network (as Relay's TCP ports).
-                if n > 0, !wildcard || Relay.exposeToNetwork || Relay.isLocal(peer.sin_addr), let up = session(peer) {
-                    _ = Relay.sendFrame(up, &buf, n)
+                if n >= 0, !wildcard || Relay.exposeToNetwork || Relay.isLocal(peer.sin_addr), let up = session(peer) {
+                    buf[4] = 0
+                    _ = Relay.sendFrame(up, &buf, n + 1)
                 }
             }
             if Date().timeIntervalSince(swept) > 10 {
@@ -278,14 +279,14 @@ final class UDPRelay: @unchecked Sendable {
         guard let up = Relay.open(target) else { return nil }
         lock.withLock { sessions[key] = (up, Date()) }
         Thread { [self] in
-            var buf = [UInt8](repeating: 0, count: 65536)
+            var buf = [UInt8](repeating: 0, count: 1 + 65536)
             var peer = peer
             while !closed.isSet {
                 let n = Relay.readFrame(up, &buf)
                 if n <= 0 { break }
                 lock.withLock { sessions[key]?.last = Date() }
                 _ = buf.withUnsafeBytes { b in
-                    withUnsafePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, b.baseAddress!, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+                    withUnsafePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, b.baseAddress! + 1, n - 1, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
                 }
             }
             // Only this thread closes the connection (the Mac closes first: see harbor-relay.c); others shut it down.
@@ -348,7 +349,10 @@ final class PortForwards: @unchecked Sendable {
             for p in c.ports where p.proto == "tcp" || p.proto == "udp" {
                 guard let pub = p.publicPort, !p.ip.contains(":") else { continue }
                 let udp = p.proto == "udp" ? "udp:" : ""
-                out["\(udp)\(p.ip.isEmpty ? "0.0.0.0" : p.ip):\(pub)"] = "\(p.proto):127.0.0.1:\(pub)"
+                // UDP goes to the container itself: docker-proxy drops empty datagrams (its copy loop writes nothing
+                // for a 0-byte read). A host-network container has no IP of its own, and no docker-proxy either.
+                let target = udp.isEmpty ? "tcp:127.0.0.1:\(pub)" : c.ipAddress.map { "dgram:\($0):\(p.privatePort)" } ?? "dgram:127.0.0.1:\(pub)"
+                out["\(udp)\(p.ip.isEmpty ? "0.0.0.0" : p.ip):\(pub)"] = target
             }
         }
         // A port bound on all addresses also covers loopback.

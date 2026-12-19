@@ -269,8 +269,8 @@ public enum VM {
 
     /// The certificate authorities the user or an admin trusts on the Mac (a company's that inspects TLS, mkcert's)
     /// and the Mac's HTTP proxies, for the guest from boot (harbor-init): docker pulls then work behind them.
-    /// shortcut: read at each VM start; a proxy set by a PAC file isn't followed, and containers and builds get
-    /// neither (Docker's own `proxies` in ~/.docker/config.json does that for them).
+    /// Read at each VM start. A proxy set by a PAC file (or found by auto-discovery) is the one it picks for Docker
+    /// Hub. The guest gives the proxy to dockerd, and to containers and builds that don't set their own (harbor-runc).
     static func writeHostConfig() {
         var pem = Data()
         for domain in [SecTrustSettingsDomain.user, .admin] {
@@ -280,8 +280,58 @@ public enum VM {
             pem += out as Data
         }
         try? pem.write(to: dir.appendingPathComponent("ca.pem"))
-        let proxies = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+        var proxies = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+        if proxies["HTTPEnable"] as? Int != 1, proxies["HTTPSEnable"] as? Int != 1, let (host, port) = autoProxy(proxies) {
+            for kind in ["HTTP", "HTTPS"] { proxies["\(kind)Enable"] = 1; proxies["\(kind)Proxy"] = host; proxies["\(kind)Port"] = port }
+        }
         try? proxyEnv(proxies).write(to: dir.appendingPathComponent("proxy.env"), atomically: true, encoding: .utf8)
+    }
+
+    /// The proxy a PAC file or auto-discovery in these settings picks for Docker Hub; nil for none or direct.
+    static func autoProxy(_ settings: [String: Any]) -> (String, Int)? {
+        let url = URL(string: "https://registry-1.docker.io/")! as CFURL
+        func first(_ list: [[String: Any]]) -> (String, Int)? {
+            for p in list {
+                let type = p[kCFProxyTypeKey as String] as? String
+                func script(_ js: String) -> [[String: Any]] {
+                    var err: Unmanaged<CFError>?
+                    return CFNetworkCopyProxiesForAutoConfigurationScript(js as CFString, url, &err)?.takeRetainedValue() as? [[String: Any]] ?? []
+                }
+                if type == kCFProxyTypeAutoConfigurationURL as String, let pac = p[kCFProxyAutoConfigurationURLKey as String] as? URL {
+                    // CFNetwork fetches only http(s) PAC files; a file:// one is read here.
+                    return first(pac.isFileURL ? script((try? String(contentsOf: pac, encoding: .utf8)) ?? "") : runPAC(pac as CFURL, url))
+                }
+                if type == kCFProxyTypeAutoConfigurationJavaScript as String, let js = p[kCFProxyAutoConfigurationJavaScriptKey as String] as? String {
+                    return first(script(js))
+                }
+                if type == kCFProxyTypeHTTP as String || type == kCFProxyTypeHTTPS as String,
+                   let host = p[kCFProxyHostNameKey as String] as? String, let port = p[kCFProxyPortNumberKey as String] as? Int {
+                    return (host, port)
+                }
+                if type == kCFProxyTypeNone as String { return nil }
+            }
+            return nil
+        }
+        return first(CFNetworkCopyProxiesForURL(url, settings as CFDictionary).takeRetainedValue() as? [[String: Any]] ?? [])
+    }
+
+    /// The proxies a PAC file at this URL gives for a URL: fetched and run by CFNetwork, waited for up to 5 seconds.
+    static func runPAC(_ pac: CFURL, _ url: CFURL) -> [[String: Any]] {
+        final class Result { var list: [[String: Any]] = []; var done = false }
+        let result = Result()
+        var ctx = CFStreamClientContext(version: 0, info: Unmanaged.passUnretained(result).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let source = CFNetworkExecuteProxyAutoConfigurationURL(pac, url, { info, list, _ in
+            let r = Unmanaged<Result>.fromOpaque(info).takeUnretainedValue()
+            // NULL when the PAC file can't be fetched or run, despite the non-optional type.
+            r.list = unsafeBitCast(list, to: CFArray?.self) as? [[String: Any]] ?? []
+            r.done = true
+        }, &ctx)
+        let mode = CFRunLoopMode("harbor.pac" as CFString)
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, mode)
+        let end = Date().addingTimeInterval(5)
+        while !result.done, Date() < end { _ = CFRunLoopRunInMode(mode, 0.1, true) }
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, mode)
+        return result.list
     }
 
     /// The guest's proxy variables for these system proxy settings (CFNetworkCopySystemProxySettings), as shell.

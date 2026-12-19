@@ -1,6 +1,7 @@
 // harbor-relay: the guest end of every connection from the Mac (Docker socket, published ports, API calls, shell
 // commands). It listens on vsock port 2377. Each connection starts with a line naming the target:
-// "unix:/var/run/docker.sock", "tcp:10.87.1.2:80", "udp:127.0.0.1:53", or "sh:COMMAND" (run with stdin, stdout and stderr connected).
+// "unix:/var/run/docker.sock", "tcp:10.87.1.2:80", "dgram:127.0.0.1:53" (UDP), or "sh:COMMAND" (run with stdin, stdout and
+// stderr connected).
 // After it, both directions carry frames (4-byte big-endian length, then data); an empty frame ends a direction:
 // from the Mac it half-closes the target, from here it says the target is done. The Mac then closes the connection,
 // and only then does this end close it. Two libkrun quirks make it so: its vsock proxy drops a connection that the
@@ -78,7 +79,7 @@ static char *read_line(int fd) {
 }
 
 // Connects to the target; for "sh:" also returns the command's pid.
-static int dial(const char *spec, pid_t *pid) {
+static int dial(const char *spec, pid_t *pid, int *dgram) {
     if (!strncmp(spec, "unix:", 5)) {
         int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         struct sockaddr_un a = {.sun_family = AF_UNIX};
@@ -88,12 +89,13 @@ static int dial(const char *spec, pid_t *pid) {
         if (fd >= 0) close(fd);
         return -1;
     }
-    // udp: a connected socket, so each frame is one datagram both ways (a published UDP port, see UDPRelay).
-    int udp = !strncmp(spec, "udp:", 4);
+    // dgram: a connected UDP socket, so each frame is one datagram both ways (a published UDP port, see UDPRelay).
+    int udp = !strncmp(spec, "dgram:", 6);
     if (udp || !strncmp(spec, "tcp:", 4)) {
+        const char *hostport = spec + (udp ? 6 : 4);
         char host[256];
-        if (strlen(spec + 4) >= sizeof host) return -1;
-        strcpy(host, spec + 4);
+        if (strlen(hostport) >= sizeof host) return -1;
+        strcpy(host, hostport);
         char *colon = strrchr(host, ':');
         if (!colon) return -1;
         *colon = 0;
@@ -106,6 +108,7 @@ static int dial(const char *spec, pid_t *pid) {
         if (ok) {
             int on = 1;
             if (!udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+            *dgram = udp;
             return fd;
         }
         if (fd >= 0) close(fd);
@@ -195,6 +198,8 @@ static int spawn(void *(*fn)(void *), void *arg) {
 
 struct conn {
     int vsock, target;
+    int dgram;    // UDP: each frame is one datagram after a 0 byte, so an empty one isn't the empty frame
+    int closing;  // set before upstream shuts the target: a shut UDP socket then reads as empty datagrams forever
     pid_t pid;
     sem_t upstream_done;
 };
@@ -216,8 +221,11 @@ static void *upstream(void *arg) {
             continue;
         }
         if (read_full(c->vsock, buf, len)) break;
-        if (!ended) write_full(c->target, buf, len);
+        if (ended) continue;
+        if (c->dgram) send(c->target, buf + 1, len - 1, 0);  // write_full would skip an empty datagram
+        else write_full(c->target, buf, len);
     }
+    __atomic_store_n(&c->closing, 1, __ATOMIC_SEQ_CST);
     shutdown(c->target, SHUT_RDWR);
     if (c->pid > 0) kill(-c->pid, SIGTERM);
     free(buf);
@@ -241,6 +249,15 @@ static void downstream(struct conn *c) {
                 continue;
             }
         }
+        if (c->dgram) {
+            ssize_t r = recv(c->target, buf + 5, CHUNK - 5, 0);
+            if (r < 0 || (r == 0 && __atomic_load_n(&c->closing, __ATOMIC_SEQ_CST))) break;
+            uint32_t len = htonl((uint32_t)r + 1);
+            memcpy(buf, &len, 4);
+            buf[4] = 0;
+            if (write_full(c->vsock, buf, 5 + (size_t)r)) break;
+            continue;
+        }
         // Header and data together fill one 64 KiB vsock packet; a full CHUNK would add a 4-byte packet per frame.
         ssize_t r = read(c->target, buf + 4, CHUNK - 4);
         if (r <= 0) break;
@@ -256,7 +273,7 @@ static void *serve(void *arg) {
     struct conn c = {.vsock = (int)(intptr_t)arg, .target = -1, .pid = 0};
     sem_init(&c.upstream_done, 0, 0);
     char *line = read_line(c.vsock);
-    if (line) c.target = dial(line, &c.pid);
+    if (line) c.target = dial(line, &c.pid, &c.dgram);
     free(line);
     int started = c.target >= 0 && spawn(upstream, &c) == 0;
     if (started) downstream(&c);
