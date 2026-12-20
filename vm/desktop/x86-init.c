@@ -30,6 +30,9 @@ int main(int argc, char **argv) {
         FILE *f = fopen("/proc/sys/fs/binfmt_misc/register", "w");
         if (!f || fputs(formats[k], f) < 0 || fclose(f)) return fail("registering FEX");
     }
+    // An update of systemd runs systemd-binfmt, which forgets every format: no program would start any more. It leaves
+    // them alone when it can't write here.
+    if (mount(NULL, "/proc/sys/fs/binfmt_misc", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL)) return fail("keeping FEX registered");
     if (!access("/init", X_OK)) {
         argv[0] = "/init";
         execv(argv[0], argv);

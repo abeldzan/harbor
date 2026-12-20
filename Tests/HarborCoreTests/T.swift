@@ -576,19 +576,24 @@ func fileBrowserUploads() async throws {
 
 @Test func desktopInstallersGetTheirAnswers() throws {
     let d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true)
-    let files = Dictionary(uniqueKeysWithValues: try DesktopSetup.ubuntu(d, password: "it's", key: "ssh-ed25519 AAAA harbor"))
-    let config = try #require(JSONSerialization.jsonObject(with: Data(files["user-data"]!.drop { $0 != "{" }.utf8)) as? [String: Any])
-    let script = try #require((config["runcmd"] as? [[String]])?.first?.last)
+    let scripts = try Desktops.systems.filter { $0.id != "omarchy" }.map { system in
+        let machine = Desktop(name: "box", system: system.id, user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true, x86: system.x86Only)
+        let files = Dictionary(uniqueKeysWithValues: try DesktopSetup.answers(machine, password: "it's", key: "ssh-ed25519 AAAA harbor"))
+        #expect(!files["user-data"]!.contains("it's"))  // only the password's hash
+        let config = try #require(JSONSerialization.jsonObject(with: Data(files["user-data"]!.drop { $0 != "{" }.utf8)) as? [String: Any])
+        let script = try #require((config["runcmd"] as? [[String]])?.first?.last)
+        #expect(script.contains("fex-emu") == system.x86Only && script.contains("AutomaticLogin=ada") != script.contains("User=ada"))
+        return script
+    }
     let finish = DesktopSetup.omarchyFinish(d, key: "ssh-ed25519 AAAA harbor")
-    #expect(!script.contains("fex-emu") && !finish.contains("fex-emu"))
-    for s in [script, finish] {
+    #expect(!finish.contains("fex-emu"))
+    for s in scripts + [finish] {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try s.write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
         #expect(Daemon.shell("/bin/bash", ["-n", file.path]) == "")  // it parses
         #expect(!s.contains("\\n            E"))  // here-documents end at the margin
     }
-    #expect(!files["user-data"]!.contains("it's"))  // only the password's hash
     #expect(d.address == "10.88.3.2" && d.domain == "box.harbor.local")
     let disk = try #require(try DesktopSetup.omarchy(d, password: "x").first { $0.0 == "user_configuration.json" })
     #expect((try JSONSerialization.jsonObject(with: Data(disk.1.utf8)) as? [String: Any])?["hostname"] as? String == "box")

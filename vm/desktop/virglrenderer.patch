@@ -857,13 +857,60 @@ index 162255e..4749980 100644
           close(blob_info.fd.fd);
        if (blob_info.gbm_bo)
 diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-index e1dee8e..3229209 100644
+index e1dee8e..38f0e1f 100644
 --- a/src/venus/vkr_image.c
 +++ b/src/venus/vkr_image.c
-@@ -8,6 +8,67 @@
+@@ -8,6 +8,117 @@
  #include "vkr_image_gen.h"
  #include "vkr_physical_device.h"
  
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++
++/* MoltenVK gives a linear image the smallest row pitch that Metal's alignment for its
++ * format allows. Raising that alignment, for one image at a time, gives it a pitch that
++ * the guest has chosen: Mesa pads the rows of what X11 applications present to 256 bytes.
++ */
++static _Thread_local uintptr_t vkr_row_alignment;
++static uintptr_t (*vkr_metal_row_alignment)(id, SEL, uintptr_t);
++
++static uintptr_t
++vkr_get_row_alignment(id device, SEL sel, uintptr_t format)
++{
++   const uintptr_t least = vkr_metal_row_alignment(device, sel, format);
++   return vkr_row_alignment > least ? vkr_row_alignment : least;
++}
++
++static void
++vkr_hook_row_alignment(void)
++{
++   id (*create)(void) = (id(*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
++   id device = create ? create() : NULL;
++   const SEL sel = sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");
++   Method method = device ? class_getInstanceMethod(object_getClass(device), sel) : NULL;
++   if (!method)
++      return;
++   vkr_metal_row_alignment = (uintptr_t(*)(id, SEL, uintptr_t))method_getImplementation(method);
++   method_setImplementation(method, (IMP)vkr_get_row_alignment);
++}
++
++static void
++vkr_set_row_alignment(uint64_t pitch)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++   pthread_once(&once, vkr_hook_row_alignment);
++   /* the largest power of two the pitch is a multiple of */
++   vkr_row_alignment = pitch & -pitch;
++}
++#else
++static void
++vkr_set_row_alignment(UNUSED uint64_t pitch)
++{
++}
++#endif
++
 +/* Make a guest dma-buf image a plain linear one. */
 +static VkResult
 +vkr_image_emulate_modifier(struct vkr_device *dev, VkImageCreateInfo *info)
@@ -895,7 +942,10 @@ index e1dee8e..3229209 100644
 +   if (!one)
 +      return VK_SUCCESS;
 +
-+   /* The host picks the pitch itself: refuse a buffer laid out in another way. */
++   /* The host picks the pitch itself: refuse a buffer laid out in another way. The
++    * alignment stays for the image itself, which is created next.
++    */
++   vkr_set_row_alignment(one->pPlaneLayouts[0].rowPitch);
 +   struct vn_device_proc_table *vk = &dev->proc_table;
 +   const VkDevice handle = dev->base.handle.device;
 +   VkImage probe;
@@ -928,19 +978,20 @@ index e1dee8e..3229209 100644
  static void
  vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCreateImage *args)
-@@ -31,6 +92,11 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -31,7 +142,11 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
      * situation because the app does not consider the memory external.
      */
  
+-   vkr_image_create_and_add(dispatch->data, args);
 +   struct vkr_device *dev = vkr_device_from_handle(args->device);
 +   args->ret = vkr_image_emulate_modifier(dev, (void *)args->pCreateInfo);
-+   if (args->ret != VK_SUCCESS)
-+      return;
-+
-    vkr_image_create_and_add(dispatch->data, args);
++   if (args->ret == VK_SUCCESS)
++      vkr_image_create_and_add(dispatch->data, args);
++   vkr_set_row_alignment(0);
  }
  
-@@ -129,6 +195,7 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+ static void
+@@ -129,6 +244,7 @@ vkr_dispatch_vkGetImageSubresourceLayout(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -948,7 +999,7 @@ index e1dee8e..3229209 100644
     vn_replace_vkGetImageSubresourceLayout_args_handle(args);
     vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
                                   args->pLayout);
-@@ -142,6 +209,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+@@ -142,6 +258,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -957,7 +1008,7 @@ index e1dee8e..3229209 100644
     vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
     vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
                                    args->pLayout);
-@@ -155,6 +224,11 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+@@ -155,6 +273,11 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -969,7 +1020,7 @@ index e1dee8e..3229209 100644
     vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
     vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
  }
-@@ -167,6 +241,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+@@ -167,6 +290,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -982,7 +1033,7 @@ index e1dee8e..3229209 100644
     vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
     args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
                                                            args->pProperties);
-@@ -224,6 +304,9 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+@@ -224,6 +353,9 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -992,7 +1043,7 @@ index e1dee8e..3229209 100644
     vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
     vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
                                          args->pMemoryRequirements);
-@@ -240,6 +323,9 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+@@ -240,6 +372,9 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  

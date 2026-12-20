@@ -21,11 +21,12 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 - **Linux machines**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user (sudo, no password),
   your Mac's files at /Users, and `name.harbor.local`. A shell from the app's Terminal tab or `hb shell name`.
   No systemd: they're containers.
-- **Linux desktops**: a machine can have a screen instead: Ubuntu (GNOME) or Omarchy (Hyprland), drawn by the Mac's
-  GPU, in the app or in a window of its own (full screen too). Each is a VM of its own with sound, a network, a shared
-  clipboard and the Mac's files at /Users; its screen follows the window's size. It goes on when the window closes.
-  Each comes for ARM or for Intel (x86-64): choose ARM unless a program needs Intel, as FEX translates everything an
-  Intel one runs, which is slower. Debuggers (ptrace) and AppArmor don't work in those.
+- **Linux desktops**: a machine can have a screen instead: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy
+  (Hyprland), drawn by the Mac's GPU, in the app or in a window of its own (full screen too). Each is a VM of its own
+  with sound, a network, a shared clipboard and the Mac's files at /Users; its screen follows the window's size. It
+  goes on when the window closes. Each comes for ARM or for Intel (x86-64), but CachyOS only for Intel: choose ARM
+  unless a program needs Intel, as FEX translates everything an Intel one runs, which is slower. Debuggers (ptrace) and
+  AppArmor don't work in those.
 - **hb command**: `hb MACHINE` opens a shell in a Linux machine (`hb MACHINE CMD` runs one command), `hb shell NAME`
   in a container or pod too; `hb ls`, `hb run`, `hb logs`,
   `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest. `hb` alone explains each. Settings → General installs it.

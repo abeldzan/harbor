@@ -124,10 +124,11 @@ struct NewMachineSheet: View {
                     Picker("System", selection: $system) {
                         ForEach(Desktops.systems) { Text("\($0.name) (\($0.detail))").tag($0) }
                     }
-                    Picker("Processor", selection: $x86) {
+                    Picker("Processor", selection: system.x86Only ? .constant(true) : $x86) {
                         Text("ARM (as fast as your Mac)").tag(false)
                         Text("Intel x86-64 (translated, slower)").tag(true)
                     }
+                    .disabled(system.x86Only)
                     SecureField("Password", text: $password, prompt: Text("Required"))
                 } else {
                     Picker("Distribution", selection: $distro) {
@@ -160,7 +161,7 @@ struct NewMachineSheet: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     if hasDesktop {
-                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: x86)
+                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: isX86)
                     } else {
                         model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
                     }
@@ -180,7 +181,7 @@ struct NewMachineSheet: View {
             }
             Group {
                 if hasDesktop {
-                    Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: x86), countStyle: .file)) the first time, then installs, which takes \(x86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them\(sharesFiles ? ", and your Mac's files are at /Users" : "").")
+                    Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: isX86), countStyle: .file)) the first time, then installs, which takes \(isX86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them\(sharesFiles ? ", and your Mac's files are at /Users" : "").")
                 } else {
                     Text("Your user \(NSUserName()) with sudo, your Mac's files at /Users, and the name \(effectiveName).\(Harbor.domain). Intel machines run through translation, slower than Apple silicon ones.")
                 }
@@ -190,7 +191,8 @@ struct NewMachineSheet: View {
         .font(.caption)
     }
 
-    var defaultName: String { hasDesktop ? "\(system.id)-\(x86 ? "intel" : "desktop")" : distro.id }
+    var isX86: Bool { x86 || hasDesktop && system.x86Only }
+    var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 ? "intel" : "desktop")" : distro.id }
     var effectiveName: String { name.isEmpty ? defaultName : name }
     /// Up to three quarters of the Mac's memory.
     var memorySizes: [Int] {

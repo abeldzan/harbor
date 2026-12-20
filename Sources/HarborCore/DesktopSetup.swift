@@ -26,7 +26,14 @@ enum DesktopSetup {
         let common = "rw page_reporting.page_reporting_delay_ms=250 \(consoles)"
         let initrd = d.isX86 ? x86Initrd : nil
         guard d.system == "omarchy" else {
-            return Boot(kernel: kernel, initrd: initrd, cmdline: "root=/dev/vda1 \(common)", installer: image == nil ? [] : [answers])
+            // A cloud image, whose own boot loader and kernel aren't used.
+            let root = switch d.system {
+            // The boot's animation held it up for seconds.
+            case "fedora": "/dev/vda\(d.isX86 ? 3 : 2) rootfstype=btrfs rootflags=subvol=root plymouth.enable=0 systemd.gpt_auto=0"
+            case "cachyos": "/dev/vda3 rootfstype=btrfs systemd.gpt_auto=0"
+            default: "/dev/vda1"
+            }
+            return Boot(kernel: kernel, initrd: initrd, cmdline: "root=\(root) \(common)", installer: image == nil ? [] : [answers])
         }
         guard let image else { return Boot(kernel: kernel, initrd: initrd, cmdline: "root=/dev/vda rootfstype=btrfs rootflags=subvol=@ \(common)") }
         var boot = Boot(kernel: dir.appendingPathComponent("installer-kernel"), initrd: dir.appendingPathComponent("installer-initrd"), cmdline: "",
@@ -87,6 +94,16 @@ enum DesktopSetup {
 
     static var timezone: String { TimeZone.current.identifier }
 
+    /// What its installation asks for, as files.
+    static func answers(_ d: Desktop, password: String, key: String) throws -> [(String, String)] {
+        switch d.system {
+        case "omarchy": try omarchy(d, password: password)
+        case "fedora": try fedora(d, password: password, key: key)
+        case "cachyos": try cachyos(d, password: password, key: key)
+        default: try ubuntu(d, password: password, key: key)
+        }
+    }
+
     // MARK: Ubuntu
 
     /// Ubuntu's cloud image has no desktop. cloud-init, which it carries, makes the user and runs the script that adds
@@ -107,25 +124,7 @@ enum DesktopSetup {
             stage "Installing the desktop"
             apt-get install -y $P
             stage "Setting up"
-            printf '\(graphics.joined(separator: "\\n"))\\n' >> /etc/environment
-            mkdir -p /etc/gdm3
-            printf '[daemon]\\nAutomaticLoginEnable=true\\nAutomaticLogin=\(d.user)\\n' > /etc/gdm3/custom.conf
-            # The Mac locks its own screen, and a machine in a window needn't blank its. Its keypad has no Num Lock, and it has
-            # already made the mouse faster.
-            cat > /usr/share/glib-2.0/schemas/90_harbor.gschema.override <<'E'
-            [org.gnome.desktop.session]
-            idle-delay=uint32 0
-            [org.gnome.desktop.screensaver]
-            lock-enabled=false
-            [org.gnome.settings-daemon.plugins.power]
-            sleep-inactive-ac-type='nothing'
-            [org.gnome.desktop.peripherals.keyboard]
-            numlock-state=true
-            [org.gnome.desktop.peripherals.mouse]
-            accel-profile='flat'
-            E
-            glib-compile-schemas /usr/share/glib-2.0/schemas
-            # NetworkManager has the network, so the desktop shows it and can change it.
+            \(gnome(d, gdm: "/etc/gdm3"))# NetworkManager has the network, so the desktop shows it and can change it.
             rm -f /etc/netplan/*.yaml
             printf 'network:\\n  version: 2\\n  renderer: NetworkManager\\n' > /etc/netplan/01-network-manager-all.yaml
             chmod 600 /etc/netplan/01-network-manager-all.yaml
@@ -139,6 +138,38 @@ enum DesktopSetup {
             touch /run/harbor/installed
             poweroff
             """
+        return try cloudInit(d, password: password, key: key, admins: "sudo", script: script)
+    }
+
+    // MARK: GNOME
+
+    /// GNOME as a desktop in a window should be. `gdm` is where the login screen's settings are.
+    static func gnome(_ d: Desktop, gdm: String) -> String {
+        """
+        printf '\(graphics.joined(separator: "\\n"))\\n' >> /etc/environment
+        mkdir -p \(gdm)
+        printf '[daemon]\\nAutomaticLoginEnable=true\\nAutomaticLogin=\(d.user)\\n' > \(gdm)/custom.conf
+        # The Mac locks its own screen, and a machine in a window needn't blank its. Its keypad has no Num Lock, and it has
+        # already made the mouse faster.
+        cat > /usr/share/glib-2.0/schemas/90_harbor.gschema.override <<'E'
+        [org.gnome.desktop.session]
+        idle-delay=uint32 0
+        [org.gnome.desktop.screensaver]
+        lock-enabled=false
+        [org.gnome.settings-daemon.plugins.power]
+        sleep-inactive-ac-type='nothing'
+        [org.gnome.desktop.peripherals.keyboard]
+        numlock-state=true
+        [org.gnome.desktop.peripherals.mouse]
+        accel-profile='flat'
+        E
+        glib-compile-schemas /usr/share/glib-2.0/schemas
+
+        """
+    }
+
+    /// The answers for cloud-init, which the cloud images of distributions carry: it makes the user and runs `script`.
+    static func cloudInit(_ d: Desktop, password: String, key: String, admins: String, script: String) throws -> [(String, String)] {
         // JSON is YAML too, and quotes anything.
         let config: [String: Any] = [
             "hostname": d.name,
@@ -148,13 +179,136 @@ enum DesktopSetup {
             "users": [
                 ["name": "root", "ssh_authorized_keys": [key]],
                 ["name": d.user, "uid": 1000, "gecos": NSFullUserName(), "shell": "/bin/bash", "lock_passwd": false, "hashed_passwd": PasswordHash.sha512(password),
-                 "groups": ["adm", "sudo", "video", "render", "audio"], "sudo": "ALL=(ALL) NOPASSWD:ALL"] as [String: Any],
+                 "groups": ["adm", admins, "video", "render", "audio"], "sudo": "ALL=(ALL) NOPASSWD:ALL"] as [String: Any],
             ],
             "runcmd": [["bash", "-c", script]],
         ]
         let json = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return [("user-data", "#cloud-config\n" + String(decoding: json, as: UTF8.self) + "\n"),
                 ("meta-data", "instance-id: \(d.name)-\(UUID().uuidString)\nlocal-hostname: \(d.name)\n")]
+    }
+
+    // MARK: Fedora
+
+    /// Fedora's cloud image, made into Fedora Workstation the same way, without LibreOffice and what only a real computer or
+    /// another kind of virtual machine needs, which would double the download.
+    static func fedora(_ d: Desktop, password: String, key: String) throws -> [(String, String)] {
+        let script = reporting + translator(d) + """
+            printf 'max_parallel_downloads=10\\n' >> /etc/dnf/dnf.conf
+            stage "Getting the list of packages"
+            # The mirrors that Fedora offers differ a thousandfold in speed here: install from the quickest four.
+            export V=$(rpm -E %fedora) A=$(rpm -E %_arch)
+            speed() {
+                curl -fsL -m 5 -o /dev/null "$1/updates/$V/Everything/$A/repodata/repomd.xml" || return 0
+                curl -fsL -m 4 -o /dev/null -w "%{speed_download} $1\\n" "$1/releases/$V/Everything/$A/os/images/boot.iso" || true
+            }
+            export -f speed
+            best=$(curl -fsSL -m 20 --retry 10 --retry-delay 2 --retry-all-errors "https://mirrors.fedoraproject.org/metalink?repo=fedora-$V&arch=$A" | grep -o 'https://[^<]*/releases/' | sed 's,/releases/$,,' |
+                sort -u | xargs -P 12 -I{} bash -c 'speed {}' | sort -rn | head -4 | cut -d' ' -f2) || true
+            echo "Quickest mirrors:" $best
+            if [ -n "$best" ]; then
+                mkdir -p /etc/dnf/repos.override.d
+                printf '[fedora]\\nmetalink=\\nbaseurl=%s\\n[updates]\\nmetalink=\\nbaseurl=%s\\n' "$(printf "%s/releases/$V/Everything/$A/os/ " $best)" \\
+                    "$(printf "%s/updates/$V/Everything/$A/ " $best)" > /etc/dnf/repos.override.d/harbor.repo
+            fi
+            for i in 1 2 3 4 5; do dnf -y makecache && break; sleep 3; done
+            # Harbor's kernel runs this machine.
+            dnf -y remove 'kernel*'
+            # Before the firewall, which then leaves the ports of programs the user starts open.
+            dnf -y swap fedora-release-identity-cloud fedora-release-identity-workstation
+            P="@workstation-product-environment spice-vdagent openssh-server mesa-vulkan-drivers --allowerasing
+                --exclude=kernel*,libreoffice*,unoconv,gnome-boxes,gnome-initial-setup,gnome-tour,*-firmware,qemu-*,hyperv*,open-vm-tools*,virtualbox*,tuned*,thermald,mcelog,intel-lpmd,nfs-utils"
+            stage "Downloading the desktop"
+            for i in 1 2 3 4 5; do dnf -y install --downloadonly $P && break; sleep 3; done
+            stage "Installing the desktop"
+            dnf -y install $P
+            # Or the desktop's first message is that there are updates.
+            dnf -y upgrade "--exclude=kernel*"
+            stage "Setting up"
+            \(gnome(d, gdm: "/etc/gdm"))# NetworkManager makes a connection of its own, which the desktop shows.
+            rm -f /etc/NetworkManager/system-connections/cloud-init-*
+            \(mounts(d))touch /etc/cloud/cloud-init.disabled
+            systemctl set-default graphical.target
+            rm -f /etc/dnf/repos.override.d/harbor.repo
+            dnf clean packages
+            fstrim / || true
+            sync
+            touch /run/harbor/installed
+            poweroff
+            """
+        return try cloudInit(d, password: password, key: key, admins: "wheel", script: script)
+    }
+
+    // MARK: CachyOS
+
+    /// CachyOS has no cloud image. It is Arch Linux with repositories and settings of its own, so this makes Arch's into what
+    /// its installer makes with KDE Plasma, less what only a real computer needs. Its packages for newer processors
+    /// (x86-64-v3) are left out: the Mac's processor has no 256-bit registers, so FEX runs each such instruction as two.
+    static func cachyos(_ d: Desktop, password: String, key: String) throws -> [(String, String)] {
+        let script = reporting + translator(d) + """
+            stage "Getting the list of packages"
+            systemctl start pacman-init.service || true
+            # Its signing key, known by its fingerprint.
+            for i in 1 2 3 4 5; do pacman-key --keyserver hkps://keyserver.ubuntu.com --recv-keys 882DCFE48E2051D48E2562ABF3B607488DB35A47 && break; sleep 3; done
+            pacman-key --lsign-key 882DCFE48E2051D48E2562ABF3B607488DB35A47
+            printf 'Server = https://cdn77.cachyos.org/repo/$arch/$repo\\n' > /etc/pacman.d/cachyos-mirrorlist
+            sed -i -e 's/^#*ParallelDownloads.*/ParallelDownloads = 10/' -e 's/^#Color/Color/' \\
+                -e 's|^\\[core\\]|[cachyos]\\nInclude = /etc/pacman.d/cachyos-mirrorlist\\n\\n[core]|' /etc/pacman.conf
+            # The quickest mirrors here, then Arch's own, which can be very slow.
+            for i in 1 2 3 4 5; do pacman -Sy --noconfirm --needed reflector && break; sleep 3; done
+            if reflector --protocol https --age 12 --completion-percent 100 --score 40 --fastest 6 --threads 4 --connection-timeout 3 --download-timeout 5 --save /tmp/mirrors; then
+                cat /etc/pacman.d/mirrorlist >> /tmp/mirrors
+                cat /tmp/mirrors > /etc/pacman.d/mirrorlist
+            fi
+            # Harbor's kernel runs this machine, without a boot loader or an initramfs.
+            pacman -Rns --noconfirm $(pacman -Qq linux mkinitcpio grub 2>/dev/null)
+            P="cachyos-hooks cachyos-keyring cachyos-mirrorlist cachyos-rate-mirrors cachyos-hello cachyos-packageinstaller cachyos-settings
+                cachyos-micro-settings cachyos-wallpapers cachyos-fish-config cachyos-zsh-config
+                base-devel bind inetutils less logrotate lsb-release man-db man-pages texinfo usbutils which python
+                networkmanager nss-mdns avahi ufw pacman-contrib pkgfile rebuild-detector reflector
+                accountsservice bash-completion ffmpegthumbnailer gst-libav gst-plugin-pipewire gst-plugins-bad gst-plugins-ugly plocate
+                poppler-glib xdg-user-dirs xdg-utils unrar unzip awesome-terminal-fonts noto-fonts noto-fonts-emoji noto-fonts-cjk
+                cantarell-fonts ttf-dejavu ttf-liberation ttf-opensans ttf-meslo-nerd
+                alsa-plugins alsa-utils pavucontrol pipewire-pulse pipewire-alsa wireplumber realtime-privileges mesa-utils upower
+                alacritty btop duf git glances meld nano-syntax-highlighting fastfetch rsync wget ripgrep micro nano vim openssh
+                ark breeze-gtk cachy-update cachyos-emerald-kde-theme-git cachyos-kde-settings cachyos-nord-kde-theme-git char-white dolphin
+                ffmpegthumbs filelight gwenview haruna kate kcalc kde-gtk-config kdeconnect kdegraphics-thumbnailers kdeplasma-addons kdialog
+                kinfocenter kio-admin konsole kscreen kwallet-pam kwalletmanager partitionmanager phonon-qt6-vlc plasma-browser-integration
+                plasma-desktop plasma-nm plasma-pa plasma-systemmonitor powerdevil plasma-login-manager spectacle tesseract-data-eng
+                xsettingsd firefox wl-clipboard vulkan-virtio"
+            stage "Downloading the desktop"
+            for i in 1 2 3 4 5; do pacman -Syuw --noconfirm --needed $P && break; sleep 3; done
+            stage "Installing the desktop"
+            pacman -Su --noconfirm --needed --overwrite /etc/pacman.d/cachyos-mirrorlist $P
+            stage "Setting up"
+            printf '\(graphics.joined(separator: "\\n"))\\n' >> /etc/environment
+            mkdir -p /etc/plasmalogin.conf.d
+            printf '[Autologin]\\nUser=\(d.user)\\nSession=plasma\\n' > /etc/plasmalogin.conf.d/harbor.conf
+            # The Mac locks its own screen, and a machine in a window needn't blank its. Its keypad has no Num Lock, and it has
+            # already made the mouse faster.
+            printf '[Daemon]\\nAutolock=false\\nLockOnResume=false\\n' > /etc/xdg/kscreenlockerrc
+            printf '[AC][Display]\\nDimDisplayWhenIdle=false\\nTurnOffDisplayWhenIdle=false\\n\\n[AC][SuspendAndShutdown]\\nAutoSuspendAction=0\\n' > /etc/xdg/powerdevilrc
+            printf '[Keyboard]\\nNumLock=0\\n\\n[Libinput][Defaults][Pointer]\\nPointerAccelerationProfile=1\\n' > /etc/xdg/kcminputrc
+            # What its installer does for a user: the settings new users get, and fish.
+            runuser -u \(d.user) -- cp -rnT /etc/skel /home/\(d.user)
+            chsh -s /usr/bin/fish \(d.user)
+            cd /
+            \(clipboardFiles(d))systemctl --global enable harbor-clipboard.service
+            # NetworkManager has the network, so the desktop shows it and can change it.
+            rm -f /etc/systemd/network/* /etc/netplan/*
+            systemctl disable systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service || true
+            # The first crashes under FEX and starts again forever; the second keeps the machine "starting" until the clock is set.
+            systemctl disable ananicy-cpp systemd-time-wait-sync || true
+            systemctl enable NetworkManager avahi-daemon systemd-timesyncd fstrim.timer plasmalogin.service
+            \(mounts(d))touch /etc/cloud/cloud-init.disabled
+            systemctl set-default graphical.target
+            rm -rf /var/cache/pacman/pkg/*
+            fstrim / || true
+            sync
+            touch /run/harbor/installed
+            poweroff
+            """
+        return try cloudInit(d, password: password, key: key, admins: "wheel", script: script)
     }
 
     // MARK: Omarchy
@@ -224,10 +378,23 @@ enum DesktopSetup {
         done
         """#
 
-    static let omarchyClipboard = #"""
+    /// Writes `waylandClipboard` and what starts it into the system in the current folder.
+    static func clipboardFiles(_ d: Desktop) -> String {
+        """
+        cat > usr/local/bin/harbor-clipboard <<'E'
+        \(waylandClipboard)
+        E
+        chmod 755 usr/local/bin/harbor-clipboard
+        printf '[Unit]\\nDescription=Share the clipboard with the Mac\\nPartOf=graphical-session.target\\nAfter=graphical-session.target\\n[Service]\\nExecStart=/usr/local/bin/harbor-clipboard\\nRestart=always\\nRestartSec=1\\n[Install]\\nWantedBy=graphical-session.target\\n' > etc/systemd/user/harbor-clipboard.service
+        echo 'SUBSYSTEM=="virtio-ports", ATTR{name}=="com.redhat.spice.0", OWNER="\(d.user)", MODE="0600"' > etc/udev/rules.d/90-harbor-clipboard.rules
+
+        """
+    }
+
+    static let waylandClipboard = #"""
         #!/usr/bin/python3
         """Shares the clipboard with the Mac, over the port the SPICE agent uses, with its protocol. The agent itself works
-        through X11, whose clipboard Hyprland keeps apart from Wayland's while no X11 window has the focus."""
+        through X11, whose clipboard Hyprland and KWin keep apart from Wayland's while no X11 window has the focus."""
         import os, struct, subprocess, sys, threading
 
         CLIPBOARD, CAPABILITIES, GRAB, REQUEST, RELEASE = 4, 6, 7, 8, 9
@@ -346,13 +513,7 @@ enum DesktopSetup {
             printf '[Unit]\\nDescription=Follow the size of the Harbor window\\nStartLimitIntervalSec=0\\n[Service]\\nExecStart=/usr/local/bin/harbor-screen\\n[Install]\\nWantedBy=graphical.target\\n' > etc/systemd/system/harbor-screen.service
             echo 'ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl --no-block restart harbor-screen.service"' > etc/udev/rules.d/90-harbor-screen.rules
             arch-chroot /mnt systemctl enable harbor-screen.service
-            cat > usr/local/bin/harbor-clipboard <<'E'
-            \(omarchyClipboard)
-            E
-            chmod 755 usr/local/bin/harbor-clipboard
-            printf '[Unit]\\nDescription=Share the clipboard with the Mac\\nPartOf=graphical-session.target\\nAfter=graphical-session.target\\n[Service]\\nExecStart=/usr/local/bin/harbor-clipboard\\nRestart=always\\nRestartSec=1\\n[Install]\\nWantedBy=graphical-session.target\\n' > etc/systemd/user/harbor-clipboard.service
-            echo 'SUBSYSTEM=="virtio-ports", ATTR{name}=="com.redhat.spice.0", OWNER="\(d.user)", MODE="0600"' > etc/udev/rules.d/90-harbor-clipboard.rules
-            arch-chroot /mnt systemctl --global enable harbor-clipboard.service
+            \(clipboardFiles(d))arch-chroot /mnt systemctl --global enable harbor-clipboard.service
             # Harbor's kernel boots the machine, from a disk without a boot partition or encryption.
             grep btrfs etc/fstab > etc/fstab.new
             mv etc/fstab.new etc/fstab

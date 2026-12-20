@@ -38,10 +38,10 @@ static int32_t configure(void *i, uint32_t s, uint32_t dw, uint32_t dh, uint32_t
     static uint32_t last;
     if ((int)w == width && (int)h == height && format == last) return 0;  // a page flip
     uint32_t px = format == KRUN_DISPLAY_FORMAT_R8G8B8A8_UNORM || format == KRUN_DISPLAY_FORMAT_R8G8B8X8_UNORM ? 'RGBA' : 'BGRA';
-    IOSurfaceRef made[surfaces] = {0};
+    IOSurfaceRef made[surfaces] = {0};  // rows in 16s: Metal aborts otherwise, as with Linux's 1366x768
     for (int k = 0; k < surfaces; k++) {
         made[k] = IOSurfaceCreate((CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
-                                                     (id)kIOSurfaceBytesPerRow: @(w * 4), (id)kIOSurfacePixelFormat: @(px)});
+                                                     (id)kIOSurfaceBytesPerRow: @((w * 4 + 15) & ~15), (id)kIOSurfacePixelFormat: @(px)});
         if (made[k]) continue;
         while (k--) CFRelease(made[k]);
         return KRUN_DISPLAY_ERR_INTERNAL;
@@ -80,6 +80,10 @@ static int32_t alloc_frame(void *i, uint32_t s, uint8_t **buffer, size_t *size) 
 }
 
 static int32_t present(void *i, uint32_t s, uint32_t frame, const struct krun_rect *r) {
+    // libkrun wrote the rows one right after the other.
+    uint8_t *base = IOSurfaceGetBaseAddress(pool[frame]);
+    size_t row = IOSurfaceGetBytesPerRow(pool[frame]), tight = (size_t)width * 4;
+    if (row != tight) for (size_t y = height; y-- > 1;) memmove(base + y * row, base + y * tight, tight);
     IOSurfaceUnlock(pool[frame], 0, NULL);
     pthread_mutex_lock(&lock);
     waiting = false; newest.memory = NULL;

@@ -53,7 +53,7 @@ struct DesktopBadge: View {
     var size: CGFloat = Metrics.rowIcon
 
     var body: some View {
-        ImageBadge(image: desktop.system == "omarchy" ? "archlinux" : desktop.system, size: size, dim: state != .running,
+        ImageBadge(image: ["omarchy", "cachyos"].contains(desktop.system) ? "archlinux" : desktop.system, size: size, dim: state != .running,
                    dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer")
     }
 }

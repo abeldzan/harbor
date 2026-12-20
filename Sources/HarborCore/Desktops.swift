@@ -34,6 +34,8 @@ public enum Desktops {
         /// What is downloaded the first time, in bytes, for arm64 and for x86-64.
         let downloads: (arm: Int64, x86: Int64)
         public let minimumDiskGiB: Int
+        /// There is no version of it for ARM.
+        public var x86Only = false
         public func download(x86: Bool) -> Int64 { x86 ? downloads.x86 : downloads.arm }
         public static func == (a: System, b: System) -> Bool { a.id == b.id }
         public func hash(into h: inout Hasher) { h.combine(id) }
@@ -41,6 +43,8 @@ public enum Desktops {
 
     public static let systems = [
         System(id: "ubuntu", name: "Ubuntu 26.04", detail: "GNOME", downloads: (929_000_000, 846_000_000), minimumDiskGiB: 20),
+        System(id: "fedora", name: "Fedora 45", detail: "GNOME", downloads: (596_705_280, 606_732_288), minimumDiskGiB: 20),
+        System(id: "cachyos", name: "CachyOS", detail: "KDE Plasma", downloads: (0, 569_732_096), minimumDiskGiB: 20, x86Only: true),
         System(id: "omarchy", name: "Omarchy 4.6", detail: "Arch Linux with Hyprland", downloads: (5_991_102_464, 6_427_947_008), minimumDiskGiB: 30),
     ]
 
@@ -123,6 +127,7 @@ public enum Desktops {
         guard !password.isEmpty else { throw VM.Failure("The machine needs a password.") }
         guard !FileManager.default.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
 
+        let x86 = x86 || system.x86Only
         let image = try await Self.image(system, x86: x86, progress: progress)
         let fm = FileManager.default
         guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
@@ -169,6 +174,15 @@ public enum Desktops {
         if system.id == "omarchy" {
             url = URL(string: "https://iso.omarchy.org/omarchy-4.6.1-\(x86 ? "x86" : "aarch64").iso")!
             sha256 = x86 ? "9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594" : "22a8bed537f8983c06c2ce262f73810ea6f382ffd48807b1df221e48e2f0c37d"
+        } else if system.id == "fedora" {
+            // Not download.fedoraproject.org: the mirrors it chooses can be very slow.
+            let arch = x86 ? "x86_64" : "aarch64"
+            url = URL(string: "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/\(arch)/images/Fedora-Cloud-Base-Generic-45-1.4.\(arch).qcow2")!
+            sha256 = x86 ? "50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0" : "1632acc8bc14d45b6c9596a0acc71b070d3748d1abdcf1a519be5c983bb0286c"
+        } else if system.id == "cachyos" {
+            // Arch Linux's image: see DesktopSetup.cachyos.
+            url = URL(string: "https://geo.mirror.pkgbuild.com/images/v20261215.640028/Arch-Linux-x86_64-cloudimg-20261215.640028.qcow2")!
+            sha256 = "3de1de012f79d1a1f7b06be245563f37074f02502361016419e3dcb35e64cb29"
         } else {
             // Ubuntu replaces the image with its updates; the checksum comes from the same place.
             url = URL(string: "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-\(x86 ? "amd64" : "arm64").img")!
@@ -190,7 +204,7 @@ public enum Desktops {
     static func prepareDisk(_ d: Desktop, image: URL, gib: Int, password: String) throws {
         let disk = file(d, "disk.img")
         guard FileManager.default.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw VM.Failure("Could not create \(disk.path)") }
-        if d.system == "ubuntu" { try QCOW2.convert(image, to: disk) }
+        if d.system != "omarchy" { try QCOW2.convert(image, to: disk) }
         // Sparse: it takes space on the Mac only as Linux writes.
         guard truncate(disk.path, off_t(gib) << 30) == 0 else { throw VM.Failure("Could not make a disk of \(gib) GB") }
         let answers = file(d, "answers")
@@ -203,7 +217,7 @@ public enum Desktops {
             try DesktopSetup.omarchyFinish(d, key: publicKey(d)).write(to: finish, atomically: true, encoding: .utf8)
             chmod(finish.path, 0o755)
         }
-        for (name, text) in try d.system == "ubuntu" ? DesktopSetup.ubuntu(d, password: password, key: publicKey(d)) : DesktopSetup.omarchy(d, password: password) {
+        for (name, text) in try DesktopSetup.answers(d, password: password, key: publicKey(d)) {
             try text.write(to: answers.appendingPathComponent(name), atomically: true, encoding: .utf8)
         }
         let out = Daemon.shell("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "cidata", "-o", file(d, "answers.iso").path, answers.path])
