@@ -31,6 +31,8 @@ final class DesktopScreenView: NSView {
     /// Linux's screen, in pixels.
     private var screen = CGSize.zero
     private var held: Set<Int> = []
+    /// Windows hides the pointer while it moves a window, and draws one itself: no program holds it.
+    private var dragging = false
     private var resize: DispatchWorkItem?
     private var scrolled = CGPoint.zero
     private var hotKeys: UnsafeMutableRawPointer?
@@ -228,13 +230,15 @@ final class DesktopScreenView: NSView {
         // A program that holds the pointer, as Blender does while a drag turns its view, hides it and only hears how far the
         // mouse went. If it's just hidden, the place that follows is where it ends up.
         // shortcut: it moves no further once the mouse leaves the view without a button down, hold the Mac's pointer when games need it
-        if pointer == nil, e.deltaX != 0 || e.deltaY != 0 { link?.send(screen_nudge, Int(e.deltaX.rounded()), Int(e.deltaY.rounded())) }
+        if pointer == nil, !dragging, e.deltaX != 0 || e.deltaY != 0 { link?.send(screen_nudge, Int(e.deltaX.rounded()), Int(e.deltaY.rounded())) }
         func part(_ v: CGFloat) -> Int { Int(min(max(v, 0), 1) * 32767) }
         link?.send(screen_move, part((p.x - f.minX) / f.width), part((p.y - f.minY) / f.height))
     }
     private func button(_ e: NSEvent, _ n: Int, _ down: Bool) {
         if down { window?.makeFirstResponder(self) }
         move(e)
+        // shortcut: a Windows program that takes the pointer only once a button is down hears no distances, until one needs them
+        dragging = down && desktop.isWindows && (dragging || pointer != nil)
         link?.send(screen_button, n, down ? 1 : 0)
     }
 
