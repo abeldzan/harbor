@@ -576,7 +576,7 @@ func fileBrowserUploads() async throws {
 
 @Test func desktopInstallersGetTheirAnswers() throws {
     let d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true)
-    let scripts = try Desktops.systems.filter { $0.id != "omarchy" }.map { system in
+    let scripts = try Desktops.systems.filter { $0.id != "omarchy" && !$0.isWindows }.map { system in
         let machine = Desktop(name: "box", system: system.id, user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true, x86: system.x86Only)
         let files = Dictionary(uniqueKeysWithValues: try DesktopSetup.answers(machine, password: "it's", key: "ssh-ed25519 AAAA harbor"))
         #expect(!files["user-data"]!.contains("it's"))  // only the password's hash
@@ -606,6 +606,19 @@ func fileBrowserUploads() async throws {
     let old = #"{"name":"a","system":"ubuntu","user":"u","cpus":2,"memoryMiB":4096,"net":1,"sharesFiles":true}"#
     #expect(try !JSONDecoder().decode(Desktop.self, from: Data(old.utf8)).isX86)
     #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
+}
+
+@Test func windowsGetsItsAnswers() throws {
+    func machine(_ name: String, user: String = "ada") -> Desktop { Desktop(name: name, system: "windows", user: user, cpus: 4, memoryMiB: 8192, net: 3, sharesFiles: false) }
+    let answers = WindowsSetup.answers(machine("my-windows-desktop"), password: "a<b>&\"c", scale: 200, locale: Locale(identifier: "de_AT"), timeZone: TimeZone(identifier: "Europe/London")!)
+    let xml = try XMLDocument(xmlString: answers)
+    func all(_ name: String) throws -> [String] { try xml.nodes(forXPath: "//*[local-name()='\(name)']").compactMap(\.stringValue) }
+    #expect(try all("Value") == ["a<b>&\"c", "a<b>&\"c"] && all("ComputerName") == ["my-windows-desk"] && all("Username") == ["ada"])
+    #expect(try all("TimeZone") == ["GMT Standard Time"] && all("UserLocale") == ["de-AT"])
+    #expect(try all("CommandLine").first?.hasSuffix(#"-File "C:\Program Files\Harbor\scale.ps1" 200"#) == true && all("Path").first!.utf8.count < 260)
+    #expect(WindowsSetup.region(Locale(identifier: "en_PT")) == "en-US")  // Windows stops at one it doesn't know
+    #expect(["ada", "12345", "a-machine-name-x"].map { WindowsSetup.computerName(machine($0)) } == ["pc-ada", "pc-12345", "a-machine-name"])
+    #expect(!WindowsSetup.isValidUser("administrator") && !WindowsSetup.isValidUser(String(repeating: "a", count: 21)) && WindowsSetup.isValidUser("ada"))
 }
 
 @Test func aDetachedProcessCanBeTerminated() async throws {

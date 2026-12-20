@@ -12,7 +12,7 @@ enum DesktopSetup {
     }
 
     /// Files of the installation, deleted once the machine starts from its own disk.
-    static let leftovers = ["answers.iso", "scratch.img", "installer-kernel", "installer-initrd"]
+    static let leftovers = ["answers.iso", "scratch.img", "installer-kernel", "installer-initrd", "installer.img"]
 
     /// Both consoles: the screen shows the boot, and console.log keeps it.
     static let consoles = "console=hvc0 console=tty0 loglevel=4"

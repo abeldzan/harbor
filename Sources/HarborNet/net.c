@@ -115,6 +115,8 @@ void vm_network_follow(pid_t parent) {
     pthread_create(&t, NULL, follow_parent, (void *)(intptr_t)parent);
 }
 
+static void power_button(int signal) { kill(vm_pid, signal); }
+
 int vm_network_fork(struct vm_network net) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return -1;
@@ -129,6 +131,7 @@ int vm_network_fork(struct vm_network net) {
         return pair[1];
     }
     close(pair[1]);
+    signal(SIGUSR1, power_button);
     int code = vmnet_serve(net, pair[0]);
     if (code == VM_RESTART && net.restart) {
         for (int fd = 3; fd < getdtablesize() && fd < 1024; fd++) close(fd);

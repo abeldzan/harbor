@@ -2,16 +2,19 @@
 // process becomes the VM, starts again when Linux restarts, and exits when it powers off; the app can come and go meanwhile (see screen.m).
 //
 //   harbor-desktop --name NAME --dir DIR --cpus N --memory MiB --kernel IMAGE --cmdline TEXT --disk PATH
-//                  [--initrd FILE] [--disk PATH]... [--readonly-disk PATH]... [--share TAG:PATH]...
+//                  [--initrd FILE] [--disk PATH]... [--readonly-disk PATH]... [--install-disk PATH]... [--share TAG:PATH]...
 //                  [--network HOST_IP/PREFIX] [--mac MAC] [--size WIDTHxHEIGHT] [--dpi N] [--refresh HZ]
 //
+// For Windows, --firmware FILE --firmware-vars FILE take the place of --kernel: UEFI firmware, and its own copy of the
+// variables, which it writes to. The devices are then on a PCI bus, and there's no ssh.sock.
+//
 // DIR gets screen.sock (the app connects to it), ssh.sock (the guest's SSH server, on vsock port 22), and console.log.
-// The disks are /dev/vda, /dev/vdb and so on, in order. --network makes a vmnet network with the Mac at HOST_IP; macOS's
+// The disks are /dev/vda, /dev/vdb and so on, in order. What's written to an --install-disk may be lost if the Mac stops,
+// which makes installing much faster: the installation then starts over. --network makes a vmnet network with the Mac at HOST_IP; macOS's
 // DHCP server gives the guest the address after it.
 // The caller sets DYLD_LIBRARY_PATH to the folder of libMoltenVK.dylib, which virglrenderer loads by name.
 #import "desktop.h"
 #include <arpa/inet.h>
-#include <libkrun.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -25,6 +28,18 @@
 static int fail(const char *what, int err) {
     fprintf(stderr, "harbor-desktop: %s failed (%d)\n", what, err);
     return 1;
+}
+
+static bool print(void *out, KrunStr s) { return fwrite(s.data, 1, s.len, out) == s.len; }
+
+void check(const char *what, KrunError err) {
+    if (!err) return;
+    static const KrunPushStrVtable vtable = KRUN_VTABLE(KrunPushStrVtable, .push = print);
+    KrunVtableHandle to = KRUN_TEMP_OBJ(KRUN_PUSH_STR_TYPE_TAG, &vtable, stderr);
+    fprintf(stderr, "harbor-desktop: %s failed: ", what);
+    krun_error_message(err, &to);
+    fputc('\n', stderr);
+    exit(1);
 }
 
 // Runs every thread as work the user is waiting for: otherwise Linux stutters while other programs keep the Mac busy.
@@ -76,11 +91,12 @@ int main(int argc, char **argv) {
             setrlimit(RLIMIT_NOFILE, &nofile);
         }
         signal(SIGPIPE, SIG_IGN);
+        signal(SIGUSR1, SIG_IGN);  // the power button
         int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1;
-        const char *name = NULL, *dir = NULL, *kernel = NULL, *initrd = NULL, *cmdline = "", *network = NULL;
+        const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
         const char *disk[8], *share[8];
-        bool readonly[8];
+        bool readonly[8], install[8];
         int disks = 0, shares = 0;
         for (int i = 1; i < argc; i += 2) {
             const char *flag = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -90,9 +106,12 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--cpus")) cpus = atoi(value);
             else if (!strcmp(flag, "--memory")) memory = atoi(value);
             else if (!strcmp(flag, "--kernel")) kernel = value;
+            else if (!strcmp(flag, "--firmware")) firmware = value;
+            else if (!strcmp(flag, "--firmware-vars")) vars = value;
             else if (!strcmp(flag, "--initrd")) initrd = value;
             else if (!strcmp(flag, "--cmdline")) cmdline = value;
-            else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk")) && disks < 8) readonly[disks] = flag[2] == 'r', disk[disks++] = value;
+            else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk") || !strcmp(flag, "--install-disk")) && disks < 8)
+                readonly[disks] = flag[2] == 'r', install[disks] = flag[2] == 'i', disk[disks++] = value;
             else if (!strcmp(flag, "--share") && shares < 8) share[shares++] = value;
             else if (!strcmp(flag, "--network")) network = value;
             else if (!strcmp(flag, "--mac")) { struct ether_addr *m = ether_aton(value); if (!m) return fail(flag, -1); mac = *m; }
@@ -102,8 +121,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--network-fd")) net_fd = atoi(value);
             else return fail(flag, -1);
         }
-        if (!name || !dir || !kernel || !disks) {
-            fprintf(stderr, "usage: harbor-desktop --name NAME --dir DIR --kernel IMAGE --disk PATH [options]\n");
+        if (!name || !dir || !disks || (firmware ? !vars : !kernel)) {
+            fprintf(stderr, "usage: harbor-desktop --name NAME --dir DIR --kernel IMAGE | --firmware FILE --firmware-vars FILE --disk PATH [options]\n");
             return 2;
         }
         if (net_fd < 0) {
@@ -140,42 +159,100 @@ int main(int argc, char **argv) {
 
         NSString *at = @(dir);
         const char *(^file)(NSString *) = ^(NSString *f) { return [at stringByAppendingPathComponent:f].UTF8String; };
-        int clip_in, clip_out, err, port;
+        int clip_in, clip_out;
         if (!agent_start(&clip_in, &clip_out)) return fail("clipboard", errno);
         if (!screen_start(name, file(@"screen.sock"))) return fail("screen", errno);
 
-        krun_init_log(2, KRUN_LOG_LEVEL_ERROR, 0, KRUN_LOG_OPTION_NO_ENV);
-        int ctx = krun_create_ctx();
-        if ((err = krun_set_vm_config(ctx, cpus, memory)) < 0) return fail("vm config", err);
-        if ((err = krun_set_reset_exit_code(ctx, VM_RESTART)) < 0) return fail("restart", err);
+        KrunError err = NULL;
+        krun_init_log(STDERR_FILENO, KRUN_LOG_LEVEL_ERROR, KRUN_LOG_STYLE_AUTO, KRUN_LOG_OPTIONS_NO_ENV, &err);
+        check("log", err);
+        void *devices = firmware ? krun_pci_device_manager_new() : krun_mmio_device_manager_new();
+        KrunBalloonDevice balloon = krun_balloon_device_new(&err);
+        check("balloon", err);
         // Memory Linux frees goes back to macOS.
-        if ((err = krun_set_balloon_free_page_reporting_mode(ctx, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE)) < 0) return fail("free page reporting", err);
-        if ((err = krun_set_gpu_options2(ctx, VIRGLRENDERER_VENUS | VIRGLRENDERER_NO_VIRGL | VIRGLRENDERER_RENDER_SERVER | VIRGLRENDERER_THREAD_SYNC | VIRGLRENDERER_USE_ASYNC_FENCE_CB, 8ull << 30)) < 0) return fail("gpu", err);
-        if ((err = screen_add_devices(ctx, width, height, dpi, refresh)) < 0) return fail("screen", err);
-        if ((err = krun_set_snd_device(ctx, true)) < 0) return fail("sound", err);
+        krun_balloon_device_set_free_page_reporting_mode(balloon, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE);
+        krun_device_manager_add(devices, balloon);
+        KrunRngDevice rng = krun_rng_device_new(&err);
+        check("random numbers", err);
+        krun_device_manager_add(devices, rng);
+        static dispatch_source_t shut_down;
+        shut_down = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
+        dispatch_resume(shut_down);
+        screen_add_devices(devices, firmware != NULL, width, height, dpi, refresh);
+        void *sound = krun_snd_device_new(&err);
+        check("sound", err);
+        krun_device_manager_add(devices, sound);
         for (int k = 0; k < disks; k++) {
             char id[8];
             snprintf(id, sizeof id, "disk%d", k);
-            if ((err = krun_add_disk(ctx, id, disk[k], readonly[k])) < 0) return fail(disk[k], err);
+            KrunBlockDevice d = krun_block_device_new(KRUN_STR(id), KRUN_PATH(disk[k]), KRUN_DISK_FORMAT_RAW, &err);
+            check(disk[k], err);
+            krun_block_device_set_read_only(d, readonly[k]);
+            if (install[k]) krun_block_device_set_sync_mode(d, KRUN_SYNC_MODE_NONE);
+            krun_device_manager_add(devices, d);
         }
-        if (net_fd >= 0 && (err = krun_add_net_unixgram(ctx, NULL, net_fd, mac.octet, 0, 0)) < 0) return fail("network", err);
+        if (net_fd >= 0) {
+            KrunNetDevice net = krun_net_device_new_unixgram_fd(KRUN_STR("net"), net_fd, mac.octet, 0, 0, &err);
+            check("network", err);
+            krun_device_manager_add(devices, net);
+        }
         for (int k = 0; k < shares; k++) {
-            char tag[64];
             const char *colon = strchr(share[k], ':');
-            if (!colon || colon - share[k] >= (long)sizeof tag) return fail("--share", -1);
-            snprintf(tag, sizeof tag, "%.*s", (int)(colon - share[k]), share[k]);
+            if (!colon) return fail("--share", -1);
+            KrunFsDevice fs = krun_fs_device_new((KrunStr){share[k], (size_t)(colon - share[k])}, KRUN_PATH(colon + 1), &err);
+            check("share", err);
             // Simplified: each Linux user sees the Mac's files as their own, since the two don't have the same user ids.
-            if ((err = krun_add_virtiofs4(ctx, tag, colon + 1, 0, false, KRUN_SEMANTICS_LINUX_SIMPLIFIED)) < 0) return fail("share", err);
+            krun_fs_device_set_permission_semantics(fs, KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED, &err);
+            check("share", err);
+            krun_device_manager_add(devices, fs);
         }
-        if ((err = krun_set_kernel(ctx, kernel, KRUN_KERNEL_FORMAT_RAW, initrd, cmdline)) < 0) return fail("kernel", err);
         unlink(file(@"ssh.sock"));
-        if ((err = krun_add_vsock_port2(ctx, 22, file(@"ssh.sock"), true)) < 0) return fail("vsock", err);
-        if ((err = krun_set_console_output(ctx, file(@"console.log"))) < 0) return fail("console", err);
-        if ((port = krun_add_virtio_console_multiport(ctx)) < 0) return fail("console", port);
-        if ((err = krun_add_console_port_inout(ctx, port, "com.redhat.spice.0", clip_in, clip_out)) < 0) return fail("clipboard", err);
+        if (!firmware) {  // Windows' driver waits forever for this device to reset, which libkrun's can't.
+            KrunVsockDevice sockets = krun_vsock_device_new(3, 0, &err);
+            check("vsock", err);
+            krun_vsock_device_add_unix_port(sockets, 22, KRUN_PATH(file(@"ssh.sock")), true);
+            krun_device_manager_add(devices, sockets);
+        }
+        int console = open(file(@"console.log"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (console < 0) return fail("console.log", errno);
+        KrunConsoleBuilder ports = krun_console_device_builder();
+        krun_console_builder_add_inout_port(ports, KRUN_STR(""), -1, console, &(KrunTermSize){0, 0}, &err);
+        check("console", err);
+        krun_console_builder_add_inout_port(ports, KRUN_STR("com.redhat.spice.0"), clip_in, clip_out, NULL, &err);
+        check("clipboard", err);
+        KrunConsoleDevice consoles = krun_console_builder_build(ports, &err);
+        check("console", err);
+        krun_device_manager_add(devices, consoles);
+
+        KrunVmmBuilder builder = krun_vmm_builder_new();
+        KrunPayload payload;
+        if (firmware) {
+            payload = krun_payload_load_firmware(KRUN_PATH(firmware), KRUN_STR(""), &err);
+            check("firmware", err);
+            krun_payload_set_firmware_vars(payload, KRUN_PATH(vars));
+            krun_vmm_builder_acpi(builder, true, &err);
+            check("acpi", err);
+            krun_vmm_builder_add_serial_console(builder, -1, dup(console), &err);
+            check("console", err);
+        } else {
+            payload = krun_payload_load_external(KRUN_PATH(kernel), KRUN_KERNEL_FORMAT_RAW, KRUN_PATH(initrd), KRUN_STR(cmdline), &err);
+            check("kernel", err);
+        }
+        krun_vmm_builder_vcpus(builder, (uint8_t)cpus, &err);
+        check("--cpus", err);
+        krun_vmm_builder_ram_mib(builder, (uint32_t)memory, &err);
+        check("--memory", err);
+        krun_vmm_builder_reset_exit_code(builder, VM_RESTART);
+        krun_vmm_builder_payload(builder, payload);
+        krun_vmm_builder_devices(builder, devices);
+        KrunVmm vm = krun_vmm_builder_build(builder, &err);
+        check("vm", err);
         [NSThread detachNewThreadWithBlock:^{
             for (;; sleep(1)) @autoreleasepool { raise_priority(); keep_clock(at); }
         }];
-        return fail("start", krun_start_enter(ctx));  // only returns on failure
+        krun_vmm_run_and_exit(vm, &err);  // only returns on failure
+        check("start", err);
+        return 1;
     }
 }

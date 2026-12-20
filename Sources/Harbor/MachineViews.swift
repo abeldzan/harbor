@@ -29,7 +29,7 @@ struct MachinesList: View {
                 ContentUnavailableView {
                     Label("No machines yet", systemImage: SidebarItem.machines.symbol)
                 } description: {
-                    Text("A Linux machine is a full distribution with your user, sudo, and your Mac's files at /Users, with or without a desktop.")
+                    Text("A Linux machine is a full distribution with your user, sudo, and your Mac's files at /Users, with or without a desktop. Windows 11 can be one too.")
                 } actions: {
                     Button("New Machine…") { creating = true }.buttonStyle(.borderedProminent)
                 }
@@ -39,7 +39,7 @@ struct MachinesList: View {
         .navigationSubtitle(model.loaded ? "\(machines.filter(\.isRunning).count + model.desktops.filter { model.desktopState($0) == .running }.count) running" : "")
         .toolbar {
             ToolbarItem {
-                Button { creating = true } label: { Label("New Machine", systemImage: "plus") }.help("New Linux machine")
+                Button { creating = true } label: { Label("New Machine", systemImage: "plus") }.help("New machine")
             }
         }
         .sheet(isPresented: $creating) { NewMachineSheet() }
@@ -124,11 +124,11 @@ struct NewMachineSheet: View {
                     Picker("System", selection: $system) {
                         ForEach(Desktops.systems) { Text("\($0.name) (\($0.detail))").tag($0) }
                     }
-                    Picker("Processor", selection: system.x86Only ? .constant(true) : $x86) {
+                    Picker("Processor", selection: system.x86Only || system.isWindows ? .constant(system.x86Only) : $x86) {
                         Text("ARM (as fast as your Mac)").tag(false)
                         Text("Intel x86-64 (translated, slower)").tag(true)
                     }
-                    .disabled(system.x86Only)
+                    .disabled(system.x86Only || system.isWindows)
                     SecureField("Password", text: $password, prompt: Text("Required"))
                 } else {
                     Picker("Distribution", selection: $distro) {
@@ -148,7 +148,7 @@ struct NewMachineSheet: View {
                     Picker("Disk", selection: $diskGiB) {
                         ForEach([32, 64, 128, 256, 512], id: \.self) { Text("Up to \($0) GB").tag($0) }
                     }
-                    Toggle("Share the Mac's files", isOn: $sharesFiles)
+                    if !system.isWindows { Toggle("Share the Mac's files", isOn: $sharesFiles) }
                 } footer: {
                     footer
                 }
@@ -180,7 +180,9 @@ struct NewMachineSheet: View {
                 Text("A container or machine is already named \(name).").foregroundStyle(.red)
             }
             Group {
-                if hasDesktop {
+                if hasDesktop, system.isWindows {
+                    Text("The password is for your user \(Desktops.defaultUser) in Windows. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: false), countStyle: .file)) from Microsoft the first time, then installs, which takes several minutes. It needs about 30 GB on your Mac and a Windows 11 Pro license of your own. Programs made for Intel run too; Windows translates them.")
+                } else if hasDesktop {
                     Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: isX86), countStyle: .file)) the first time, then installs, which takes \(isX86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them\(sharesFiles ? ", and your Mac's files are at /Users" : "").")
                 } else {
                     Text("Your user \(NSUserName()) with sudo, your Mac's files at /Users, and the name \(effectiveName).\(Harbor.domain). Intel machines run through translation, slower than Apple silicon ones.")
@@ -191,7 +193,7 @@ struct NewMachineSheet: View {
         .font(.caption)
     }
 
-    var isX86: Bool { x86 || hasDesktop && system.x86Only }
+    var isX86: Bool { hasDesktop && system.isWindows ? false : x86 || hasDesktop && system.x86Only }
     var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 ? "intel" : "desktop")" : distro.id }
     var effectiveName: String { name.isEmpty ? defaultName : name }
     /// Up to three quarters of the Mac's memory.

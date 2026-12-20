@@ -228,7 +228,7 @@ public enum VM {
     }
 
     static let hooksName = "libHarborVMHooks.dylib"
-    static let libkrunName = "libkrun.1.dylib"
+    static let libkrunName = "libkrun.2.dylib"
 
     /// harbor-vm's environment: its libkrun hooks.
     static var environment: [String: String] {

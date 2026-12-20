@@ -40,7 +40,7 @@ fex:
 cli:
     ./scripts/fetch-docker-cli.sh
 
-# Build libkrun with Harbor's patches (build/lib/libkrun.1.dylib).
+# Build libkrun with Harbor's patches (build/lib/libkrun.2.dylib).
 libkrun:
     ./scripts/build-libkrun.sh
 
@@ -50,6 +50,10 @@ desktop:
     ./scripts/build-desktop.sh
     ./scripts/build-kernel.sh desktop
     ./scripts/build-x86-initrd.sh
+
+# Get what installs Windows: firmware and drivers (build/vm/windows). Downloads 880 MB the first time.
+windows:
+    ./scripts/build-windows.sh
 
 # Build the app and package it as dist/Harbor.dmg: drag Harbor onto Applications to install.
 dmg:

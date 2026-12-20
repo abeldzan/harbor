@@ -147,6 +147,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         execv(c.executable, &argv)
         fail("can't run \(c.executable): \(String(cString: strerror(errno)))")
     }
+    if d.isWindows, command == "shell" || command == "run" { fail("\(d.name) runs Windows, which hb can't run commands in: open it in Harbor.") }
     switch command {
     case "shell":
         await ready()
@@ -194,7 +195,7 @@ func newDesktop(_ name: String, _ id: String, x86: Bool) async {
         }
     } catch { fail("\(error)") }
     if isatty(1) == 1 { print() }
-    print("Ready. Harbor shows its screen; hb shell \(name) opens a shell in it.")
+    print("Ready. Harbor shows its screen\(system.isWindows ? "." : "; hb shell \(name) opens a shell in it.")")
 }
 
 setlinebuf(stdout)  // progress lines in order with stderr's, through a pipe too

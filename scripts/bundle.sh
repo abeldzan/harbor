@@ -9,6 +9,7 @@ swift build -c "$CONFIG" --product harbord
 swift build -c "$CONFIG" --product hb
 swift build -c "$CONFIG" --product harbor-vm
 swift build -c "$CONFIG" --product HarborVMHooks
+swift build -c "$CONFIG" --product harbor-wim
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 APP=dist/Harbor.app
 rm -rf "$APP"
@@ -17,12 +18,13 @@ cp "$BIN/Harbor" "$APP/Contents/MacOS/Harbor"
 cp "$BIN/harbord" "$APP/Contents/MacOS/harbord"
 cp "$BIN/hb" "$APP/Contents/MacOS/hb"
 cp "$BIN/harbor-vm" "$APP/Contents/MacOS/harbor-vm"
+cp "$BIN/harbor-wim" "$APP/Contents/MacOS/harbor-wim"
 cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
 # libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).
-[ -f build/lib/libkrun.1.dylib ] || { echo "build/lib/libkrun.1.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
-cp build/lib/libkrun.1.dylib "$APP/Contents/MacOS/libkrun.1.dylib"
+[ -f build/lib/libkrun.2.dylib ] || { echo "build/lib/libkrun.2.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
+cp build/lib/libkrun.2.dylib "$APP/Contents/MacOS/libkrun.2.dylib"
 # What runs Linux desktops: built by `just desktop` (not in git).
-for f in libkrun-desktop.1 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
+for f in libkrun-desktop.2 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
   [ -f "build/desktop/$f.dylib" ] || { echo "build/desktop/$f.dylib is missing: run \`just desktop\` first" >&2; exit 1; }
   cp "build/desktop/$f.dylib" "$APP/Contents/MacOS/$f.dylib"
 done
@@ -39,6 +41,11 @@ for f in kernel root.erofs kernel-desktop initrd-x86; do
   [ -f "build/vm/$f" ] || { echo "build/vm/$f is missing: run \`just kernel\`, \`just rootfs\` and \`just desktop\` first" >&2; exit 1; }
   cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
 done
+# What installs Windows: built by `just windows` (not in git).
+[ -d build/vm/windows ] || { echo "build/vm/windows is missing: run \`just windows\` first" >&2; exit 1; }
+cp -R build/vm/windows "$APP/Contents/Resources/vm/windows"
+mv "$APP/Contents/Resources/vm/windows/licenses"/* "$APP/Contents/Resources/licenses/"
+rmdir "$APP/Contents/Resources/vm/windows/licenses"
 cp Resources/harbor-vm.entitlements "$APP/Contents/Resources/harbor-vm.entitlements"
 # Asset catalog: app icon and the accent color system controls (selection, sidebar icons) use.
 xcrun actool Resources/Assets.xcassets --compile "$APP/Contents/Resources" --platform macosx \
@@ -62,6 +69,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- Microsoft hands out Windows without TLS; WindowsSetup checks it. -->
+  <key>NSAppTransportSecurity</key><dict><key>NSExceptionDomains</key><dict><key>dl.delivery.mp.microsoft.com</key>
+    <dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
 </dict></plist>
 PLIST
 codesign --force --deep --sign - "$APP"

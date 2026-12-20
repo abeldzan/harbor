@@ -27,6 +27,10 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
   goes on when the window closes. Each comes for ARM or for Intel (x86-64), but CachyOS only for Intel: choose ARM
   unless a program needs Intel, as FEX translates everything an Intel one runs, which is slower. Debuggers (ptrace) and
   AppArmor don't work in those.
+- **Windows**: Windows 11 Pro for ARM, as a desktop too. Harbor downloads it from Microsoft (4.5 GB) and installs it by
+  itself; it needs a license of your own. Its screen follows the window's size, and Shut Down presses its power button.
+  Programs made for Intel run through Windows' own translator. Windows *for* Intel can't run: FEX translates Linux
+  programs, not a whole system. No sound, 3D, shared clipboard or shared files yet.
 - **hb command**: `hb MACHINE` opens a shell in a Linux machine (`hb MACHINE CMD` runs one command), `hb shell NAME`
   in a container or pod too; `hb ls`, `hb run`, `hb logs`,
   `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest. `hb` alone explains each. Settings → General installs it.
@@ -43,6 +47,7 @@ just cli                    # docker, compose and buildx for the app, into build
 just kernel                 # the VM's kernel, into build/vm (needs a running `docker`: Harbor or another)
 just fex && just rootfs     # its x86 translator, then its root image (which carries it), into build/vm
 just desktop                # what runs Linux desktops, into build/desktop and build/vm (after `just fex`; see the script for what it needs)
+just windows                # what installs Windows: firmware and drivers, into build/vm (downloads 880 MB)
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
 swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context
 sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' > /etc/resolver/harbor.local"
@@ -64,6 +69,9 @@ off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` run
   `DesktopSetup.swift` in HarborCore download, install and start them; each is a folder in `~/.harbor/desktops`.
   `vm/desktop` holds the changes to libkrun and virglrenderer, `vm/kernel/desktop.config` the kernel's.
   An Intel one runs the same arm64 kernel: `vm/desktop/x86-init.c` registers FEX before its own init starts.
+- `WindowsSetup.swift` in HarborCore makes the disk that installs Windows; `vm/windows` is what runs inside it, and
+  `Sources/harbor-wim` takes Windows out of Microsoft's image. Windows needs a machine like a PC: libkrun starts UEFI
+  firmware (EDK2) instead of a kernel, with ACPI tables and the devices on PCI (in `vm/desktop/libkrun.patch`).
 - `vm/fex`: how FEX is built, Harbor's patches to it, and small x86-64 programs that check them (`tests`).
 - `Sources/HarborNet`: the vmnet network both VM launchers use.
 - `Sources/HarborVMHooks`: a library harbor-vm loads to tune libkrun's sockets (bigger send buffers and backlog).

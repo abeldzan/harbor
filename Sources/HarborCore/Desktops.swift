@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// A Linux machine with a desktop: a VM of its own with a disk, a screen, a GPU, sound and an address on the Mac's side.
+/// A machine with a desktop, Linux or Windows: a VM of its own with a disk, a screen, a GPU, sound and an address on the Mac's side.
 public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public let name: String
     /// A `Desktops.System`'s id.
@@ -18,13 +18,14 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var x86: Bool? = nil
 
     public var isX86: Bool { x86 == true }
+    public var isWindows: Bool { system == "windows" }
     public var id: String { name }
     public var address: String { "10.88.\(net).2" }
     public var domain: String { "\(name).\(Harbor.domain)" }
     public var systemName: String { Desktops.systems.first { $0.id == system }?.name ?? system }
 }
 
-/// Linux desktops. Each runs in a harbor-desktop process (Sources/harbor-desktop), which goes on without the app, like
+/// Desktops. Each runs in a harbor-desktop process (Sources/harbor-desktop), which goes on without the app, like
 /// the Docker VM; the app shows its screen. Everything of one is in ~/.harbor/desktops/<name>.
 public enum Desktops {
     public struct System: Sendable, Hashable, Identifiable {
@@ -36,6 +37,8 @@ public enum Desktops {
         public let minimumDiskGiB: Int
         /// There is no version of it for ARM.
         public var x86Only = false
+        /// Nothing here can run a version of it for Intel: FEX translates programs of Linux, not a whole system.
+        public var isWindows: Bool { id == "windows" }
         public func download(x86: Bool) -> Int64 { x86 ? downloads.x86 : downloads.arm }
         public static func == (a: System, b: System) -> Bool { a.id == b.id }
         public func hash(into h: inout Hasher) { h.combine(id) }
@@ -46,6 +49,7 @@ public enum Desktops {
         System(id: "fedora", name: "Fedora 45", detail: "GNOME", downloads: (596_705_280, 606_732_288), minimumDiskGiB: 20),
         System(id: "cachyos", name: "CachyOS", detail: "KDE Plasma", downloads: (0, 569_732_096), minimumDiskGiB: 20, x86Only: true),
         System(id: "omarchy", name: "Omarchy 4.6", detail: "Arch Linux with Hyprland", downloads: (5_991_102_464, 6_427_947_008), minimumDiskGiB: 30),
+        System(id: "windows", name: "Windows 11 Pro", detail: "for ARM", downloads: (4_527_171_158, 0), minimumDiskGiB: 64),
     ]
 
     public enum State: Sendable, Equatable {
@@ -81,10 +85,26 @@ public enum Desktops {
 
     public static func state(_ d: Desktop) -> State {
         let installed = FileManager.default.fileExists(atPath: file(d, "setup/installed").path)
-        guard runningPID(d) != nil else { return installed ? .stopped : .incomplete }
+        guard runningPID(d) != nil else { return installed || hasUnreadResult(d) ? .stopped : .incomplete }
         if installed { return .running }
+        if d.isWindows {
+            // Windows PE can't reach the Mac, but the disk fills up.
+            let done = (diskUse(d)?.used ?? 0) * 100 / WindowsSetup.installedSize
+            return .installing(done < 1 ? "Starting the installer" : done < 97 ? "Copying Windows: \(done)%" : "Adding the drivers")
+        }
         let stage = (try? String(contentsOf: file(d, "setup/stage"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         return .installing(stage.flatMap { $0.isEmpty ? nil : $0 } ?? "Starting the installer")
+    }
+
+    /// Windows' installer can't write to the Mac; how it ended is on its disk, until readResult has looked.
+    private static func hasUnreadResult(_ d: Desktop) -> Bool {
+        let fm = FileManager.default
+        return d.isWindows && fm.fileExists(atPath: file(d, "installer.img").path) && !["installed", "error"].contains { fm.fileExists(atPath: file(d, "setup/\($0)").path) }
+    }
+    private static func readResult(_ d: Desktop) async throws {
+        guard hasUnreadResult(d) else { return }
+        let problem = await Task.detached { WindowsSetup.problem(on: file(d, "installer.img")) }.value
+        try (problem ?? "").write(to: file(d, problem == nil ? "setup/installed" : "setup/error"), atomically: true, encoding: .utf8)
     }
 
     /// The harbor-desktop process that owns the machine. Its pid file outlives a crash or a restart of the Mac, so the
@@ -125,6 +145,8 @@ public enum Desktops {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         guard isValidUser(user) else { throw VM.Failure("A user name is lowercase letters, digits, dashes and underscores, starting with a letter.") }
         guard !password.isEmpty else { throw VM.Failure("The machine needs a password.") }
+        guard !system.isWindows || WindowsSetup.isValidUser(user) else { throw VM.Failure("Windows doesn't allow a user named \(user).") }
+        guard !(system.isWindows && x86) else { throw VM.Failure("Windows for Intel processors can't run on this Mac. Windows for ARM runs most programs made for Intel.") }
         guard !FileManager.default.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
 
         let x86 = x86 || system.x86Only
@@ -132,7 +154,7 @@ public enum Desktops {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
         let net = try freeNetwork()
-        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: sharesFiles, x86: x86)
+        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: sharesFiles && !system.isWindows, x86: x86)
         do {
             // Only this user can read it: the installer's answers hold the password until it's done.
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
@@ -149,6 +171,7 @@ public enum Desktops {
         progress("Installing")
         try await launch(d, installing: image)
         while runningPID(d) != nil { try await Task.sleep(for: .seconds(1)) }
+        try await readResult(d)
         guard state(d) == .stopped else { throw VM.Failure("\(system.name) was not installed: \(installerError(d))") }
         try await start(list().first { $0.name == name } ?? d)
     }
@@ -171,7 +194,9 @@ public enum Desktops {
     /// The system's image: in ~/.harbor/downloads, else downloaded there and checked.
     static func image(_ system: System, x86: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> URL {
         let url: URL, sha256: String
-        if system.id == "omarchy" {
+        if system.isWindows {
+            (url, sha256) = WindowsSetup.image
+        } else if system.id == "omarchy" {
             url = URL(string: "https://iso.omarchy.org/omarchy-4.6.1-\(x86 ? "x86" : "aarch64").iso")!
             sha256 = x86 ? "9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594" : "22a8bed537f8983c06c2ce262f73810ea6f382ffd48807b1df221e48e2f0c37d"
         } else if system.id == "fedora" {
@@ -204,9 +229,13 @@ public enum Desktops {
     static func prepareDisk(_ d: Desktop, image: URL, gib: Int, password: String) throws {
         let disk = file(d, "disk.img")
         guard FileManager.default.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw VM.Failure("Could not create \(disk.path)") }
-        if d.system != "omarchy" { try QCOW2.convert(image, to: disk) }
+        if d.system != "omarchy", !d.isWindows { try QCOW2.convert(image, to: disk) }
         // Sparse: it takes space on the Mac only as Linux writes.
         guard truncate(disk.path, off_t(gib) << 30) == 0 else { throw VM.Failure("Could not make a disk of \(gib) GB") }
+        if d.isWindows {
+            try WindowsSetup.makeVariables(at: file(d, "firmware-vars.fd"))
+            return try WindowsSetup.makeInstaller(file(d, "installer.img"), image: image, answers: WindowsSetup.answers(d, password: password, scale: macScale > 1 ? 200 : 100), in: dir(d.name))
+        }
         let answers = file(d, "answers")
         try FileManager.default.createDirectory(at: answers, withIntermediateDirectories: true)
         if d.system == "omarchy" {
@@ -230,18 +259,20 @@ public enum Desktops {
     /// Boots it and waits until its screen is there.
     public static func start(_ d: Desktop) async throws {
         if runningPID(d) != nil { return }
+        try await readResult(d)  // Harbor may have quit during the installation
         guard state(d) == .stopped else { throw VM.Failure("\(d.name)'s installation didn't finish. Delete it and make it again.") }
         // What the installation needed; the answers held the password.
         for f in DesktopSetup.leftovers { try? FileManager.default.removeItem(at: file(d, f)) }
         try await launch(d, installing: nil)
     }
 
-    /// Shuts Linux down, or after half a minute stops its machine.
+    /// Shuts it down, or after half a minute stops its machine. Windows may be installing updates, so it gets ten.
     public static func stop(_ d: Desktop) async {
         guard let pid = runningPID(d) else { return }
-        if state(d) == .running { _ = try? await run(d, "systemctl poweroff", timeout: 10) } else { kill(pid, SIGTERM) }
-        for k in 0..<400 where runningPID(d) == pid {
-            if k == 300 { kill(pid, SIGTERM) }
+        if state(d) != .running { kill(pid, SIGTERM) } else if d.isWindows { kill(pid, SIGUSR1) } else { _ = try? await run(d, "systemctl poweroff", timeout: 10) }
+        let patience = d.isWindows ? 6000 : 300
+        for k in 0..<patience + 100 where runningPID(d) == pid {
+            if k == patience { kill(pid, SIGTERM) }
             try? await Task.sleep(for: .milliseconds(100))
         }
         if runningPID(d) == pid { kill(pid, SIGKILL) }
@@ -274,28 +305,45 @@ public enum Desktops {
 
     private static func launchOnce(_ d: Desktop, installing image: URL?) async throws {
         let bin = try installPrograms()
-        let boot = try DesktopSetup.boot(d, image: image, dir: dir(d.name), kernel: root.appendingPathComponent("kernel"), x86Initrd: root.appendingPathComponent("initrd-x86"))
         for socket in ["screen.sock", "ssh.sock"] { try? FileManager.default.removeItem(at: file(d, socket)) }
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
-        let scale = mode.map { max(1, Double($0.pixelWidth) / Double(max($0.width, 1))) } ?? 2
         var args = ["--name", d.name, "--dir", dir(d.name).path, "--cpus", "\(d.cpus)", "--memory", "\(d.memoryMiB)",
-                    "--kernel", boot.kernel.path, "--cmdline", boot.cmdline, "--network", "10.88.\(d.net).1/24",
-                    "--mac", String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * scale))",
-                    "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))",
-                    "--disk", file(d, "disk.img").path, "--share", "harbor:\(file(d, "setup").path)"]
-        if let initrd = boot.initrd { args += ["--initrd", initrd.path] }
-        args += boot.installer.flatMap { ["--readonly-disk", $0.path] }
-        if let scratch = boot.scratch { args += ["--disk", scratch.path] }
-        if d.sharesFiles { args += ["--share", "Users:/Users", "--share", "Volumes:/Volumes"] }
+                    "--network", "10.88.\(d.net).1/24",
+                    "--mac", String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * macScale))",
+                    "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))"]
+        if d.isWindows {
+            let firmware = root.appendingPathComponent("firmware.fd")
+            try VM.copyIfChanged(WindowsSetup.files().appendingPathComponent("firmware.fd"), to: firmware)
+            args += ["--firmware", firmware.path, "--firmware-vars", file(d, "firmware-vars.fd").path, image == nil ? "--disk" : "--install-disk", file(d, "disk.img").path]
+            if image != nil { args += ["--disk", file(d, "installer.img").path] }
+        } else {
+            args += try linuxArguments(d, installing: image)
+        }
         let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
         trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
-        for _ in 0..<100 {
-            if FileManager.default.fileExists(atPath: file(d, "ssh.sock").path) { return }
+        for k in 0..<100 {
+            // Windows has no ssh.sock. Its screen is there before the network, which can still fail.
+            if FileManager.default.fileExists(atPath: file(d, d.isWindows ? "screen.sock" : "ssh.sock").path), !d.isWindows || k >= 10 { return }
             if runningPID(d) == nil { throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))") }
             try await Task.sleep(for: .milliseconds(100))
         }
         throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))")
+    }
+
+    private static func linuxArguments(_ d: Desktop, installing image: URL?) throws -> [String] {
+        let boot = try DesktopSetup.boot(d, image: image, dir: dir(d.name), kernel: root.appendingPathComponent("kernel"), x86Initrd: root.appendingPathComponent("initrd-x86"))
+        var args = ["--kernel", boot.kernel.path, "--cmdline", boot.cmdline, "--disk", file(d, "disk.img").path, "--share", "harbor:\(file(d, "setup").path)"]
+        if let initrd = boot.initrd { args += ["--initrd", initrd.path] }
+        args += boot.installer.flatMap { ["--readonly-disk", $0.path] }
+        if let scratch = boot.scratch { args += ["--disk", scratch.path] }
+        if d.sharesFiles { args += ["--share", "Users:/Users", "--share", "Volumes:/Volumes"] }
+        return args
+    }
+
+    /// Its main screen's pixels to a point.
+    static var macScale: Double {
+        CGDisplayCopyDisplayMode(CGMainDisplayID()).map { max(1, Double($0.pixelWidth) / Double(max($0.width, 1))) } ?? 2
     }
 
     /// harbor-desktop and its libraries in ~/.harbor/bin/desktop, since vmnet refuses programs in folders macOS protects
@@ -313,7 +361,7 @@ public enum Desktops {
             }
             return found
         }
-        let libraries = ["libkrun-desktop.1.dylib", "libvirglrenderer.1.dylib", "libepoxy.0.dylib", "libMoltenVK.dylib"]
+        let libraries = ["libkrun-desktop.2.dylib", "libvirglrenderer.1.dylib", "libepoxy.0.dylib", "libMoltenVK.dylib"]
         for name in ["harbor-desktop"] + libraries {
             let from = try find(name, [programs, source.appendingPathComponent("../../build/desktop").standardized], "just desktop")
             let to = bin.appendingPathComponent(name)

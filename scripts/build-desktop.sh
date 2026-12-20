@@ -31,20 +31,19 @@ export PATH="$PWD/build/venv/bin:$PATH"
 ninja -C "$VIRGL/build" install >/dev/null
 
 # The same pinned libkrun as the Docker VM's, with vm/desktop/libkrun.patch on top of its patches.
-SRC=build/libkrun-desktop LIB=$OUT/libkrun-desktop.1.dylib INCLUDE=$OUT/include PATCHES=vm/desktop/libkrun.patch \
-    FEATURES="GPU=1 INPUT=1 SND=1" PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$BREW/lib/pkgconfig" LIBRARY_PATH="$PREFIX/lib" \
+SRC=build/libkrun-desktop LIB=$OUT/libkrun-desktop.2.dylib INCLUDE=$OUT/include PATCHES=vm/desktop/libkrun.patch \
+    FEATURES="gpu-virglrenderer,input,snd" PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$BREW/lib/pkgconfig" LIBRARY_PATH="$PREFIX/lib" \
     ./scripts/build-libkrun.sh
 
 install -m 644 "$PREFIX/lib/libvirglrenderer.1.dylib" "$BREW/opt/libepoxy/lib/libepoxy.0.dylib" "$BREW/opt/molten-vk/lib/libMoltenVK.dylib" "$OUT/"
 # All of them find each other next to themselves.
-for f in libkrun-desktop.1 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
+for f in libkrun-desktop.2 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
     install_name_tool -id "@rpath/$f.dylib" "$OUT/$f.dylib" 2>/dev/null
     otool -L "$OUT/$f.dylib" | awk 'NR > 1 && $1 ~ /lib(epoxy|virglrenderer)\./ && $1 !~ /^@/ {print $1}' | while read -r dep; do
         install_name_tool -change "$dep" "@loader_path/$(basename "$dep")" "$OUT/$f.dylib" 2>/dev/null
     done
     codesign -f -s - "$OUT/$f.dylib" 2>/dev/null
 done
-cp build/libkrun-desktop/src/display/libkrun_display.h build/libkrun-desktop/src/input/libkrun_input.h "$OUT/include/"
 mkdir -p "$OUT/licenses"
 cp build/libkrun-desktop/LICENSE "$OUT/licenses/libkrun"
 cp "$VIRGL/COPYING" "$OUT/licenses/virglrenderer"

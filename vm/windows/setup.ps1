@@ -1,0 +1,19 @@
+# Harbor's settings for Windows. Runs once, while Windows sets itself up.
+Start-Transcript C:\Windows\Panther\harbor.log
+$control = 'HKLM:\SYSTEM\CurrentControlSet'
+# Otherwise Windows takes the boot screen for a second monitor. Counts from the next start on.
+Set-ItemProperty "$control\Services\BasicDisplay" Start 4
+# The Mac draws the pointer.
+Get-ChildItem "$control\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" -ErrorAction SilentlyContinue |
+    Where-Object { $_.GetValue('MatchingDeviceId') -like 'PCI\VEN_1AF4*' } |
+    ForEach-Object { Set-ItemProperty $_.PSPath HWCursor 1; "pointer: $($_.Name)" }
+# Gives the screen the size of Harbor's window.
+& "$env:ProgramFiles\Harbor\vgpusrv.exe" -i
+powercfg /change monitor-timeout-ac 0
+powercfg /change standby-timeout-ac 0
+powercfg /hibernate off
+# Harbor's Shut Down presses the power button, which would otherwise mean sleep.
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS PBUTTONACTION 3
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS PBUTTONACTION 3
+powercfg /setactive SCHEME_CURRENT
+Stop-Transcript

@@ -35,7 +35,7 @@ enum Download {
         if done() < size {
             let p = Process(), err = Pipe()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-            p.arguments = ["-fsSL", "--proto", "=https", "--retry", "5", "-C", "-", "-o", part.path, url.absoluteString]
+            p.arguments = ["-fsSL", "--proto", "=\(url.scheme ?? "https")", "--retry", "5", "-C", "-", "-o", part.path, url.absoluteString]
             p.standardError = err
             try p.run()
             try await withTaskCancellationHandler {

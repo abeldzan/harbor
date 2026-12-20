@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 4a2703b..1507720 100644
+index c57f318..064f70f 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -725,6 +725,7 @@ version = "0.1.0-1.19.8"
+@@ -717,6 +717,7 @@ version = "0.1.0-2.0.0"
  dependencies = [
   "crossbeam-channel",
   "krun-arch",
@@ -11,20 +11,21 @@ index 4a2703b..1507720 100644
   "log",
  ]
 diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
-index 262755c..b14b619 100644
+index c7ff304..ee404f7 100644
 --- a/src/devices/src/virtio/balloon/macos.rs
 +++ b/src/devices/src/virtio/balloon/macos.rs
-@@ -5,7 +5,8 @@ use std::thread;
- use crossbeam_channel::{unbounded, Receiver, Sender};
+@@ -4,8 +4,9 @@ use std::thread;
+ 
+ use crossbeam_channel::{Receiver, Sender, unbounded};
  use utils::epoll::{EpollEvent, EventSet};
- use utils::pollable_channel::{pollable_channel, PollableChannelReciever, PollableChannelSender};
--use utils::worker_message::{WorkerMessage, RECLAIM_BLOCK_SIZE};
 +use hvf::returned::PIECE;
+ use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
+-use utils::worker_message::{RECLAIM_BLOCK_SIZE, WorkerMessage};
 +use utils::worker_message::WorkerMessage;
  use vm_memory::{GuestAddress, GuestMemoryMmap};
  
  use super::defs::QUEUE_SIZE;
-@@ -165,12 +166,11 @@ fn reclaim(
+@@ -188,12 +189,11 @@ fn reclaim(
      }
  }
  
@@ -40,7 +41,7 @@ index 262755c..b14b619 100644
  }
  
  impl Balloon {
-@@ -298,10 +298,12 @@ mod tests {
+@@ -325,10 +325,12 @@ mod tests {
      fn test_reclaimable() {
          assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
          assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
@@ -56,7 +57,7 @@ index 262755c..b14b619 100644
      }
  
      #[test]
-@@ -416,10 +418,11 @@ mod tests {
+@@ -443,10 +445,11 @@ mod tests {
      }
  
      #[test]
@@ -71,10 +72,10 @@ index 262755c..b14b619 100644
          assert_eq!(dev.used(), 1);
          assert!(dev.worker.try_recv().is_err());
 diff --git a/src/hvf/Cargo.toml b/src/hvf/Cargo.toml
-index df740db..96953c1 100644
+index dd5e305..ae742e3 100644
 --- a/src/hvf/Cargo.toml
 +++ b/src/hvf/Cargo.toml
-@@ -9,6 +9,7 @@ repository = "https://github.com/containers/libkrun"
+@@ -9,6 +9,7 @@ repository = "https://github.com/libkrun/libkrun"
  
  [dependencies]
  crossbeam-channel = ">=0.5.15"
@@ -83,10 +84,10 @@ index df740db..96953c1 100644
  log = "0.4.0"
  
 diff --git a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
-index 2c6d5d0..fa76f26 100644
+index ec066fb..8c1f473 100644
 --- a/src/hvf/src/lib.rs
 +++ b/src/hvf/src/lib.rs
-@@ -8,6 +8,7 @@
+@@ -10,6 +10,7 @@
  #[allow(non_upper_case_globals)]
  #[allow(deref_nullptr)]
  pub mod bindings;
@@ -94,7 +95,7 @@ index 2c6d5d0..fa76f26 100644
  
  #[macro_use]
  extern crate log;
-@@ -99,6 +100,7 @@ const EC_AA64_HVC: u64 = 0x16;
+@@ -102,6 +103,7 @@ const EC_AA64_HVC: u64 = 0x16;
  const EC_AA64_SMC: u64 = 0x17;
  #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
  const EC_SYSTEMREGISTERTRAP: u64 = 0x18;
@@ -102,7 +103,7 @@ index 2c6d5d0..fa76f26 100644
  const EC_DATAABORT: u64 = 0x24;
  const EC_AA64_BKPT: u64 = 0x3c;
  
-@@ -346,6 +348,8 @@ pub enum VcpuExit<'a> {
+@@ -355,6 +357,8 @@ pub enum VcpuExit<'a> {
      HypervisorCall,
      MmioRead(u64, &'a mut [u8]),
      MmioWrite(u64, &'a [u8]),
@@ -111,7 +112,7 @@ index 2c6d5d0..fa76f26 100644
      PsciHandled,
      Reset,
      SecureMonitorCall,
-@@ -697,6 +701,11 @@ impl HvfVcpu<'_> {
+@@ -726,6 +730,11 @@ impl HvfVcpu<'_> {
                  debug!("vcpu[{}]: BRK exit", self.vcpuid);
                  Ok(VcpuExit::Breakpoint)
              }
@@ -125,7 +126,7 @@ index 2c6d5d0..fa76f26 100644
                  let iswrite: bool = ((syndrome >> 6) & 1) != 0;
 diff --git a/src/hvf/src/returned.rs b/src/hvf/src/returned.rs
 new file mode 100644
-index 0000000..bcf82cb
+index 0000000..10b9bf8
 --- /dev/null
 +++ b/src/hvf/src/returned.rs
 @@ -0,0 +1,201 @@
@@ -273,7 +274,7 @@ index 0000000..bcf82cb
 +/// shared), so the VMM faults pages back in as it touches them. Must not run while a block of guest
 +/// RAM is being replaced, or the replacement would be undone.
 +pub fn drop_host_mappings() {
-+    extern "C" {
++    unsafe extern "C" {
 +        fn mach_vm_remap(
 +            target: libc::mach_port_t,
 +            address: *mut u64,
@@ -330,58 +331,33 @@ index 0000000..bcf82cb
 +        );
 +    }
 +}
-diff --git a/src/utils/src/worker_message.rs b/src/utils/src/worker_message.rs
-index 6cf574f..747ca48 100644
---- a/src/utils/src/worker_message.rs
-+++ b/src/utils/src/worker_message.rs
-@@ -1,5 +1,4 @@
--/// The granularity of [`WorkerMessage::ReclaimMemory`] in guest physical addresses: the VMM
--/// replaces whole blocks only, and the balloon only asks for ranges of whole blocks.
-+/// The blocks of guest RAM the VMM replaces with fresh memory in [`WorkerMessage::ReclaimMemory`].
- #[cfg(target_os = "macos")]
- pub const RECLAIM_BLOCK_SIZE: u64 = 2 << 20;
- 
-@@ -23,9 +22,10 @@ pub enum WorkerMessage {
-     GpuAddMapping(crossbeam_channel::Sender<bool>, u64, u64, u64),
-     #[cfg(target_os = "macos")]
-     GpuRemoveMapping(crossbeam_channel::Sender<bool>, u64, u64),
--    /// Gives the host pages backing a range of guest RAM back to the system; the range reads
--    /// as zeroes afterwards. Replies whether they were given back. The range is made of whole
--    /// blocks of [`RECLAIM_BLOCK_SIZE`], or the VMM leaves it as it is.
-+    /// Gives the host pages backing a range of guest RAM back to the system. Replies whether they
-+    /// were given back. The range is made of whole host pages, or the VMM leaves it as it is: the
-+    /// whole blocks of [`RECLAIM_BLOCK_SIZE`] in it are replaced and read as zeroes afterwards; the
-+    /// rest is given back until the guest touches it again (see `hvf::returned`).
-     #[cfg(target_os = "macos")]
-     ReclaimMemory(crossbeam_channel::Sender<bool>, u64, u64),
-     ConvertMemory(crossbeam_channel::Sender<bool>, MemoryProperties),
-diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
-index 0281dd0..226c783 100644
---- a/src/vmm/src/builder.rs
-+++ b/src/vmm/src/builder.rs
-@@ -1477,6 +1477,9 @@ fn map_ram_in_blocks(
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index d56143a..0bbac62 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -2096,6 +2096,9 @@ fn map_ram_in_blocks(
      let ram = info.ram_start_addr..info.ram_last_addr;
      match map(guest_mem, ram.clone()) {
          Ok(()) => {
-+            if let Err(e) = crate::macos::vstate::record_guest_ram(guest_mem, ram.clone()) {
++            if let Err(e) = crate::vmm::macos::vstate::record_guest_ram(guest_mem, ram.clone()) {
 +                warn!("guest RAM: couldn't record it, so only whole blocks go back: {e}");
 +            }
              info!(
                  "guest RAM: mapped in {} blocks of {} MiB",
                  (ram.end - ram.start).div_ceil(RECLAIM_BLOCK_SIZE),
-diff --git a/src/vmm/src/macos/vstate.rs b/src/vmm/src/macos/vstate.rs
-index f32080b..b7c9839 100644
---- a/src/vmm/src/macos/vstate.rs
-+++ b/src/vmm/src/macos/vstate.rs
-@@ -21,6 +21,7 @@ use crate::vmm_config::machine_config::CpuFeaturesTemplate;
+diff --git a/src/libkrun/src/vmm/macos/vstate.rs b/src/libkrun/src/vmm/macos/vstate.rs
+index 8807939..1e962b7 100644
+--- a/src/libkrun/src/vmm/macos/vstate.rs
++++ b/src/libkrun/src/vmm/macos/vstate.rs
+@@ -21,6 +21,7 @@ use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
  use arch::ArchMemoryInfo;
- use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+ use crossbeam_channel::{Receiver, Sender, after, select, unbounded};
  use devices::legacy::VcpuList;
 +use hvf::returned::{self, PIECE};
  use hvf::{HvfVcpu, HvfVm, VcpuExit, Vcpus};
  use utils::eventfd::EventFd;
  use utils::worker_message::RECLAIM_BLOCK_SIZE;
-@@ -151,6 +152,25 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) ->
+@@ -155,6 +156,25 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) ->
      Ok(())
  }
  
@@ -407,7 +383,7 @@ index f32080b..b7c9839 100644
  /// A wrapper around creating and using a VM.
  pub struct Vm {
      hvf_vm: HvfVm,
-@@ -237,15 +257,26 @@ impl Vm {
+@@ -241,15 +261,26 @@ impl Vm {
          guest_addr: u64,
          len: u64,
      ) -> Result<bool> {
@@ -439,7 +415,7 @@ index f32080b..b7c9839 100644
          // A range that isn't within a single region of guest memory would make mmap() replace
          // whatever else the VMM has mapped after the region.
          let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len as usize) else {
-@@ -262,7 +293,7 @@ impl Vm {
+@@ -266,7 +297,7 @@ impl Vm {
  
          // SAFETY: the range is within one region of guest memory, so only guest memory is
          // replaced, and it stays mapped for the VMM's accesses.
@@ -448,9 +424,9 @@ index f32080b..b7c9839 100644
              Ok(()) => true,
              Err(e) => {
                  error!("Error replacing guest memory: {e}");
-@@ -273,7 +304,8 @@ impl Vm {
+@@ -277,7 +308,8 @@ impl Vm {
          self.hvf_vm
-             .map_memory(host_addr as u64, guest_addr, len)
+             .map_memory(host_addr as u64, guest_addr, len, true)
              .map_err(Error::SetUserMemoryRegion)?;
 -        Ok(reclaimed)
 +        returned::forget(guest_addr, len);
@@ -458,7 +434,7 @@ index f32080b..b7c9839 100644
      }
  }
  
-@@ -515,6 +547,7 @@ impl Vcpu {
+@@ -519,6 +551,7 @@ impl Vcpu {
                      }
                      Ok(VcpuEmulation::Handled)
                  }
@@ -466,7 +442,7 @@ index f32080b..b7c9839 100644
                  VcpuExit::PsciHandled => {
                      debug!("vCPU {vcpuid} PSCI");
                      Ok(VcpuEmulation::Handled)
-@@ -1012,7 +1045,74 @@ mod tests {
+@@ -1061,7 +1094,74 @@ mod tests {
      }
  
      #[test]
@@ -474,7 +450,7 @@ index f32080b..b7c9839 100644
 +    fn test_reclaim_memory_gives_back_pieces_until_the_guest_touches_them() {
 +        // Whether macOS treats the page at a host address as reusable: freed, and not counted.
 +        fn reusable(addr: u64) -> bool {
-+            extern "C" {
++            unsafe extern "C" {
 +                fn mach_vm_page_query(
 +                    map: libc::mach_port_t,
 +                    addr: u64,
@@ -542,7 +518,7 @@ index f32080b..b7c9839 100644
          let mut vm = test_vm();
          let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (2 << 30), 16 * MIB);
          map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
-@@ -1029,15 +1129,13 @@ mod tests {
+@@ -1078,15 +1178,13 @@ mod tests {
          };
          let before = objects();
  
@@ -563,25 +539,25 @@ index f32080b..b7c9839 100644
          ] {
              assert!(
                  !vm.reclaim_memory(&gm, addr, len).unwrap(),
-diff --git a/src/vmm/src/worker.rs b/src/vmm/src/worker.rs
-index b7ae911..a7dca79 100644
---- a/src/vmm/src/worker.rs
-+++ b/src/vmm/src/worker.rs
+diff --git a/src/libkrun/src/vmm/worker.rs b/src/libkrun/src/vmm/worker.rs
+index a7a732e..e07a7bd 100644
+--- a/src/libkrun/src/vmm/worker.rs
++++ b/src/libkrun/src/vmm/worker.rs
 @@ -1,11 +1,12 @@
  use std::io;
  use std::sync::{Arc, Mutex};
 +use std::time::{Duration, Instant};
  
- #[cfg(feature = "tee")]
+ #[cfg(all(feature = "tee", target_arch = "x86_64"))]
  use utils::worker_message::MemoryProperties;
  use utils::worker_message::WorkerMessage;
  
 -use crossbeam_channel::Receiver;
 +use crossbeam_channel::{Receiver, RecvTimeoutError};
- #[cfg(feature = "tee")]
+ #[cfg(all(feature = "tee", target_arch = "x86_64"))]
  use crossbeam_channel::Sender;
- #[cfg(feature = "tee")]
-@@ -27,18 +28,40 @@ pub fn start_worker_thread(
+ #[cfg(all(feature = "tee", target_arch = "x86_64"))]
+@@ -28,18 +29,40 @@ pub fn start_worker_thread(
      std::thread::Builder::new()
          .name("vmm worker".into())
          .spawn(move || {
@@ -621,6 +597,31 @@ index b7ae911..a7dca79 100644
 +        hvf::returned::drop_host_mappings();
 +    }
 +
+     #[allow(dead_code)]
      fn match_worker_message(&mut self, msg: WorkerMessage) {
          match msg {
-             #[cfg(target_os = "macos")]
+diff --git a/src/utils/src/worker_message.rs b/src/utils/src/worker_message.rs
+index ff1eab8..7264616 100644
+--- a/src/utils/src/worker_message.rs
++++ b/src/utils/src/worker_message.rs
+@@ -1,5 +1,4 @@
+-/// The granularity of [`WorkerMessage::ReclaimMemory`] in guest physical addresses: the VMM
+-/// replaces whole blocks only, and the balloon only asks for ranges of whole blocks.
++/// The blocks of guest RAM the VMM replaces with fresh memory in [`WorkerMessage::ReclaimMemory`].
+ #[cfg(target_os = "macos")]
+ pub const RECLAIM_BLOCK_SIZE: u64 = 2 << 20;
+ 
+@@ -25,9 +24,10 @@ pub enum WorkerMessage {
+     GpuAddMapping(crossbeam_channel::Sender<bool>, u64, u64, u64, bool),
+     #[cfg(target_os = "macos")]
+     GpuRemoveMapping(crossbeam_channel::Sender<bool>, u64, u64),
+-    /// Gives the host pages backing a range of guest RAM back to the system; the range reads
+-    /// as zeroes afterwards. Replies whether they were given back. The range is made of whole
+-    /// blocks of [`RECLAIM_BLOCK_SIZE`], or the VMM leaves it as it is.
++    /// Gives the host pages backing a range of guest RAM back to the system. Replies whether they
++    /// were given back. The range is made of whole host pages, or the VMM leaves it as it is: the
++    /// whole blocks of [`RECLAIM_BLOCK_SIZE`] in it are replaced and read as zeroes afterwards; the
++    /// rest is given back until the guest touches it again (see `hvf::returned`).
+     #[cfg(target_os = "macos")]
+     ReclaimMemory(crossbeam_channel::Sender<bool>, u64, u64),
+     #[cfg(not(target_os = "windows"))]

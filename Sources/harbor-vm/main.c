@@ -1,24 +1,23 @@
 // harbor-vm: boots Harbor's Linux microVM with libkrun. The process becomes the VM and exits when it powers off.
 //
-//   harbor-vm --cpus N --memory MiB --root IMAGE --disk PATH [--kernel IMAGE]
+//   harbor-vm --cpus N --memory MiB --kernel IMAGE --root IMAGE --disk PATH
 //             [--vmnet HOST_IP/PREFIX] [--vsock PORT:PATH]... [--vsock-connect PORT:PATH]... [--share TAG:PATH]...
 //             [--console LOG] -- COMMAND [ARGS...]
 //
-// --kernel boots a raw arm64 Image instead of libkrunfw's (which lacks the netfilter matches Docker needs).
+// --kernel is a raw arm64 Image. It runs COMMAND, from --root, as its init.
 // --vmnet creates a vmnet network (shared mode: NAT to the internet, reachable from the Mac) with the Mac at
 // HOST_IP, and bridges it to the VM's eth0; the guest gets HOST_IP+1, passed as HARBOR_IP/HARBOR_GATEWAY.
-// Without it, guest sockets go through libkrun's socket passthrough.
 // --root is the read-only root filesystem (erofs), /dev/vda; --disk the writable data disk, /dev/vdb.
 // --vsock makes a guest vsock port reachable at a Unix socket here; --vsock-connect the other way: a guest connection
 // to the host's vsock PORT connects to the Unix socket at PATH here (the SSH agent).
 // --share exposes a Mac folder over virtiofs; the guest mounts it by TAG.
-// libkrun loads libkrunfw by bare name, so the caller sets DYLD_LIBRARY_PATH to the folder that holds it.
 #include <libkrun.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #include "HarborNet.h"
@@ -28,6 +27,19 @@
 static int fail(const char *what, int err) {
     fprintf(stderr, "harbor-vm: %s failed (%d)\n", what, err);
     return 1;
+}
+
+static bool print(void *out, KrunStr s) { return fwrite(s.data, 1, s.len, out) == s.len; }
+
+// Ends the process if the last libkrun call, which was about `what`, failed.
+static void check(const char *what, KrunError err) {
+    if (!err) return;
+    static const KrunPushStrVtable vtable = KRUN_VTABLE(KrunPushStrVtable, .drop = NULL, .push = print);
+    KrunVtableHandle to = KRUN_TEMP_OBJ(KRUN_PUSH_STR_TYPE_TAG, &vtable, stderr);
+    fprintf(stderr, "harbor-vm: %s failed: ", what);
+    krun_error_message(err, &to);
+    fputc('\n', stderr);
+    exit(1);
 }
 
 int main(int argc, char **argv) {
@@ -59,8 +71,8 @@ int main(int argc, char **argv) {
         else return fail(flag, -1);
         i++;
     }
-    if (!root || !disk || i + 1 >= argc) {
-        fprintf(stderr, "usage: harbor-vm --root IMAGE --disk PATH [options] -- COMMAND [ARGS...]\n");
+    if (!kernel || !root || !disk || i + 1 >= argc) {
+        fprintf(stderr, "usage: harbor-vm --kernel IMAGE --root IMAGE --disk PATH [options] -- COMMAND [ARGS...]\n");
         return 2;
     }
     char **command = &argv[i + 1];
@@ -85,49 +97,86 @@ int main(int argc, char **argv) {
         vm_network_follow(parent);
     }
 
-    int err, ctx = krun_create_ctx();
-    krun_set_log_level(KRUN_LOG_LEVEL_ERROR);
-    if ((err = krun_set_vm_config(ctx, cpus, memory))) return fail("vm config", err);
-    // Give memory the guest frees back to macOS (the default mode keeps pages the guest wrote to).
-    if ((err = krun_set_balloon_free_page_reporting_mode(ctx, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE)))
-        return fail("free page reporting", err);
-    // libkrun's own command line; init.krun comes from the virtiofs root libkrun provides.
+    KrunError err = NULL;
+    krun_init_log(STDERR_FILENO, KRUN_LOG_LEVEL_ERROR, KRUN_LOG_STYLE_AUTO, KRUN_LOG_OPTIONS_NO_ENV, &err);
+    check("log", err);
+    // The kernel mounts the root itself and runs the command, with what it doesn't know of this as its environment.
     // Memory macOS counts against Harbor: slabs of at least 16 KiB (one Mac page, so small kernel allocations don't
     // pin scattered pages of free memory), no 64 MiB bounce buffer (virtio needs none), no per-cgroup accounting of
     // kernel memory; and fewer wakeups of idle vCPUs. Hash tables sized for a container VM, not for its RAM (the
     // kernel zeroes 28 MB of them at 12 GiB). RAM mapped in blocks, not 4 KiB pages (24 MB of page tables at 12 GiB):
     // read-only kernel memory stays read-only, only its aliases outside the kernel image (BPF programs; there are no
     // modules) stay writable.
-    const char *cmdline = "reboot=k panic=-1 panic_print=0 nomodule console=hvc0 rootfstype=virtiofs rw quiet no-kvmapf "
+    char cmdline[2048];
+    int n = snprintf(cmdline, sizeof cmdline,
+                          "reboot=k panic=-1 panic_print=0 nomodule console=hvc0 root=/dev/vda rootfstype=erofs ro quiet "
                           "slab_min_order=2 swiotlb=noforce cgroup.memory=nokmem,nosocket workqueue.power_efficient=1 "
                           "dhash_entries=131072 ihash_entries=65536 thash_entries=16384 uhash_entries=1024 "
-                          "rodata=noalias init=/init.krun";
-    if (kernel && (err = krun_set_kernel(ctx, kernel, KRUN_KERNEL_FORMAT_RAW, NULL, cmdline))) return fail("kernel", err);
-    if ((err = krun_add_disk(ctx, "root", root, true))) return fail("root", err);
-    if ((err = krun_add_disk(ctx, "data", disk, false))) return fail("disk", err);
-    if ((err = krun_set_root_disk_remount(ctx, "/dev/vda", "erofs", "ro"))) return fail("root disk", err);
+                          "rodata=noalias HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "
+                          "%s %s init=%s --", vmnet ? guest_env : "", vmnet ? gateway_env : "", command[0]);
+    // Quoted: the Mac's paths can have spaces.
+    for (char **a = command + 1; *a && n < (int)sizeof cmdline; a++) n += snprintf(cmdline + n, sizeof cmdline - n, " \"%s\"", *a);
+    if (n >= (int)sizeof cmdline) return fail("command line", E2BIG);
+    KrunPayload payload = krun_payload_load_external(KRUN_PATH(kernel), KRUN_KERNEL_FORMAT_RAW, KRUN_PATH(NULL), KRUN_STR(cmdline), &err);
+    check("kernel", err);
+
+    KrunMmioDeviceManager devices = krun_mmio_device_manager_new();
+    // Give memory the guest frees back to macOS (the default mode keeps pages the guest wrote to).
+    KrunBalloonDevice balloon = krun_balloon_device_new(&err);
+    check("balloon", err);
+    krun_balloon_device_set_free_page_reporting_mode(balloon, KRUN_FREE_PAGE_REPORTING_MODE_REPLACE);
+    krun_device_manager_add(devices, balloon);
+    KrunRngDevice rng = krun_rng_device_new(&err);
+    check("rng", err);
+    krun_device_manager_add(devices, rng);
+    // In this order: /dev/vda, /dev/vdb.
+    KrunBlockDevice disks[2] = {krun_block_device_new(KRUN_STR("root"), KRUN_PATH(root), KRUN_DISK_FORMAT_RAW, &err)};
+    check("root", err);
+    krun_block_device_set_read_only(disks[0], true);
+    disks[1] = krun_block_device_new(KRUN_STR("data"), KRUN_PATH(disk), KRUN_DISK_FORMAT_RAW, &err);
+    check("disk", err);
+    for (int d = 0; d < 2; d++) krun_device_manager_add(devices, disks[d]);
     if (vmnet) {
         // No offloads: vmnet gets plain frames, as large as the MTU.
         uint8_t mac[6] = {0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee};
-        if ((err = krun_add_net_unixgram(ctx, NULL, vmnet_vm_fd, mac, 0, 0))) return fail("net", err);
+        KrunNetDevice net = krun_net_device_new_unixgram_fd(KRUN_STR("net"), vmnet_vm_fd, mac, 0, 0, &err);
+        check("net", err);
+        krun_device_manager_add(devices, net);
     }
+    KrunVsockDevice sockets = krun_vsock_device_new(3, 0, &err);
+    check("vsock", err);
     for (int v = 0; v < nvsock; v++) {
         char *colon = strchr(vsock[v], ':');
         if (!colon) return fail("vsock", -1);
-        if ((err = krun_add_vsock_port2(ctx, (uint32_t)atoi(vsock[v]), colon + 1, !outward[v]))) return fail("vsock", err);
+        krun_vsock_device_add_unix_port(sockets, (uint32_t)atoi(vsock[v]), KRUN_PATH(colon + 1), !outward[v]);
     }
+    krun_device_manager_add(devices, sockets);
     for (int v = 0; v < nshare; v++) {
-        char tag[64];
         const char *colon = strchr(share[v], ':');
-        if (!colon || colon - share[v] >= (long)sizeof tag) return fail("share", -1);
-        snprintf(tag, sizeof tag, "%.*s", (int)(colon - share[v]), share[v]);
-        if ((err = krun_add_virtiofs(ctx, tag, colon + 1))) return fail("share", err);
+        if (!colon) return fail("share", -1);
+        KrunFsDevice fs = krun_fs_device_new((KrunStr){share[v], (size_t)(colon - share[v])}, KRUN_PATH(colon + 1), &err);
+        check("share", err);
+        krun_device_manager_add(devices, fs);
     }
-    if (console && (err = krun_set_console_output(ctx, console))) return fail("console", err);
-    if ((err = krun_set_workdir(ctx, "/"))) return fail("workdir", err);
-    const char *env[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
-                         vmnet ? guest_env : NULL, gateway_env, NULL};
-    if ((err = krun_set_exec(ctx, command[0], (const char *const *)&command[1], env))) return fail("exec", err);
-    err = krun_start_enter(ctx);  // only returns on failure
-    return fail("start", err);
+    KrunConsoleBuilder ports = krun_console_device_builder();
+    int log = console ? open(console, O_WRONLY | O_CREAT | O_TRUNC, 0644) : STDOUT_FILENO;
+    if (log < 0) return fail("console", errno);
+    krun_console_builder_add_inout_port(ports, KRUN_STR(""), -1, log, &(KrunTermSize){0, 0}, &err);
+    check("console", err);
+    KrunConsoleDevice hvc = krun_console_builder_build(ports, &err);
+    check("console", err);
+    krun_device_manager_add(devices, hvc);
+
+    KrunVmmBuilder vm = krun_vmm_builder_new();
+    krun_vmm_builder_vcpus(vm, (uint8_t)cpus, &err);
+    check("CPUs", err);
+    krun_vmm_builder_ram_mib(vm, (uint32_t)memory, &err);
+    check("memory", err);
+    krun_vmm_builder_payload(vm, payload);
+    krun_vmm_builder_devices(vm, devices);
+    KrunVmm vmm = krun_vmm_builder_build(vm, &err);
+    check("VM", err);
+    krun_vmm_run_and_exit(vmm, &err);  // only returns on failure
+    check("start", err);
+    return 1;
 }

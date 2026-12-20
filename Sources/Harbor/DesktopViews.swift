@@ -1,7 +1,7 @@
 import HarborCore
 import SwiftUI
 
-/// Linux machines with a desktop (`Desktops`), in the Machines list beside the ones without.
+/// Machines with a desktop (`Desktops`), in the Machines list beside the ones without.
 struct DesktopRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
@@ -53,7 +53,7 @@ struct DesktopBadge: View {
     var size: CGFloat = Metrics.rowIcon
 
     var body: some View {
-        ImageBadge(image: ["omarchy", "cachyos"].contains(desktop.system) ? "archlinux" : desktop.system, size: size, dim: state != .running,
+        ImageBadge(image: ["omarchy", "cachyos"].contains(desktop.system) ? "archlinux" : desktop.isWindows ? "ghcr.io/microsoft/windows" : desktop.system, size: size, dim: state != .running,
                    dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer")
     }
 }
@@ -69,7 +69,7 @@ struct DesktopDetail: View {
         Group {
             switch model.desktopTab {
             case .info: DesktopInfo(desktop: d, state: state)
-            case .terminal:
+            case .terminal where !d.isWindows:
                 if state == .running {
                     ProcessTerminal(title: d.name) { await Desktops.waitUntilUp(d) ? Desktops.shell(d) : nil }
                         .padding(.leading, 8)
@@ -92,7 +92,7 @@ struct DesktopDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.desktopTab, tabs: [.screen, .info, .terminal])
+                SegmentedTabs(selection: $model.desktopTab, tabs: d.isWindows ? [.screen, .info] : [.screen, .info, .terminal])
             }
             ToolbarItemGroup {
                 if model.isBusy(d) {
@@ -216,8 +216,8 @@ struct DesktopWindow: View {
             if let d = model.desktops.first(where: { $0.name == name }) {
                 DesktopPane(desktop: d)
                     .toolbar {
-                        Toggle(isOn: $allShortcuts) { Label("Send All Shortcuts to Linux", systemImage: "command") }
-                            .help("Shortcuts macOS uses itself, such as ⌘Space and ⌘Tab, go to Linux while its screen has the keyboard")
+                        Toggle(isOn: $allShortcuts) { Label("Send All Shortcuts to \(d.isWindows ? "Windows" : "Linux")", systemImage: "command") }
+                            .help("Shortcuts macOS uses itself, such as ⌘Space and ⌘Tab, go to \(d.isWindows ? "Windows" : "Linux") while its screen has the keyboard")
                             .onChange(of: allShortcuts) { if allShortcuts { askForShortcuts() } }
                     }
             } else {

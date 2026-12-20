@@ -13,6 +13,7 @@ let package = Package(
         .executable(name: "Harbor", targets: ["Harbor"]),
         .executable(name: "harbor-vm", targets: ["harbor-vm"]),
         .executable(name: "harbor-desktop", targets: ["harbor-desktop"]),
+        .executable(name: "harbor-wim", targets: ["harbor-wim"]),
         .library(name: "HarborVMHooks", type: .dynamic, targets: ["HarborVMHooks"]),
     ],
     dependencies: [
@@ -37,7 +38,9 @@ let package = Package(
             ]
         ),
         .target(name: "HarborNet", linkerSettings: [.linkedFramework("vmnet")]),
-        // Runs a Linux desktop: a libkrun of its own, with a GPU, built by `just desktop` into build/desktop.
+        // Unpacks Windows from the image Microsoft hands out.
+        .executableTarget(name: "harbor-wim", cSettings: [.unsafeFlags(["-O2"])]),
+        // Runs a desktop: a libkrun of its own, with a GPU, built by `just desktop` into build/desktop.
         .executableTarget(
             name: "harbor-desktop",
             dependencies: ["HarborNet", "HarborScreen"],
