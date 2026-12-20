@@ -107,7 +107,8 @@ enum WindowsSetup {
                 <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC><SkipMachineOOBE>true</SkipMachineOOBE><SkipUserOOBE>true</SkipUserOOBE></OOBE>
                 <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>\(user)</Name><Group>Administrators</Group>\(secret)</LocalAccount></LocalAccounts></UserAccounts>
                 <AutoLogon><Enabled>true</Enabled><LogonCount>9999999</LogonCount><Username>\(user)</Username>\(secret)</AutoLogon>
-                <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>\(script("scale.ps1\" \(scale)"))</CommandLine></SynchronousCommand></FirstLogonCommands>
+                <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>\(script("scale.ps1\" \(scale)"))</CommandLine></SynchronousCommand>\
+                <SynchronousCommand wcm:action="add"><Order>2</Order><CommandLine>\(script("smooth.ps1\""))</CommandLine></SynchronousCommand></FirstLogonCommands>
                 """))
             </settings>
             </unattend>

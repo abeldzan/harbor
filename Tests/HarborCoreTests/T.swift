@@ -615,7 +615,7 @@ func fileBrowserUploads() async throws {
     func all(_ name: String) throws -> [String] { try xml.nodes(forXPath: "//*[local-name()='\(name)']").compactMap(\.stringValue) }
     #expect(try all("Value") == ["a<b>&\"c", "a<b>&\"c"] && all("ComputerName") == ["my-windows-desk"] && all("Username") == ["ada"])
     #expect(try all("TimeZone") == ["GMT Standard Time"] && all("UserLocale") == ["de-AT"])
-    #expect(try all("CommandLine").first?.hasSuffix(#"-File "C:\Program Files\Harbor\scale.ps1" 200"#) == true && all("Path").first!.utf8.count < 260)
+    #expect(try all("CommandLine").first?.hasSuffix(#"-File "C:\Program Files\Harbor\scale.ps1" 200"#) == true && all("CommandLine").last?.hasSuffix(#"smooth.ps1""#) == true && all("Path").first!.utf8.count < 260)
     #expect(WindowsSetup.region(Locale(identifier: "en_PT")) == "en-US")  // Windows stops at one it doesn't know
     #expect(["ada", "12345", "a-machine-name-x"].map { WindowsSetup.computerName(machine($0)) } == ["pc-ada", "pc-12345", "a-machine-name"])
     #expect(!WindowsSetup.isValidUser("administrator") && !WindowsSetup.isValidUser(String(repeating: "a", count: 21)) && WindowsSetup.isValidUser("ada"))

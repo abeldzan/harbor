@@ -311,8 +311,8 @@ static void click(int n, bool down) {
     pthread_mutex_unlock(&keys_lock);
 }
 
-// Windows' driver only knows whole notches of a wheel.
-// shortcut: a trackpad scrolls Windows in steps, until its driver takes finer ones.
+// Windows' driver only knows whole notches of a wheel. This is for while vm/windows/smooth.ps1's program isn't there,
+// which takes finer ones: before someone logs in, and in a Windows installed before Harbor had it.
 static void scroll_notches(int right, int up) {
     static int rest[2];
     pthread_mutex_lock(&keys_lock);

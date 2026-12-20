@@ -265,7 +265,8 @@ final class DesktopScreenView: NSView {
         guard x != 0 || y != 0 else { return }
         scrolled.x -= x
         scrolled.y -= y
-        link?.send(screen_scroll, Int(x), Int(y))
+        // Windows' driver only knows whole notches.
+        if let clipboard, clipboard.scrolls { clipboard.scroll(Int(x), Int(y)) } else { link?.send(screen_scroll, Int(x), Int(y)) }
     }
 }
 

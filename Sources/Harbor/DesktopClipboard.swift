@@ -6,13 +6,17 @@ import AppKit
 @MainActor
 final class DesktopClipboard {
     // From spice-protocol's vd_agent.h.
-    private enum Message { static let clipboard: UInt32 = 4, capabilities: UInt32 = 6, grab: UInt32 = 7, request: UInt32 = 8, release: UInt32 = 9 }
+    private enum Message { static let clipboard: UInt32 = 4, capabilities: UInt32 = 6, grab: UInt32 = 7, request: UInt32 = 8, release: UInt32 = 9
+        /// Harbor's own: from the program in Windows that scrolls (vm/windows/smooth.ps1), and to it.
+        static let scroll: UInt32 = 100 }
     private enum Kind { static let none: UInt32 = 0, text: UInt32 = 1, png: UInt32 = 2 }
     private static let abilities: UInt32 = 1 << 5 | 1 << 6  // clipboard by demand, with selections
 
     private let board: NSPasteboard
     private let send: (Data) -> Void
     private var connected = false
+    /// Something in Windows scrolls by less than a wheel's notch.
+    private(set) var scrolls = false
     /// The pasteboard's change count Linux knows about.
     private var seen = -1
     /// Linux was told that it can ask for the Mac's clipboard.
@@ -39,13 +43,20 @@ final class DesktopClipboard {
     /// A new connection: the agent announces itself again when it's asked to.
     func start() {
         connected = false
+        scrolls = false
         message(Message.capabilities, [1, Self.abilities])
+    }
+
+    /// In 120ths of a wheel's notch.
+    func scroll(_ right: Int, _ up: Int) {
+        message(Message.scroll, [right, up].map { UInt32(bitPattern: Int32(clamping: $0)) })
     }
 
     func received(_ data: Data) {
         // Header: protocol, type, 8 bytes of nothing, size.
         guard data.count >= 20, Self.word(data, 0) == 1 else { return }
         let type = Self.word(data, 4), body = data.dropFirst(20)
+        if type == Message.scroll { scrolls = true; return }
         let words = stride(from: 0, to: min(body.count / 4, 64) * 4, by: 4).map { Self.word(body, $0) }
         guard let first = words.first else { return }
         if type == Message.capabilities {

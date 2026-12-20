@@ -31,6 +31,7 @@ set STEP=Adding the settings
 echo %STEP%
 mkdir "W:\Program Files\Harbor"
 copy /y *.ps1 "W:\Program Files\Harbor" || goto fail
+copy /y *.cur "W:\Program Files\Harbor" || goto fail
 copy /y drivers\viogpudo\v*.exe "W:\Program Files\Harbor" || goto fail
 rem The clock Harbor gives Windows is UTC
 reg load HKLM\installed W:\Windows\System32\config\SYSTEM || goto fail

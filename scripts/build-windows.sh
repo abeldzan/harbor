@@ -33,7 +33,7 @@ for d in Balloon NetKVM viofs viogpudo vioinput viorng vioserial viostor; do
 done
 tar -xOf "$CACHE/virtio-win.iso" virtio-win_license.txt > "$OUT.part/licenses/virtio-win"
 cp vm/windows/* "$OUT.part/guest/"
-perl -pi -e 's/\r?\n/\r\n/' "$OUT.part"/guest/*  # Windows' line ends
+(cd "$OUT.part/guest" && perl -pi -e 's/\r?\n/\r\n/' *.cmd *.ini *.ps1 *.txt)  # Windows' line ends
 chmod -R u+w "$OUT.part"
 rm -rf "$OUT"
 mv "$OUT.part" "$OUT"
