@@ -21,6 +21,11 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
 - **Linux machines**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user (sudo, no password),
   your Mac's files at /Users, and `name.harbor.local`. A shell from the app's Terminal tab or `hb shell name`.
   No systemd: they're containers.
+- **Linux desktops**: a machine can have a screen instead: Ubuntu (GNOME) or Omarchy (Hyprland), drawn by the Mac's
+  GPU, in the app or in a window of its own (full screen too). Each is a VM of its own with sound, a network, a shared
+  clipboard and the Mac's files at /Users; its screen follows the window's size. It goes on when the window closes.
+  Each comes for ARM or for Intel (x86-64): choose ARM unless a program needs Intel, as FEX translates everything an
+  Intel one runs, which is slower. Debuggers (ptrace) and AppArmor don't work in those.
 - **hb command**: `hb MACHINE` opens a shell in a Linux machine (`hb MACHINE CMD` runs one command), `hb shell NAME`
   in a container or pod too; `hb ls`, `hb run`, `hb logs`,
   `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest. `hb` alone explains each. Settings → General installs it.
@@ -36,6 +41,7 @@ just libkrun                # libkrun with Harbor's patches, into build/lib (nee
 just cli                    # docker, compose and buildx for the app, into build/bin (bundling does it too)
 just kernel                 # the VM's kernel, into build/vm (needs a running `docker`: Harbor or another)
 just fex && just rootfs     # its x86 translator, then its root image (which carries it), into build/vm
+just desktop                # what runs Linux desktops, into build/desktop and build/vm (after `just fex`; see the script for what it needs)
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
 swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context
 sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' > /etc/resolver/harbor.local"
@@ -52,6 +58,13 @@ off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` run
 ## Layout
 
 - `Sources/harbor-vm`: the VM launcher (libkrun, plus a vmnet network for the VM and its containers).
+- `Sources/harbor-desktop`: runs one Linux desktop (a libkrun of its own, with a GPU, sound and input) and draws its
+  screen into surfaces the app shows (`Sources/HarborScreen` is the protocol between them). `Desktops.swift` and
+  `DesktopSetup.swift` in HarborCore download, install and start them; each is a folder in `~/.harbor/desktops`.
+  `vm/desktop` holds the changes to libkrun and virglrenderer, `vm/kernel/desktop.config` the kernel's.
+  An Intel one runs the same arm64 kernel: `vm/desktop/x86-init.c` registers FEX before its own init starts.
+- `vm/fex`: how FEX is built, Harbor's patches to it, and small x86-64 programs that check them (`tests`).
+- `Sources/HarborNet`: the vmnet network both VM launchers use.
 - `Sources/HarborVMHooks`: a library harbor-vm loads to tune libkrun's sockets (bigger send buffers and backlog).
 - `vm/guest`: the guest side: init, k3s control, and `harbor-relay` (see below). `vm/rootfs.sh` packs it with Alpine
   into the root image; `vm/kernel` holds the kernel's config, patches and build script (kernel.org source, pinned).

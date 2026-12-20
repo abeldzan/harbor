@@ -377,7 +377,7 @@ func matches(_ search: String, _ fields: String...) -> Bool {
 /// gets the same margins (SwiftUI's segmented Picker sizes segments to their labels).
 struct SegmentedTabs: NSViewRepresentable {
     @Binding var selection: DetailTab
-    var tabs = DetailTab.allCases
+    var tabs = DetailTab.container
     var segmentWidth: CGFloat = 76
 
     func makeNSView(context: Context) -> NSSegmentedControl {

@@ -1,0 +1,374 @@
+import CoreGraphics
+import Foundation
+
+/// A Linux machine with a desktop: a VM of its own with a disk, a screen, a GPU, sound and an address on the Mac's side.
+public struct Desktop: Codable, Sendable, Hashable, Identifiable {
+    public let name: String
+    /// A `Desktops.System`'s id.
+    public let system: String
+    public let user: String
+    public var cpus: Int
+    public var memoryMiB: Int
+    /// Its network is 10.88.<net>.0/24: the Mac is .1, the machine .2. It changes when macOS doesn't give that
+    /// network back (see `launch`); the domain stays.
+    public var net: Int
+    /// The Mac's /Users and /Volumes, at the same paths.
+    public let sharesFiles: Bool
+    /// Its programs are x86-64 and run through FEX, on the same arm64 kernel. Missing in those made before there was a choice.
+    public var x86: Bool? = nil
+
+    public var isX86: Bool { x86 == true }
+    public var id: String { name }
+    public var address: String { "10.88.\(net).2" }
+    public var domain: String { "\(name).\(Harbor.domain)" }
+    public var systemName: String { Desktops.systems.first { $0.id == system }?.name ?? system }
+}
+
+/// Linux desktops. Each runs in a harbor-desktop process (Sources/harbor-desktop), which goes on without the app, like
+/// the Docker VM; the app shows its screen. Everything of one is in ~/.harbor/desktops/<name>.
+public enum Desktops {
+    public struct System: Sendable, Hashable, Identifiable {
+        public let id: String
+        public let name: String
+        public let detail: String
+        /// What is downloaded the first time, in bytes, for arm64 and for x86-64.
+        let downloads: (arm: Int64, x86: Int64)
+        public let minimumDiskGiB: Int
+        public func download(x86: Bool) -> Int64 { x86 ? downloads.x86 : downloads.arm }
+        public static func == (a: System, b: System) -> Bool { a.id == b.id }
+        public func hash(into h: inout Hasher) { h.combine(id) }
+    }
+
+    public static let systems = [
+        System(id: "ubuntu", name: "Ubuntu 26.04", detail: "GNOME", downloads: (929_000_000, 846_000_000), minimumDiskGiB: 20),
+        System(id: "omarchy", name: "Omarchy 4.6", detail: "Arch Linux with Hyprland", downloads: (5_991_102_464, 6_427_947_008), minimumDiskGiB: 30),
+    ]
+
+    public enum State: Sendable, Equatable {
+        case stopped, running
+        /// The system is being put on the disk: what it's doing now.
+        case installing(String)
+        /// The installation ended before it was done.
+        case incomplete
+    }
+
+    static var root: URL { Harbor.root.appendingPathComponent("desktops") }
+    static var downloads: URL { Harbor.root.appendingPathComponent("downloads") }
+    static func dir(_ name: String) -> URL { root.appendingPathComponent(name) }
+    static func file(_ d: Desktop, _ name: String) -> URL { dir(d.name).appendingPathComponent(name) }
+    /// The app connects here for the screen (HarborScreen).
+    public static func screenSocket(_ d: Desktop) -> String { file(d, "screen.sock").path }
+    /// What its disk takes on the Mac, and how large it can get.
+    public static func diskUse(_ d: Desktop) -> (used: Int64, size: Int64)? {
+        var s = stat()
+        guard stat(file(d, "disk.img").path, &s) == 0 else { return nil }
+        return (Int64(s.st_blocks) * 512, s.st_size)
+    }
+    /// The boot's text console.
+    public static func log(_ d: Desktop) -> URL { file(d, "console.log") }
+
+    // MARK: What there is
+
+    public static func list() -> [Desktop] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        return names.compactMap { try? JSONDecoder().decode(Desktop.self, from: Data(contentsOf: dir($0).appendingPathComponent("desktop.json"))) }
+            .sorted { $0.name < $1.name }
+    }
+
+    public static func state(_ d: Desktop) -> State {
+        let installed = FileManager.default.fileExists(atPath: file(d, "setup/installed").path)
+        guard runningPID(d) != nil else { return installed ? .stopped : .incomplete }
+        if installed { return .running }
+        let stage = (try? String(contentsOf: file(d, "setup/stage"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .installing(stage.flatMap { $0.isEmpty ? nil : $0 } ?? "Starting the installer")
+    }
+
+    /// The harbor-desktop process that owns the machine. Its pid file outlives a crash or a restart of the Mac, so the
+    /// process has to be one of ours too.
+    public static func runningPID(_ d: Desktop) -> pid_t? {
+        guard let s = try? String(contentsOf: file(d, "vm.pid"), encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0, String(cString: path).hasSuffix("/harbor-desktop") else { return nil }
+        return pid
+    }
+
+    /// Their names for Harbor's DNS.
+    static func dnsRecords() -> [String: [String]] {
+        Dictionary(uniqueKeysWithValues: list().filter { runningPID($0) != nil }.map { ($0.domain.lowercased(), [$0.address]) })
+    }
+
+    /// A name also has to fit in a Unix socket's path (104 bytes) and a service name.
+    public static func isValidName(_ name: String) -> Bool {
+        Machines.isValidName(name) && dir(name).appendingPathComponent("screen.sock").path.utf8.count < 104 && name.count <= 40
+    }
+
+    // MARK: Making one
+
+    /// The Mac user's name, as far as Linux allows it.
+    public static var defaultUser: String {
+        let name = NSUserName().lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        return isValidUser(name) ? name : "user"
+    }
+    public static let defaultDiskGiB = 64
+    /// Half the Mac's memory at most, and no more than 8 GiB: Linux only takes what it uses.
+    public static var defaultMemoryGiB: Int { max(4, min(8, Int(ProcessInfo.processInfo.physicalMemory >> 30) / 3)) }
+    static var defaultCPUs: Int { max(2, min(8, ProcessInfo.processInfo.activeProcessorCount / 2)) }
+
+    /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
+    /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
+    public static func create(name: String, system: System, user: String, password: String, memoryGiB: Int, diskGiB: Int, sharesFiles: Bool, x86: Bool = false,
+                              progress: @escaping @Sendable (String) -> Void) async throws {
+        guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
+        guard isValidUser(user) else { throw VM.Failure("A user name is lowercase letters, digits, dashes and underscores, starting with a letter.") }
+        guard !password.isEmpty else { throw VM.Failure("The machine needs a password.") }
+        guard !FileManager.default.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
+
+        let image = try await Self.image(system, x86: x86, progress: progress)
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
+        let net = try freeNetwork()
+        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: sharesFiles, x86: x86)
+        do {
+            // Only this user can read it: the installer's answers hold the password until it's done.
+            try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
+            for p in [dir(name), file(d, "setup")] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: p.path) }
+            // Before anything slow: it takes the network's number.
+            try save(d)
+            try writeSSH(d)
+            progress("Making the disk")
+            try await Task.detached { try prepareDisk(d, image: image, gib: max(diskGiB, system.minimumDiskGiB), password: password) }.value
+        } catch {
+            try? fm.removeItem(at: dir(name))
+            throw error
+        }
+        progress("Installing")
+        try await launch(d, installing: image)
+        while runningPID(d) != nil { try await Task.sleep(for: .seconds(1)) }
+        guard state(d) == .stopped else { throw VM.Failure("\(system.name) was not installed: \(installerError(d))") }
+        try await start(list().first { $0.name == name } ?? d)
+    }
+
+    static func save(_ d: Desktop) throws { try JSONEncoder().encode(d).write(to: file(d, "desktop.json"), options: .atomic) }
+
+    static func freeNetwork(besides held: Set<Int> = []) throws -> Int {
+        let used = Set(list().map(\.net)).union(held)
+        guard let net = (1...250).first(where: { !used.contains($0) }) else { throw VM.Failure("There are too many desktops.") }
+        return net
+    }
+
+    static func isValidUser(_ s: String) -> Bool { s.range(of: #"^[a-z][a-z0-9_-]{0,30}$"#, options: .regularExpression) != nil }
+
+    static func installerError(_ d: Desktop) -> String {
+        let said = (try? String(contentsOf: file(d, "setup/error"), encoding: .utf8)) ?? VM.tail(of: file(d, "vm.log"))
+        return said.isEmpty ? "the installer stopped. \(log(d).path) has what it printed." : said
+    }
+
+    /// The system's image: in ~/.harbor/downloads, else downloaded there and checked.
+    static func image(_ system: System, x86: Bool, progress: @escaping @Sendable (String) -> Void) async throws -> URL {
+        let url: URL, sha256: String
+        if system.id == "omarchy" {
+            url = URL(string: "https://iso.omarchy.org/omarchy-4.6.1-\(x86 ? "x86" : "aarch64").iso")!
+            sha256 = x86 ? "9421056d1963885737e2748ccd8e4c64776a04c335588c8dd70c97b621d4a594" : "22a8bed537f8983c06c2ce262f73810ea6f382ffd48807b1df221e48e2f0c37d"
+        } else {
+            // Ubuntu replaces the image with its updates; the checksum comes from the same place.
+            url = URL(string: "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-\(x86 ? "amd64" : "arm64").img")!
+            let saved = downloads.appendingPathComponent(url.lastPathComponent)
+            guard let (sums, response) = try? await URLSession.shared.data(from: url.deletingLastPathComponent().appendingPathComponent("SHA256SUMS")),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else {
+                if FileManager.default.fileExists(atPath: saved.path) { return saved }  // offline, or their server is down
+                throw VM.Failure("Could not reach cloud-images.ubuntu.com.")
+            }
+            let line = String(decoding: sums, as: UTF8.self).split(separator: "\n").first { $0.hasSuffix("*\(url.lastPathComponent)") || $0.hasSuffix(" \(url.lastPathComponent)") }
+            guard let sum = line?.split(separator: " ").first, sum.count == 64 else { throw VM.Failure("Ubuntu's checksums don't list \(url.lastPathComponent).") }
+            sha256 = String(sum)
+        }
+        return try await Download.file(url, sha256: sha256, in: downloads) { done, size in
+            progress(done < size ? "Downloading \(system.name): \(Int(done * 100 / max(size, 1)))% of \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))" : "Checking the download")
+        }
+    }
+
+    static func prepareDisk(_ d: Desktop, image: URL, gib: Int, password: String) throws {
+        let disk = file(d, "disk.img")
+        guard FileManager.default.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw VM.Failure("Could not create \(disk.path)") }
+        if d.system == "ubuntu" { try QCOW2.convert(image, to: disk) }
+        // Sparse: it takes space on the Mac only as Linux writes.
+        guard truncate(disk.path, off_t(gib) << 30) == 0 else { throw VM.Failure("Could not make a disk of \(gib) GB") }
+        let answers = file(d, "answers")
+        try FileManager.default.createDirectory(at: answers, withIntermediateDirectories: true)
+        if d.system == "omarchy" {
+            let scratch = file(d, "scratch.img").path, finish = file(d, "setup/finish")
+            guard FileManager.default.createFile(atPath: scratch, contents: nil, attributes: [.posixPermissions: 0o600]), truncate(scratch, off_t(DesktopSetup.omarchyScratch)) == 0 else {
+                throw VM.Failure("Could not create \(scratch)")
+            }
+            try DesktopSetup.omarchyFinish(d, key: publicKey(d)).write(to: finish, atomically: true, encoding: .utf8)
+            chmod(finish.path, 0o755)
+        }
+        for (name, text) in try d.system == "ubuntu" ? DesktopSetup.ubuntu(d, password: password, key: publicKey(d)) : DesktopSetup.omarchy(d, password: password) {
+            try text.write(to: answers.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let out = Daemon.shell("/usr/bin/hdiutil", ["makehybrid", "-quiet", "-iso", "-joliet", "-default-volume-name", "cidata", "-o", file(d, "answers.iso").path, answers.path])
+        guard FileManager.default.fileExists(atPath: file(d, "answers.iso").path) else { throw VM.Failure("Could not write the installer's answers: \(out)") }
+        try FileManager.default.removeItem(at: answers)
+    }
+
+    // MARK: Running one
+
+    /// Boots it and waits until its screen is there.
+    public static func start(_ d: Desktop) async throws {
+        if runningPID(d) != nil { return }
+        guard state(d) == .stopped else { throw VM.Failure("\(d.name)'s installation didn't finish. Delete it and make it again.") }
+        // What the installation needed; the answers held the password.
+        for f in DesktopSetup.leftovers { try? FileManager.default.removeItem(at: file(d, f)) }
+        try await launch(d, installing: nil)
+    }
+
+    /// Shuts Linux down, or after half a minute stops its machine.
+    public static func stop(_ d: Desktop) async {
+        guard let pid = runningPID(d) else { return }
+        if state(d) == .running { _ = try? await run(d, "systemctl poweroff", timeout: 10) } else { kill(pid, SIGTERM) }
+        for k in 0..<400 where runningPID(d) == pid {
+            if k == 300 { kill(pid, SIGTERM) }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if runningPID(d) == pid { kill(pid, SIGKILL) }
+    }
+
+    /// Stops it and deletes its disk and everything else of it.
+    public static func delete(_ d: Desktop) async throws {
+        if let pid = runningPID(d) {
+            kill(pid, SIGTERM)
+            for _ in 0..<50 where runningPID(d) == pid { try await Task.sleep(for: .milliseconds(100)) }
+            if runningPID(d) == pid { kill(pid, SIGKILL) }
+        }
+        guard Machines.isValidName(d.name) else { return }
+        try FileManager.default.removeItem(at: dir(d.name))
+    }
+
+    /// Starts its machine, on another network if macOS still holds its own, as it does after a machine that was killed,
+    /// until the Mac restarts.
+    static func launch(_ d: Desktop, installing image: URL?) async throws {
+        var d = d, held: Set<Int> = []
+        while true {
+            do { return try await launchOnce(d, installing: image) } catch {
+                guard VM.tail(of: file(d, "vm.log")).contains("vmnet network failed (1001)"), held.count < 5 else { throw error }
+                held.insert(d.net)
+                d.net = try freeNetwork(besides: held)
+                try save(d)
+            }
+        }
+    }
+
+    private static func launchOnce(_ d: Desktop, installing image: URL?) async throws {
+        let bin = try installPrograms()
+        let boot = try DesktopSetup.boot(d, image: image, dir: dir(d.name), kernel: root.appendingPathComponent("kernel"), x86Initrd: root.appendingPathComponent("initrd-x86"))
+        for socket in ["screen.sock", "ssh.sock"] { try? FileManager.default.removeItem(at: file(d, socket)) }
+        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
+        let scale = mode.map { max(1, Double($0.pixelWidth) / Double(max($0.width, 1))) } ?? 2
+        var args = ["--name", d.name, "--dir", dir(d.name).path, "--cpus", "\(d.cpus)", "--memory", "\(d.memoryMiB)",
+                    "--kernel", boot.kernel.path, "--cmdline", boot.cmdline, "--network", "10.88.\(d.net).1/24",
+                    "--mac", String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * scale))",
+                    "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))",
+                    "--disk", file(d, "disk.img").path, "--share", "harbor:\(file(d, "setup").path)"]
+        if let initrd = boot.initrd { args += ["--initrd", initrd.path] }
+        args += boot.installer.flatMap { ["--readonly-disk", $0.path] }
+        if let scratch = boot.scratch { args += ["--disk", scratch.path] }
+        if d.sharesFiles { args += ["--share", "Users:/Users", "--share", "Volumes:/Volumes"] }
+        let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(bin.path)"])
+        try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
+        trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: file(d, "ssh.sock").path) { return }
+            if runningPID(d) == nil { throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))") }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))")
+    }
+
+    /// harbor-desktop and its libraries in ~/.harbor/bin/desktop, since vmnet refuses programs in folders macOS protects
+    /// (see VM.binary), and the kernel in ~/.harbor/desktops.
+    static func installPrograms() throws -> URL {
+        let fm = FileManager.default
+        let bin = Harbor.root.appendingPathComponent("bin/desktop")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let programs = Bundle.main.executableURL!.deletingLastPathComponent()
+        func find(_ name: String, _ places: [URL], _ recipe: String) throws -> URL {
+            guard let found = places.map({ $0.appendingPathComponent(name) }).first(where: { fm.fileExists(atPath: $0.path) }) else {
+                throw VM.Failure("\(name) is missing from the app (\(recipe) builds it).")
+            }
+            return found
+        }
+        let libraries = ["libkrun-desktop.1.dylib", "libvirglrenderer.1.dylib", "libepoxy.0.dylib", "libMoltenVK.dylib"]
+        for name in ["harbor-desktop"] + libraries {
+            let from = try find(name, [programs, source.appendingPathComponent("../../build/desktop").standardized], "just desktop")
+            let to = bin.appendingPathComponent(name)
+            // A copy through a rename: a running machine keeps the files it started with.
+            if fm.contentsEqual(atPath: from.path, andPath: to.path) { continue }
+            let part = to.appendingPathExtension(UUID().uuidString)  // two desktops may start at once
+            defer { try? fm.removeItem(at: part) }
+            try fm.copyItem(at: from, to: part)
+            if name == "harbor-desktop", !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", part.path]).contains("com.apple.security.hypervisor") {
+                // A development build: app bundling signs it.
+                let entitlements = try find("harbor-vm.entitlements", [Bundle.main.resourceURL, source.appendingPathComponent("../../Resources").standardized].compactMap { $0 }, "the source tree")
+                Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.desktop", "--entitlements", entitlements.path, part.path])
+            }
+            guard rename(part.path, to.path) == 0 else { throw VM.Failure("Could not write \(to.path)") }
+        }
+        let resources = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0 }
+        try VM.copyIfChanged(find("kernel-desktop", resources, "just desktop"), to: root.appendingPathComponent("kernel"))
+        try VM.copyIfChanged(find("initrd-x86", resources, "just desktop"), to: root.appendingPathComponent("initrd-x86"))
+        return bin
+    }
+
+    // MARK: Inside it
+
+    /// A key for this machine alone, and `ssh`, the command that uses it: root's shell over the VM's own socket, so it
+    /// works whatever its network does. harbor-desktop runs it too.
+    static func writeSSH(_ d: Desktop) throws {
+        let key = file(d, "key")
+        let out = Daemon.shell("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "harbor", "-f", key.path])
+        guard FileManager.default.fileExists(atPath: key.path) else { throw VM.Failure("Could not make a key: \(out)") }
+        let proxy = "/usr/bin/nc -U \(VM.quote(file(d, "ssh.sock").path))"
+        let options = ["IdentitiesOnly=yes", "ProxyCommand=\(proxy)", "StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "LogLevel=ERROR", "ConnectTimeout=5"]
+        let command = (["/usr/bin/ssh", "-F", "/dev/null", "-i", key.path] + options.flatMap { ["-o", $0] }).map(VM.quote).joined(separator: " ")
+        try "exec \(command) \"$@\"\n".write(to: file(d, "ssh"), atomically: true, encoding: .utf8)
+    }
+
+    static func publicKey(_ d: Desktop) throws -> String {
+        try String(contentsOf: file(d, "key.pub"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Runs a command as root and returns what it prints.
+    static func run(_ d: Desktop, _ command: String, timeout: TimeInterval) async throws -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [file(d, "ssh").path, "-n", "root@desktop", command]
+        p.standardOutput = out
+        p.standardError = out
+        try p.run()
+        let late = DispatchWorkItem { p.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: late)
+        return await Task.detached {
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            late.cancel()
+            return String(decoding: data, as: UTF8.self)
+        }.value
+    }
+
+    /// Whether Linux answers, waiting up to a minute for it to start.
+    public static func waitUntilUp(_ d: Desktop) async -> Bool {
+        for _ in 0..<120 where runningPID(d) != nil {
+            if (try? await run(d, "echo up", timeout: 10))?.hasPrefix("up") == true { return true }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        return false
+    }
+
+    /// The command for a login shell as the user, or for a command in one.
+    public static func shell(_ d: Desktop, command: [String] = [], terminal: Bool = true) -> (executable: String, args: [String]) {
+        let su = "exec su - \(VM.quote(d.user))" + (command.isEmpty ? "" : " -c \(VM.quote(command.map(VM.quote).joined(separator: " ")))")
+        return ("/bin/sh", [file(d, "ssh").path, terminal ? "-tt" : "-T", "root@desktop", su])
+    }
+}

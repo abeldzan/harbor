@@ -1,0 +1,1673 @@
+diff --git a/include/libkrun.h b/include/libkrun.h
+index e6d44ba..2620306 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -740,6 +740,20 @@ int32_t krun_display_set_physical_size(uint32_t ctx_id, uint32_t display_id, uin
+  */
+ int32_t krun_display_set_refresh_rate(uint32_t ctx_id, uint32_t display_id, uint32_t refresh_rate);
+ 
++/**
++ * Change the size of a display while the VM runs, as if another monitor was plugged in. Can be called from any thread.
++ * There is no "ctx_id": only one VM with a display can run in a process.
++ *
++ * Arguments:
++ *  "display_id"  - the ID of the display (range: 0 to KRUN_MAX_DISPLAYS - 1)
++ *  "width"       - width in pixels, up to 4095
++ *  "height"      - height in pixels, up to 4095
++ *
++ * Returns:
++ *  Zero on success, -ENOENT before the guest has started its display, or another negative error number.
++ */
++int32_t krun_display_resize(uint32_t display_id, uint32_t width, uint32_t height);
++
+ /**
+  * Configures a krun_display_backend struct to be used for display output. (see libkrun_display.h)
+  *
+diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
+index ffa766c..7b6ac5c 100644
+--- a/src/devices/Cargo.toml
++++ b/src/devices/Cargo.toml
+@@ -29,7 +29,6 @@ libc = ">=0.2.39"
+ libloading = "0.8"
+ log = "0.4.0"
+ nix = { version = "0.30.1", features = ["ioctl", "net", "poll", "socket", "fs"] }
+-pw = { package = "pipewire", version = "0.9.2", optional = true }
+ rand = "0.9.2"
+ thiserror = { version = "2.0", optional = true }
+ virtio-bindings = "0.2.0"
+@@ -49,6 +48,7 @@ hvf = { package = "krun-hvf", version = "=0.1.0-1.19.8", path = "../hvf" }
+ lru = ">=0.9"
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
++pw = { package = "pipewire", version = "0.9.2", optional = true }
+ rutabaga_gfx = { package = "krun-rutabaga-gfx", version = "=0.1.0-1.19.8", path = "../rutabaga_gfx", features = ["x"], optional = true }
+ caps = "0.5.5"
+ kvm-bindings = { version = "0.12", features = ["fam-wrappers"] }
+diff --git a/src/devices/src/virtio/console/device.rs b/src/devices/src/virtio/console/device.rs
+index b1022a3..43a1cf9 100644
+--- a/src/devices/src/virtio/console/device.rs
++++ b/src/devices/src/virtio/console/device.rs
+@@ -257,6 +257,11 @@ impl Console {
+             let rx_idx = port_id_to_queue_idx(QueueDirection::Rx, port_id);
+             let tx_idx = port_id_to_queue_idx(QueueDirection::Tx, port_id);
+ 
++            // The guest closed the port and opened it again: its threads kept running meanwhile.
++            if self.queues[rx_idx].is_none() {
++                continue;
++            }
++
+             // Take ownership of port queues - they are moved to the port.
+             let rx_queue = self.queues[rx_idx]
+                 .take()
+diff --git a/src/devices/src/virtio/gpu/device.rs b/src/devices/src/virtio/gpu/device.rs
+index d666cf3..34ff4b9 100644
+--- a/src/devices/src/virtio/gpu/device.rs
++++ b/src/devices/src/virtio/gpu/device.rs
+@@ -1,5 +1,7 @@
+ use std::io::Write;
+ use std::os::fd::RawFd;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex};
+ 
+ #[cfg(target_os = "macos")]
+ use crossbeam_channel::Sender;
+@@ -32,6 +34,34 @@ const QUEUE_SIZE: u16 = 256;
+ static QUEUE_CONFIG: [QueueConfig; defs::NUM_QUEUES] =
+     [QueueConfig::new(QUEUE_SIZE); defs::NUM_QUEUES];
+ 
++/// What the host can change while the guest runs.
++#[derive(Clone)]
++struct Running {
++    displays: Arc<Mutex<Box<[DisplayInfo]>>>,
++    events: Arc<AtomicU32>,
++    interrupt: InterruptTransport,
++}
++
++// shortcut: one GPU per process, which virglrenderer is limited to as well
++static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
++
++const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
++
++/// Changes a display's size, as if another monitor was plugged in. False if there's no such display yet.
++pub fn resize_display(display_id: u32, width: u32, height: u32) -> bool {
++    let Some(running) = RUNNING.lock().unwrap().clone() else {
++        return false;
++    };
++    match running.displays.lock().unwrap().get_mut(display_id as usize) {
++        Some(display) if (display.width, display.height) == (width, height) => return true,
++        Some(display) => (display.width, display.height) = (width, height),
++        None => return false,
++    }
++    running.events.fetch_or(VIRTIO_GPU_EVENT_DISPLAY, Ordering::SeqCst);
++    running.interrupt.signal_config_change();
++    true
++}
++
+ pub struct Gpu {
+     pub(crate) avail_features: u64,
+     pub(crate) acked_features: u64,
+@@ -42,7 +72,8 @@ pub struct Gpu {
+     #[cfg(target_os = "macos")]
+     map_sender: Sender<WorkerMessage>,
+     export_table: Option<ExportTable>,
+-    displays: Box<[DisplayInfo]>,
++    displays: Arc<Mutex<Box<[DisplayInfo]>>>,
++    events: Arc<AtomicU32>,
+     display_backend: DisplayBackend<'static>,
+     blob_alignment: u32,
+ }
+@@ -65,7 +96,8 @@ impl Gpu {
+             #[cfg(target_os = "macos")]
+             map_sender,
+             export_table: None,
+-            displays,
++            displays: Arc::new(Mutex::new(displays)),
++            events: Default::default(),
+             display_backend,
+             // Blobs are mapped into the guest in host pages, which can be
+             // larger than the guest's (16 KiB on Apple silicon).
+@@ -169,10 +201,10 @@ impl VirtioDevice for Gpu {
+ 
+     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
+         let config = virtio_gpu_config {
+-            events_read: 0,
++            events_read: self.events.load(Ordering::SeqCst),
+             events_clear: 0,
+-            num_scanouts: self.displays.len() as u32,
+-            num_capsets: 5,
++            num_scanouts: self.displays.lock().unwrap().len() as u32,
++            num_capsets: 1,
+             blob_alignment: self.blob_alignment,
+         };
+ 
+@@ -190,6 +222,11 @@ impl VirtioDevice for Gpu {
+     }
+ 
+     fn write_config(&mut self, offset: u64, data: &[u8]) {
++        // events_clear: the events the guest has seen.
++        if let (4, Ok(seen)) = (offset, data.try_into()) {
++            self.events.fetch_and(!u32::from_le_bytes(seen), Ordering::SeqCst);
++            return;
++        }
+         warn!(
+             "gpu: guest driver attempted to write device config (offset={:x}, len={:x})",
+             offset,
+@@ -203,7 +240,7 @@ impl VirtioDevice for Gpu {
+         interrupt: InterruptTransport,
+         queues: Vec<DeviceQueue>,
+     ) -> ActivateResult {
+-        let [control_q, _cursor_q]: [_; defs::NUM_QUEUES] = queues.try_into().map_err(|_| {
++        let [control_q, cursor_q]: [_; defs::NUM_QUEUES] = queues.try_into().map_err(|_| {
+             error!(
+                 "Cannot perform activate. Expected {} queue(s)",
+                 defs::NUM_QUEUES
+@@ -216,9 +253,14 @@ impl VirtioDevice for Gpu {
+             None => panic!("virtio_gpu: missing SHM region"),
+         };
+ 
+-        // cursor queue not used by worker
++        *RUNNING.lock().unwrap() = Some(Running {
++            displays: self.displays.clone(),
++            events: self.events.clone(),
++            interrupt: interrupt.clone(),
++        });
+         let worker = Worker::new(
+             control_q,
++            cursor_q,
+             mem.clone(),
+             interrupt.clone(),
+             shm_region,
+@@ -250,13 +292,14 @@ impl VirtioDevice for Gpu {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::display::NoopDisplayBackend;
++    use crate::virtio::gpu::display::NoopDisplayBackend;
+     use krun_display::IntoDisplayBackend;
+ 
+     #[test]
+     fn blob_alignment_offered() {
+         let gpu = Gpu::new(
+             0,
++            None,
+             Box::new([]),
+             NoopDisplayBackend::into_display_backend(None),
+             #[cfg(target_os = "macos")]
+@@ -272,4 +315,26 @@ mod tests {
+         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
+         assert_eq!(u32::from_le_bytes(data), page_size);
+     }
++
++    #[test]
++    fn guest_clears_the_events_it_saw() {
++        let mut gpu = Gpu::new(
++            0,
++            None,
++            Box::new([]),
++            NoopDisplayBackend::into_display_backend(None),
++            #[cfg(target_os = "macos")]
++            crossbeam_channel::unbounded().0,
++        )
++        .unwrap();
++        let events = |gpu: &Gpu| {
++            let mut data = [0u8; 4];
++            gpu.read_config(0, &mut data);
++            u32::from_le_bytes(data)
++        };
++        gpu.events.store(VIRTIO_GPU_EVENT_DISPLAY, Ordering::SeqCst);
++        assert_eq!(events(&gpu), VIRTIO_GPU_EVENT_DISPLAY);
++        gpu.write_config(4, &VIRTIO_GPU_EVENT_DISPLAY.to_le_bytes());
++        assert_eq!(events(&gpu), 0);
++    }
+ }
+diff --git a/src/devices/src/virtio/gpu/display.rs b/src/devices/src/virtio/gpu/display.rs
+index 5bc6b17..6331e33 100644
+--- a/src/devices/src/virtio/gpu/display.rs
++++ b/src/devices/src/virtio/gpu/display.rs
+@@ -60,6 +60,9 @@ impl DisplayInfo {
+     }
+ }
+ 
++/// The widest and tallest display an EDID timing can describe.
++pub const MAX_DISPLAY_SIZE: u32 = 4095;
++
+ pub const MAX_DISPLAYS: usize = VIRTIO_GPU_MAX_SCANOUTS as usize;
+ 
+ pub struct NoopDisplayBackend;
+diff --git a/src/devices/src/virtio/gpu/edid.rs b/src/devices/src/virtio/gpu/edid.rs
+index 218636b..c65f3da 100644
+--- a/src/devices/src/virtio/gpu/edid.rs
++++ b/src/devices/src/virtio/gpu/edid.rs
+@@ -150,9 +150,9 @@ fn populate_detailed_timing(edid_block: &mut [u8], info: &EdidInfo) {
+     //
+     let htotal = info.width + (info.horizontal_blanking as u32);
+     let vtotal = info.height + (info.vertical_blanking as u32);
+-    let mut clock: u16 = ((info.refresh_rate * htotal * vtotal) / 10000) as u16;
+-    // Round to nearest 10khz.
+-    clock = ((clock + 5) / 10) * 10;
++    // Round to nearest 10khz. The field can't hold more than 655 MHz: a larger mode says a lower refresh rate.
++    let clock = (info.refresh_rate * htotal * vtotal / 10000 + 5) / 10 * 10;
++    let clock = clock.min(u16::MAX.into()) as u16;
+     edid_block[0..2].copy_from_slice(&clock.to_le_bytes());
+ 
+     let width_lsb: u8 = (info.width & 0xFF) as u8;
+diff --git a/src/devices/src/virtio/gpu/mod.rs b/src/devices/src/virtio/gpu/mod.rs
+index 58b25ef..b93d0b4 100644
+--- a/src/devices/src/virtio/gpu/mod.rs
++++ b/src/devices/src/virtio/gpu/mod.rs
+@@ -8,7 +8,7 @@ mod worker;
+ use super::descriptor_utils::Error as DescriptorError;
+ 
+ pub use self::defs::uapi::VIRTIO_ID_GPU as TYPE_GPU;
+-pub use self::device::Gpu;
++pub use self::device::{resize_display, Gpu};
+ 
+ mod defs {
+     pub const GPU_DEV_ID: &str = "virtio_gpu";
+diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
+index 68a45f8..34aa674 100644
+--- a/src/devices/src/virtio/gpu/virtio_gpu.rs
++++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
+@@ -25,7 +25,7 @@ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_APPLE;
+ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_DMABUF;
+ #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
+ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_OPAQUE_FD;
+-#[cfg(all(feature = "virgl_resource_map2", target_os = "linux"))]
++#[cfg(any(all(feature = "virgl_resource_map2", target_os = "linux"), target_os = "macos"))]
+ use rutabaga_gfx::RUTABAGA_MEM_HANDLE_TYPE_SHM;
+ use rutabaga_gfx::{
+     ResourceCreate3D, ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaChannel,
+@@ -45,7 +45,9 @@ use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
+ use super::{GpuError, Result};
+ use crate::virtio::display::DisplayInfo;
+ use crate::virtio::fs::ExportTable;
+-use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_INFO_RING_IDX;
++use crate::virtio::gpu::protocol::{
++    virtio_gpu_set_scanout_blob, virtio_gpu_update_cursor, VIRTIO_GPU_FLAG_INFO_RING_IDX,
++};
+ use crate::virtio::{InterruptTransport, VirtioShmRegion};
+ 
+ fn sglist_to_rutabaga_iovecs(
+@@ -120,6 +122,8 @@ struct VirtioGpuResource {
+     size: u64, // only for blob resources
+     shmem_offset: Option<u64>,
+     rutabaga_external_mapping: bool,
++    /// The display backend may hold on to its memory.
++    presented: bool,
+ }
+ 
+ impl VirtioGpuResource {
+@@ -141,14 +145,43 @@ impl VirtioGpuResource {
+             format,
+             shmem_offset: None,
+             rutabaga_external_mapping: false,
++            presented: false,
+         }
+     }
+ }
+ 
++/// Where a scanout's pixels are in the blob resource that backs it.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++struct BlobLayout {
++    offset: u64,
++    stride: u64,
++}
++
++impl BlobLayout {
++    /// The layout a guest asks for, if all of the scanout is inside the blob.
++    fn new(info: &virtio_gpu_set_scanout_blob, blob_size: u64) -> Option<Self> {
++        let bpp = ResourceFormat::BYTES_PER_PIXEL as u64;
++        let stride = u64::from(info.strides[0]);
++        let row = u64::from(info.r.width) * bpp;
++        if info.r.width == 0 || info.r.height == 0 || stride < row {
++            return None;
++        }
++        let offset = u64::from(info.offsets[0])
++            .checked_add(u64::from(info.r.y).checked_mul(stride)?)?
++            .checked_add(u64::from(info.r.x) * bpp)?;
++        let end = stride
++            .checked_mul(u64::from(info.r.height) - 1)?
++            .checked_add(row)?
++            .checked_add(offset)?;
++        (end <= blob_size).then_some(Self { offset, stride })
++    }
++}
++
+ pub struct VirtioGpuScanout {
+     resource_id: u32,
+     width: u32,
+     height: u32,
++    blob: Option<BlobLayout>,
+ }
+ 
+ pub struct VirtioGpu {
+@@ -158,7 +191,7 @@ pub struct VirtioGpu {
+     #[cfg(target_os = "macos")]
+     map_sender: Sender<WorkerMessage>,
+     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
+-    displays: Box<[DisplayInfo]>,
++    displays: Arc<Mutex<Box<[DisplayInfo]>>>,
+     display_backend: DisplayBackendInstance,
+ }
+ 
+@@ -272,7 +305,8 @@ impl VirtioGpu {
+         let builder = RutabagaBuilder::new(
+             rutabaga_gfx::RutabagaComponentType::VirglRenderer,
+             virgl_flags,
+-            0,
++            // shortcut: Venus only, take it from virgl_flags before this serves other guests
++            1 << 4,
+         )
+         .set_rutabaga_channels(rutabaga_channels_opt);
+         let builder = if let Some(export_table) = export_table {
+@@ -323,7 +357,7 @@ impl VirtioGpu {
+         render_server_fd: Option<RawFd>,
+         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
+         export_table: Option<ExportTable>,
+-        displays: Box<[DisplayInfo]>,
++        displays: Arc<Mutex<Box<[DisplayInfo]>>>,
+         display_backend: DisplayBackend,
+     ) -> Self {
+         let fence_state = Arc::new(Mutex::new(Default::default()));
+@@ -436,6 +470,13 @@ impl VirtioGpu {
+             return Err(ErrUnspec);
+         }
+ 
++        #[cfg(target_os = "macos")]
++        if resource.presented {
++            if let Ok(base) = self.rutabaga.map_ptr(resource_id) {
++                self.display_backend.release_memory(base as *const u8);
++            }
++        }
++
+         if resource.rutabaga_external_mapping {
+             self.rutabaga.unmap(resource_id)?;
+         }
+@@ -487,15 +528,18 @@ impl VirtioGpu {
+             return Err(ErrUnspec);
+         };
+ 
+-        let display_info = self
++        let (display_width, display_height) = self
+             .displays
++            .lock()
++            .unwrap()
+             .get(scanout_id as usize)
++            .map(|d| (d.width, d.height))
+             .ok_or(ErrInvalidScanoutId)?;
+ 
+         self.display_backend.configure_scanout(
+             scanout_id,
+-            display_info.width,
+-            display_info.height,
++            display_width,
++            display_height,
+             width,
+             height,
+             format,
+@@ -505,10 +549,68 @@ impl VirtioGpu {
+             resource_id,
+             width,
+             height,
++            blob: None,
+         });
+         Ok(OkNoData)
+     }
+ 
++    /// Shows a blob resource, such as an image the guest's GPU driver rendered.
++    pub fn set_scanout_blob(&mut self, info: &virtio_gpu_set_scanout_blob) -> VirtioGpuResult {
++        let mut blob = None;
++        if info.resource_id != 0 {
++            let resource = self
++                .resources
++                .get_mut(&info.resource_id)
++                .ok_or(ErrInvalidResourceId)?;
++            let layout = BlobLayout::new(info, resource.size).ok_or(ErrInvalidParameter)?;
++            resource.format = ResourceFormat::try_from(info.format).ok();
++            blob = Some(layout);
++        }
++        self.set_scanout(info.scanout_id, info.resource_id, info.r.width, info.r.height)?;
++        if let Some(Some(scanout)) = self.scanouts.get_mut(info.scanout_id as usize) {
++            scanout.blob = blob;
++        }
++        Ok(OkNoData)
++    }
++
++    /// Copies a blob's scanout to a frame, row by row (the blob's rows can be padded).
++    #[cfg(target_os = "macos")]
++    fn read_blob(
++        rutabaga: &Rutabaga,
++        resource: VirtioGpuResource,
++        scanout: &VirtioGpuScanout,
++        layout: BlobLayout,
++        output: &mut [u8],
++    ) -> RutabagaResult<()> {
++        let base = rutabaga.map_ptr(resource.id)?;
++        if base == 0 {
++            return Err(rutabaga_gfx::RutabagaError::SpecViolation("blob has no host mapping"));
++        }
++        let row = scanout.width as usize * ResourceFormat::BYTES_PER_PIXEL;
++        for (y, line) in output
++            .chunks_exact_mut(row)
++            .take(scanout.height as usize)
++            .enumerate()
++        {
++            let src = base + layout.offset + y as u64 * layout.stride;
++            // SAFETY: BlobLayout::new checked that every row is inside the blob, which stays
++            // mapped at base while the resource exists, and this thread is what destroys it.
++            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, line.as_mut_ptr(), row) };
++        }
++        Ok(())
++    }
++
++    #[cfg(not(target_os = "macos"))]
++    fn read_blob(
++        _rutabaga: &Rutabaga,
++        _resource: VirtioGpuResource,
++        _scanout: &VirtioGpuScanout,
++        _layout: BlobLayout,
++        _output: &mut [u8],
++    ) -> RutabagaResult<()> {
++        Err(rutabaga_gfx::RutabagaError::Unsupported)
++    }
++
+     // The resource can be larger than the scanout, but the frame only holds
+     // the scanout.
+     fn read_2d_resource(
+@@ -548,8 +650,34 @@ impl VirtioGpu {
+             let Some(Some(scanout)) = self.scanouts.get(scanout_id as usize) else {
+                 continue;
+             };
++            #[cfg(target_os = "macos")]
++            if let Some(layout) = scanout.blob {
++                let base = self.rutabaga.map_ptr(resource_id)?;
++                if base != 0 {
++                    if let Some(r) = self.resources.get_mut(&resource_id) {
++                        r.presented = true;
++                    }
++                    // SAFETY: the blob stays mapped at base until unref_resource, which releases it first.
++                    let shown = unsafe {
++                        self.display_backend.present_memory(
++                            scanout_id,
++                            base as *const u8,
++                            resource.size as usize,
++                            layout.offset as usize,
++                            layout.stride as usize,
++                            &rect,
++                        )
++                    };
++                    if shown.is_ok() {
++                        continue;
++                    }
++                }
++            }
+             let (frame_id, buffer) = self.display_backend.alloc_frame(scanout_id)?;
+-            let read = Self::read_2d_resource(&mut self.rutabaga, resource, scanout, buffer);
++            let read = match scanout.blob {
++                Some(layout) => Self::read_blob(&self.rutabaga, resource, scanout, layout, buffer),
++                None => Self::read_2d_resource(&mut self.rutabaga, resource, scanout, buffer),
++            };
+             // Present the frame even if the read failed: the display API has no
+             // way to release it, and a backend may not hand out another one.
+             self.display_backend
+@@ -570,9 +698,52 @@ impl VirtioGpu {
+         Ok(OkNoData)
+     }
+ 
++    /// Gives the pointer's image to the display, which draws it.
++    pub fn update_cursor(&mut self, info: &virtio_gpu_update_cursor) -> VirtioGpuResult {
++        const SIDE: u32 = 64; // Linux always uses this size
++        let scanout_id = info.pos.scanout_id;
++        if !self.display_backend.has_cursor() {
++            return Ok(OkNoData);
++        }
++        if info.resource_id == 0 {
++            self.display_backend.set_cursor(scanout_id, None, (0, 0), (0, 0));
++            return Ok(OkNoData);
++        }
++        let resource = *self
++            .resources
++            .get(&info.resource_id)
++            .ok_or(ErrInvalidResourceId)?;
++        let mut pixels = vec![0u8; (SIDE * SIDE * 4) as usize];
++        let mut scanout = VirtioGpuScanout {
++            resource_id: info.resource_id,
++            width: SIDE,
++            height: SIDE,
++            blob: None,
++        };
++        if resource.size > 0 {
++            // The command has no stride, so the rows have no padding.
++            if resource.size < pixels.len() as u64 {
++                return Err(ErrInvalidParameter);
++            }
++            let layout = BlobLayout {
++                offset: 0,
++                stride: u64::from(SIDE * 4),
++            };
++            scanout.blob = Some(layout);
++            Self::read_blob(&self.rutabaga, resource, &scanout, layout, &mut pixels)?;
++        } else {
++            Self::read_2d_resource(&mut self.rutabaga, resource, &scanout, &mut pixels)?;
++        }
++        let hot = (info.hot_x.min(SIDE - 1), info.hot_y.min(SIDE - 1));
++        self.display_backend.set_cursor(scanout_id, Some(&pixels), (SIDE, SIDE), hot);
++        Ok(OkNoData)
++    }
++
+     pub fn display_info(&self) -> VirtioGpuResult {
+         let display_info = self
+             .displays
++            .lock()
++            .unwrap()
+             .iter()
+             .map(|d| (d.width, d.height, true))
+             .collect();
+@@ -581,10 +752,8 @@ impl VirtioGpu {
+     }
+ 
+     pub fn get_edid(&self, scanout_id: u32) -> VirtioGpuResult {
+-        let display = self
+-            .displays
+-            .get(scanout_id as usize)
+-            .ok_or(ErrInvalidScanoutId)?;
++        let displays = self.displays.lock().unwrap();
++        let display = displays.get(scanout_id as usize).ok_or(ErrInvalidScanoutId)?;
+ 
+         Ok(OkEdid(display.edid_bytes()))
+     }
+@@ -934,7 +1103,9 @@ impl VirtioGpu {
+         let map_ptr = self.rutabaga.map_ptr(resource_id).map_err(|_| ErrUnspec)?;
+ 
+         if let Ok(export) = self.rutabaga.export_blob(resource_id) {
+-            if export.handle_type == RUTABAGA_MEM_HANDLE_TYPE_APPLE {
++            if export.handle_type == RUTABAGA_MEM_HANDLE_TYPE_APPLE
++                || export.handle_type == RUTABAGA_MEM_HANDLE_TYPE_SHM
++            {
+                 let guest_addr = checked_blob_map_addr(
+                     shm_region.guest_addr,
+                     offset,
+@@ -1134,9 +1305,8 @@ mod test {
+             RutabagaIovec, Transfer3D, RUTABAGA_PIPE_BIND_RENDER_TARGET, RUTABAGA_PIPE_TEXTURE_2D,
+         };
+ 
+-        let mut rutabaga = RutabagaBuilder::new(0, RutabagaFenceHandler::new(|_| {}))
+-            .set_default_component(RutabagaComponentType::Rutabaga2D)
+-            .build()
++        let mut rutabaga = RutabagaBuilder::new(RutabagaComponentType::Rutabaga2D, 0, 0)
++            .build(RutabagaFenceHandler::new(|_| {}), None)
+             .unwrap();
+         let (width, height) = (4, 2);
+         rutabaga
+@@ -1167,7 +1337,7 @@ mod test {
+             )
+             .unwrap();
+         rutabaga
+-            .transfer_write(0, 1, Transfer3D::new_2d(0, 0, width, height, 0), None)
++            .transfer_write(0, 1, Transfer3D::new_2d(0, 0, width, height))
+             .unwrap();
+ 
+         let resource = VirtioGpuResource::new(1, width, height, None, 0);
+@@ -1175,6 +1345,7 @@ mod test {
+             resource_id: 1,
+             width: 2,
+             height: 2,
++            blob: None,
+         };
+         let mut frame = [0u8; 2 * 2 * 4];
+         VirtioGpu::read_2d_resource(&mut rutabaga, resource, &scanout, &mut frame).unwrap();
+@@ -1184,3 +1355,30 @@ mod test {
+         assert_eq!(frame[2 * 4..], *row(1));
+     }
+ }
++
++#[cfg(test)]
++mod blob_layout_tests {
++    use super::*;
++    use crate::virtio::gpu::protocol::virtio_gpu_rect;
++
++    fn info(x: u32, y: u32, width: u32, height: u32, stride: u32, offset: u32) -> virtio_gpu_set_scanout_blob {
++        virtio_gpu_set_scanout_blob {
++            r: virtio_gpu_rect { x, y, width, height },
++            strides: [stride, 0, 0, 0],
++            offsets: [offset, 0, 0, 0],
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn scanout_stays_inside_the_blob() {
++        // 4x2 pixels, rows padded to 32 bytes: the last row needs no padding.
++        assert_eq!(BlobLayout::new(&info(0, 0, 4, 2, 32, 0), 48), Some(BlobLayout { offset: 0, stride: 32 }));
++        assert_eq!(BlobLayout::new(&info(0, 0, 4, 2, 32, 0), 47), None);
++        assert_eq!(BlobLayout::new(&info(1, 1, 4, 2, 32, 8), 1 << 20), Some(BlobLayout { offset: 44, stride: 32 }));
++        assert_eq!(BlobLayout::new(&info(0, 0, 4, 2, 15, 0), 1 << 20), None); // rows overlap
++        assert_eq!(BlobLayout::new(&info(0, 0, 0, 2, 32, 0), 1 << 20), None);
++        let m = u32::MAX;
++        assert_eq!(BlobLayout::new(&info(m, m, m, m, m, m), u64::MAX >> 1), None);
++    }
++}
+diff --git a/src/devices/src/virtio/gpu/worker.rs b/src/devices/src/virtio/gpu/worker.rs
+index f32d68e..4d059b0 100644
+--- a/src/devices/src/virtio/gpu/worker.rs
++++ b/src/devices/src/virtio/gpu/worker.rs
+@@ -3,7 +3,9 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+ 
++use nix::errno::Errno;
+ use nix::fcntl::{fcntl, FcntlArg, OFlag};
++use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+ use utils::eventfd::EventFd;
+ 
+ #[cfg(target_os = "macos")]
+@@ -33,6 +35,8 @@ use krun_display::Rect;
+ pub struct Worker {
+     control_evt: EventFd,
+     control_queue: Arc<Mutex<VirtQueue>>,
++    cursor_evt: EventFd,
++    cursor_queue: VirtQueue,
+     mem: GuestMemoryMmap,
+     interrupt: InterruptTransport,
+     shm_region: VirtioShmRegion,
+@@ -41,7 +45,7 @@ pub struct Worker {
+     #[cfg(target_os = "macos")]
+     map_sender: Sender<WorkerMessage>,
+     export_table: Option<ExportTable>,
+-    displays: Box<[DisplayInfo]>,
++    displays: Arc<Mutex<Box<[DisplayInfo]>>>,
+     display_backend: DisplayBackend<'static>,
+ }
+ 
+@@ -49,6 +53,7 @@ impl Worker {
+     #[allow(clippy::too_many_arguments)]
+     pub fn new(
+         control_q: DeviceQueue,
++        cursor_q: DeviceQueue,
+         mem: GuestMemoryMmap,
+         interrupt: InterruptTransport,
+         shm_region: VirtioShmRegion,
+@@ -56,20 +61,27 @@ impl Worker {
+         render_server_fd: Option<RawFd>,
+         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
+         export_table: Option<ExportTable>,
+-        displays: Box<[DisplayInfo]>,
++        displays: Arc<Mutex<Box<[DisplayInfo]>>>,
+         display_backend: DisplayBackend<'static>,
+     ) -> Self {
+         // Clone the eventfd so we have our own file description, then set it to blocking mode.
+-        let control_evt = control_q.event.try_clone().unwrap();
+-        // SAFETY: control_evt is valid for the duration of the fcntl calls.
+-        let fd = unsafe { BorrowedFd::borrow_raw(control_evt.as_raw_fd()) };
+-        let flags =
+-            OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
+-        fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
++        let blocking = |evt: &EventFd| {
++            let evt = evt.try_clone().unwrap();
++            // SAFETY: evt is valid for the duration of the fcntl calls.
++            let fd = unsafe { BorrowedFd::borrow_raw(evt.as_raw_fd()) };
++            let flags =
++                OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL).unwrap()) & !OFlag::O_NONBLOCK;
++            fcntl(fd, FcntlArg::F_SETFL(flags)).unwrap();
++            evt
++        };
++        let control_evt = blocking(&control_q.event);
++        let cursor_evt = blocking(&cursor_q.event);
+ 
+         Self {
+             control_evt,
+             control_queue: Arc::new(Mutex::new(control_q.queue)),
++            cursor_evt,
++            cursor_queue: cursor_q.queue,
+             mem,
+             interrupt,
+             shm_region,
+@@ -105,11 +117,10 @@ impl Worker {
+         );
+ 
+         loop {
+-            if let Err(e) = self.control_evt.read() {
+-                error!("Failed to read control_evt: {e:?}");
+-                continue;
+-            }
+-            if self.process_queue(&mut virtio_gpu, &self.control_queue.clone()) {
++            let [control, cursor] = self.wait();
++            let mut used = control && self.process_queue(&mut virtio_gpu, &self.control_queue.clone());
++            used |= cursor && self.process_cursor_queue(&mut virtio_gpu);
++            if used {
+                 if let Err(e) = self.interrupt.try_signal_used_queue() {
+                     error!("Error signaling queue: {e:?}");
+                 }
+@@ -117,6 +128,53 @@ impl Worker {
+         }
+     }
+ 
++    /// Waits for the guest, and says which of the control and cursor queues it added to.
++    fn wait(&self) -> [bool; 2] {
++        let evts = [&self.control_evt, &self.cursor_evt];
++        // SAFETY: the events outlive the poll.
++        let mut fds = evts.map(|e| {
++            PollFd::new(unsafe { BorrowedFd::borrow_raw(e.as_raw_fd()) }, PollFlags::POLLIN)
++        });
++        if let Err(e) = poll(&mut fds, PollTimeout::NONE) {
++            if e != Errno::EINTR {
++                error!("Failed to wait for the queues: {e}");
++            }
++            return [false; 2];
++        }
++        let mut added = [false; 2];
++        for ((fd, evt), added) in fds.iter().zip(evts).zip(&mut added) {
++            if fd.any() == Some(true) {
++                match evt.read() {
++                    Ok(_) => *added = true,
++                    Err(e) => error!("Failed to read a queue's event: {e:?}"),
++                }
++            }
++        }
++        added
++    }
++
++    fn process_cursor_queue(&mut self, virtio_gpu: &mut VirtioGpu) -> bool {
++        let mut used = false;
++        while let Some(head) = self.cursor_queue.pop(&self.mem) {
++            let index = head.index;
++            match Reader::new(&self.mem, head).map(|mut r| GpuCommand::decode(&mut r)) {
++                Ok(Ok((_, GpuCommand::UpdateCursor(info)))) => {
++                    if let Err(e) = virtio_gpu.update_cursor(&info) {
++                        warn!("cursor not shown: {e:?}");
++                    }
++                }
++                // The host moves the pointer itself.
++                Ok(Ok((_, GpuCommand::MoveCursor(_)))) => {}
++                other => debug!("unexpected cursor command: {:?}", other.map(|r| r.map(|c| c.1))),
++            }
++            if let Err(e) = self.cursor_queue.add_used(&self.mem, index, 0) {
++                error!("failed to add used elements to the cursor queue: {e:?}");
++            }
++            used = true;
++        }
++        used
++    }
++
+     fn process_gpu_command(
+         &mut self,
+         virtio_gpu: &mut VirtioGpu,
+@@ -191,12 +249,8 @@ impl Worker {
+                 }
+             }
+             GpuCommand::ResourceDetachBacking(info) => virtio_gpu.detach_backing(info.resource_id),
+-            GpuCommand::UpdateCursor(_info) => {
+-                panic!("virtio_gpu: GpuCommand:UpdateCursor unimplemented");
+-            }
+-            GpuCommand::MoveCursor(_info) => {
+-                panic!("virtio_gpu: GpuCommand::MoveCursor unimplemented");
+-            }
++            // These belong on the cursor queue.
++            GpuCommand::UpdateCursor(_) | GpuCommand::MoveCursor(_) => Err(GpuResponse::ErrUnspec),
+             GpuCommand::ResourceAssignUuid(info) => {
+                 let resource_id = info.resource_id;
+                 virtio_gpu.resource_assign_uuid(resource_id)
+@@ -335,9 +389,7 @@ impl Worker {
+                     mem,
+                 )
+             }
+-            GpuCommand::SetScanoutBlob(_info) => {
+-                panic!("virtio_gpu: GpuCommand::SetScanoutBlob unimplemented");
+-            }
++            GpuCommand::SetScanoutBlob(info) => virtio_gpu.set_scanout_blob(&info),
+             GpuCommand::ResourceMapBlob(info) => {
+                 let resource_id = info.resource_id;
+                 let offset = info.offset;
+diff --git a/src/devices/src/virtio/snd/audio_backends.rs b/src/devices/src/virtio/snd/audio_backends.rs
+index f35cbd7..0d6ec69 100644
+--- a/src/devices/src/virtio/snd/audio_backends.rs
++++ b/src/devices/src/virtio/snd/audio_backends.rs
+@@ -1,10 +1,16 @@
+ // Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
+ // SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
+ 
++#[cfg(target_os = "macos")]
++mod coreaudio;
++#[cfg(not(target_os = "macos"))]
+ mod pipewire;
+ 
+ use std::sync::{Arc, RwLock};
+ 
++#[cfg(target_os = "macos")]
++use self::coreaudio::CoreAudioBackend;
++#[cfg(not(target_os = "macos"))]
+ use self::pipewire::PwBackend;
+ use super::{stream::Stream, BackendType, Result, VirtioSndPcmSetParams};
+ 
+@@ -44,6 +50,9 @@ pub fn alloc_audio_backend(
+ ) -> Result<Box<dyn AudioBackend + Send + Sync>> {
+     log::trace!("allocating audio backend {backend:?}");
+     match backend {
++        #[cfg(target_os = "macos")]
++        BackendType::CoreAudio => Ok(Box::new(CoreAudioBackend::new(streams))),
++        #[cfg(not(target_os = "macos"))]
+         BackendType::Pipewire => Ok(Box::new(PwBackend::new(streams))),
+     }
+ }
+diff --git a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+new file mode 100644
+index 0000000..74eaf6b
+--- /dev/null
++++ b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
+@@ -0,0 +1,324 @@
++// Plays the guest's sound on macOS, through an Audio Queue.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::collections::HashMap;
++use std::ffi::c_void;
++use std::ptr::{null, null_mut};
++use std::sync::mpsc::{channel, Sender};
++use std::sync::{Arc, Mutex, RwLock};
++use std::thread;
++
++use super::super::{
++    stream::{Error as StreamError, PCMState},
++    virtio_sound::*,
++    Error, Result, Stream,
++};
++use super::AudioBackend;
++
++#[repr(C)]
++struct AudioStreamBasicDescription {
++    sample_rate: f64,
++    format_id: u32,
++    format_flags: u32,
++    bytes_per_packet: u32,
++    frames_per_packet: u32,
++    bytes_per_frame: u32,
++    channels_per_frame: u32,
++    bits_per_channel: u32,
++    reserved: u32,
++}
++
++/// The start of AudioQueueBuffer, up to the last field that's used.
++#[repr(C)]
++struct AudioQueueBuffer {
++    capacity: u32,
++    data: *mut c_void,
++    size: u32,
++}
++
++type AudioQueueRef = *mut c_void;
++type Callback = extern "C" fn(*mut c_void, AudioQueueRef, *mut AudioQueueBuffer);
++
++const FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
++const FLAG_SIGNED_INTEGER: u32 = 1 << 2;
++const FLAG_PACKED: u32 = 1 << 3;
++
++#[link(name = "AudioToolbox", kind = "framework")]
++extern "C" {
++    fn AudioQueueNewOutput(
++        format: *const AudioStreamBasicDescription,
++        callback: Callback,
++        user_data: *mut c_void,
++        run_loop: *const c_void,
++        run_loop_mode: *const c_void,
++        flags: u32,
++        queue: *mut AudioQueueRef,
++    ) -> i32;
++    fn AudioQueueAllocateBuffer(
++        queue: AudioQueueRef,
++        size: u32,
++        buffer: *mut *mut AudioQueueBuffer,
++    ) -> i32;
++    fn AudioQueueEnqueueBuffer(
++        queue: AudioQueueRef,
++        buffer: *mut AudioQueueBuffer,
++        packets: u32,
++        descriptions: *const c_void,
++    ) -> i32;
++    fn AudioQueueStart(queue: AudioQueueRef, at: *const c_void) -> i32;
++    fn AudioQueueDispose(queue: AudioQueueRef, immediately: u8) -> i32;
++}
++
++/// What the queue's own thread needs to fill a buffer.
++struct Source {
++    streams: Arc<RwLock<Vec<Stream>>>,
++    stream_id: usize,
++    silence: u8,
++}
++
++impl Source {
++    /// Takes the guest's sound, with silence where it hasn't sent any yet.
++    fn fill(&self, mut out: &mut [u8]) {
++        let mut streams = self.streams.write().unwrap();
++        let stream = &mut streams[self.stream_id];
++        let playing = matches!(stream.state, PCMState::Start);
++        let buffers = &mut stream.buffers;
++        while playing && !out.is_empty() {
++            let Some(buffer) = buffers.front_mut() else {
++                break;
++            };
++            let left = (buffer.desc_len() as usize).saturating_sub(buffer.pos);
++            let (now, later) = out.split_at_mut(left.min(out.len()));
++            if buffer.read_output(now).is_err() {
++                log::error!("Couldn't read sound from the guest");
++                now.fill(self.silence);
++            }
++            buffer.pos += now.len();
++            if now.len() == left {
++                buffers.pop_front(); // tells the guest it's played
++            }
++            out = later;
++        }
++        out.fill(self.silence);
++    }
++}
++
++extern "C" fn refill(source: *mut c_void, queue: AudioQueueRef, buffer: *mut AudioQueueBuffer) {
++    // SAFETY: the source lives as long as the queue, which owns the buffer.
++    unsafe {
++        let source = &*(source as *const Source);
++        let (data, capacity) = ((*buffer).data as *mut u8, (*buffer).capacity);
++        source.fill(std::slice::from_raw_parts_mut(data, capacity as usize));
++        (*buffer).size = capacity;
++        AudioQueueEnqueueBuffer(queue, buffer, 0, null());
++    }
++}
++
++/// A playing queue. It stops when dropped.
++struct Playback {
++    queue: AudioQueueRef,
++    source: *mut Source,
++}
++
++// SAFETY: Audio Queue functions can be called from any thread, and Source is Send and Sync.
++unsafe impl Send for Playback {}
++
++impl Playback {
++    /// Two or three of these are ahead of the speaker.
++    const BUFFERS_PER_SECOND: u32 = 100;
++
++    fn start(streams: Arc<RwLock<Vec<Stream>>>, stream_id: u32) -> std::result::Result<Self, i32> {
++        let (format, rate, channels) = {
++            let params = &streams.read().unwrap()[stream_id as usize].params;
++            (params.format, params.rate, u32::from(params.channels))
++        };
++        // The same as in `SUPPORTED_FORMATS` and `SUPPORTED_RATES`, which set_parameters checked.
++        let (bits, bytes, flags) = match format {
++            VIRTIO_SND_PCM_FMT_U8 => (8, 1, FLAG_PACKED),
++            VIRTIO_SND_PCM_FMT_S16 => (16, 2, FLAG_PACKED | FLAG_SIGNED_INTEGER),
++            VIRTIO_SND_PCM_FMT_S24 => (24, 4, FLAG_SIGNED_INTEGER), // in the low bits
++            _ => (32, 4, FLAG_PACKED | FLAG_SIGNED_INTEGER),
++        };
++        let rate = match rate {
++            VIRTIO_SND_PCM_RATE_8000 => 8000,
++            VIRTIO_SND_PCM_RATE_11025 => 11025,
++            VIRTIO_SND_PCM_RATE_16000 => 16000,
++            VIRTIO_SND_PCM_RATE_22050 => 22050,
++            VIRTIO_SND_PCM_RATE_32000 => 32000,
++            VIRTIO_SND_PCM_RATE_44100 => 44100,
++            _ => 48000,
++        };
++        let frame = bytes * channels;
++        let description = AudioStreamBasicDescription {
++            sample_rate: rate.into(),
++            format_id: FORMAT_LINEAR_PCM,
++            format_flags: flags,
++            bytes_per_packet: frame,
++            frames_per_packet: 1,
++            bytes_per_frame: frame,
++            channels_per_frame: channels,
++            bits_per_channel: bits,
++            reserved: 0,
++        };
++        let check = |status| if status == 0 { Ok(()) } else { Err(status) };
++        let silence = if bits == 8 { 0x80 } else { 0 };
++        let mut playback = Self {
++            queue: null_mut(),
++            source: Box::into_raw(Box::new(Source {
++                streams,
++                stream_id: stream_id as usize,
++                silence,
++            })),
++        };
++        // SAFETY: the pointers are valid for the calls, and the source until the queue is disposed of.
++        unsafe {
++            check(AudioQueueNewOutput(
++                &description,
++                refill,
++                playback.source.cast(),
++                null(),
++                null(),
++                0,
++                &mut playback.queue,
++            ))?;
++            for _ in 0..3 {
++                let mut buffer = null_mut();
++                let size = rate / Self::BUFFERS_PER_SECOND * frame;
++                check(AudioQueueAllocateBuffer(playback.queue, size, &mut buffer))?;
++                // Silence first: taking all of these from the guest at once makes its clock jump, and its sound skip.
++                std::ptr::write_bytes((*buffer).data as *mut u8, silence, size as usize);
++                (*buffer).size = size;
++                check(AudioQueueEnqueueBuffer(playback.queue, buffer, 0, null()))?;
++            }
++            check(AudioQueueStart(playback.queue, null()))?;
++        }
++        Ok(playback)
++    }
++}
++
++impl Drop for Playback {
++    fn drop(&mut self) {
++        // SAFETY: once the queue is disposed of immediately, nothing calls refill with the source.
++        unsafe {
++            if !self.queue.is_null() {
++                AudioQueueDispose(self.queue, 1);
++            }
++            drop(Box::from_raw(self.source));
++        }
++    }
++}
++
++pub struct CoreAudioBackend {
++    streams: Arc<RwLock<Vec<Stream>>>,
++    /// Tells a stream's thread to play or stop.
++    play: Mutex<Sender<(u32, bool)>>,
++}
++
++impl CoreAudioBackend {
++    pub fn new(streams: Arc<RwLock<Vec<Stream>>>) -> Self {
++        let (play, changes) = channel();
++        let for_thread = streams.clone();
++        // macOS can take more than a second to start the first sound, when the guest has given up on the device.
++        thread::Builder::new()
++            .name("snd playback".into())
++            .spawn(move || {
++                let mut playing = HashMap::new();
++                for (stream_id, play) in changes {
++                    playing.remove(&stream_id);
++                    if play {
++                        match Playback::start(for_thread.clone(), stream_id) {
++                            Ok(playback) => {
++                                playing.insert(stream_id, playback);
++                            }
++                            // The guest's player waits, as it does for a device that hangs.
++                            Err(status) => log::error!("macOS can't play sound: error {status}"),
++                        }
++                    }
++                }
++            })
++            .unwrap();
++        Self {
++            streams,
++            play: Mutex::new(play),
++        }
++    }
++
++    fn play(&self, stream_id: u32, play: bool) {
++        if self.play.lock().unwrap().send((stream_id, play)).is_err() {
++            log::error!("The playback thread is gone");
++        }
++    }
++
++    fn with_stream<T>(
++        &self,
++        stream_id: u32,
++        change: impl FnOnce(&mut Stream) -> Result<T>,
++    ) -> Result<T> {
++        let mut streams = self.streams.write().unwrap();
++        let stream = streams.get_mut(stream_id as usize);
++        change(stream.ok_or(Error::StreamWithIdNotFound(stream_id))?)
++    }
++}
++
++impl AudioBackend for CoreAudioBackend {
++    fn write(&self, stream_id: u32) -> Result<()> {
++        self.with_stream(stream_id, |stream| match stream.state {
++            PCMState::Start | PCMState::Prepare => Ok(()),
++            state => Err(StreamError::InvalidState("write", state).into()),
++        })
++    }
++
++    fn read(&self, _stream_id: u32) -> Result<()> {
++        Err(Error::UnexpectedAudioBackendConfiguration)
++    }
++
++    fn set_parameters(&self, stream_id: u32, request: VirtioSndPcmSetParams) -> Result<()> {
++        self.with_stream(stream_id, |stream| {
++            stream.state.set_parameters()?;
++            if !stream.supports_format(request.format)
++                || !stream.supports_rate(request.rate)
++                || !(stream.channels_min..=stream.channels_max).contains(&request.channels)
++            {
++                return Err(Error::UnexpectedAudioBackendConfiguration);
++            }
++            stream.params.features = request.features;
++            stream.params.buffer_bytes = request.buffer_bytes;
++            stream.params.period_bytes = request.period_bytes;
++            stream.params.channels = request.channels;
++            stream.params.format = request.format;
++            stream.params.rate = request.rate;
++            Ok(())
++        })
++    }
++
++    fn prepare(&self, stream_id: u32) -> Result<()> {
++        self.with_stream(stream_id, |stream| Ok(stream.state.prepare()?))
++    }
++
++    fn start(&self, stream_id: u32) -> Result<()> {
++        self.with_stream(stream_id, |stream| Ok(stream.state.start()?))?;
++        self.play(stream_id, true);
++        Ok(())
++    }
++
++    fn stop(&self, stream_id: u32) -> Result<()> {
++        self.with_stream(stream_id, |stream| Ok(stream.state.stop()?))?;
++        self.play(stream_id, false);
++        Ok(())
++    }
++
++    fn release(&self, stream_id: u32) -> Result<()> {
++        // Gives the guest back what wasn't played.
++        let left = self.with_stream(stream_id, |stream| {
++            stream.state.release()?;
++            Ok(std::mem::take(&mut stream.buffers))
++        })?;
++        drop(left);
++        Ok(())
++    }
++
++    #[cfg(test)]
++    fn as_any(&self) -> &dyn std::any::Any {
++        self
++    }
++}
+diff --git a/src/devices/src/virtio/snd/device.rs b/src/devices/src/virtio/snd/device.rs
+index 4607790..d258e96 100644
+--- a/src/devices/src/virtio/snd/device.rs
++++ b/src/devices/src/virtio/snd/device.rs
+@@ -70,7 +70,7 @@ impl VirtioDevice for Snd {
+     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
+         let config = VirtioSoundConfig {
+             jacks: 0.into(),
+-            streams: 2.into(),
++            streams: (defs::NUM_STREAMS as u32).into(),
+             chmaps: 1.into(),
+         };
+ 
+diff --git a/src/devices/src/virtio/snd/mod.rs b/src/devices/src/virtio/snd/mod.rs
+index ea2f31f..ef5e6c0 100644
+--- a/src/devices/src/virtio/snd/mod.rs
++++ b/src/devices/src/virtio/snd/mod.rs
+@@ -27,6 +27,9 @@ mod defs {
+ 
+     pub const SND_DEV_ID: &str = "virtio_snd";
+     pub const NUM_QUEUES: usize = 4;
++    /// Playing, then recording.
++    /// shortcut: playing only on macOS, where a microphone needs the user's permission.
++    pub const NUM_STREAMS: usize = if cfg!(target_os = "macos") { 1 } else { 2 };
+     pub const CTL_INDEX: usize = 0;
+     pub const EVT_INDEX: usize = 1;
+     pub const TXQ_INDEX: usize = 2;
+@@ -151,6 +154,10 @@ impl From<stream::Error> for Error {
+ 
+ #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+ pub enum BackendType {
++    #[cfg(target_os = "macos")]
++    #[default]
++    CoreAudio,
++    #[cfg(not(target_os = "macos"))]
+     #[default]
+     Pipewire,
+ }
+diff --git a/src/devices/src/virtio/snd/worker.rs b/src/devices/src/virtio/snd/worker.rs
+index e7950d5..bc3d80d 100644
+--- a/src/devices/src/virtio/snd/worker.rs
++++ b/src/devices/src/virtio/snd/worker.rs
+@@ -10,7 +10,7 @@ use vm_memory::{ByteValued, Bytes, GuestMemoryMmap};
+ 
+ use super::super::DeviceQueue;
+ use super::audio_backends::{alloc_audio_backend, AudioBackend};
+-use super::defs::{CTL_INDEX, EVT_INDEX, QUEUE_INDEXES, RXQ_INDEX, TXQ_INDEX};
++use super::defs::{CTL_INDEX, EVT_INDEX, NUM_STREAMS, QUEUE_INDEXES, RXQ_INDEX, TXQ_INDEX};
+ use super::stream::{Error as StreamError, Stream};
+ use super::virtio_sound::{
+     VirtioSndPcmSetParams, VirtioSoundHeader, VirtioSoundPcmHeader, VirtioSoundPcmInfo,
+@@ -46,7 +46,7 @@ impl SndWorker {
+         mem: GuestMemoryMmap,
+         stop_fd: EventFd,
+     ) -> Self {
+-        let streams = vec![
++        let mut streams = vec![
+             Stream {
+                 id: 0,
+                 direction: Direction::Output,
+@@ -58,6 +58,12 @@ impl SndWorker {
+                 ..Stream::default()
+             },
+         ];
++        streams.truncate(NUM_STREAMS);
++        // Audio Queues play more channels only with a layout for them.
++        #[cfg(target_os = "macos")]
++        {
++            streams[0].channels_max = 2;
++        }
+         let streams_no = streams.len();
+         let streams = Arc::new(RwLock::new(streams));
+         let jacks: Arc<RwLock<Vec<VirtioSoundJackInfo>>> = Arc::new(RwLock::new(Vec::new()));
+@@ -78,10 +84,11 @@ impl SndWorker {
+                 ..VirtioSoundChmapInfo::default()
+             },
+         ];
++        let chmaps_info = chmaps_info.into_iter().take(streams_no).collect();
+         let chmaps: Arc<RwLock<Vec<VirtioSoundChmapInfo>>> = Arc::new(RwLock::new(chmaps_info));
+ 
+         let audio_backend =
+-            RwLock::new(alloc_audio_backend(BackendType::Pipewire, streams.clone()).unwrap());
++            RwLock::new(alloc_audio_backend(BackendType::default(), streams.clone()).unwrap());
+ 
+         let mut vrings: Vec<Arc<Mutex<Vring>>> = Vec::new();
+         let mut queue_events: Vec<Arc<EventFd>> = Vec::new();
+diff --git a/src/display/libkrun_display.h b/src/display/libkrun_display.h
+index 294b3a6..5273de5 100644
+--- a/src/display/libkrun_display.h
++++ b/src/display/libkrun_display.h
+@@ -145,6 +145,42 @@ struct krun_rect {
+  */
+ typedef int32_t (*krun_display_present_frame_fn)(void *instance, uint32_t scanout_id, uint32_t frame_id, const struct krun_rect* damage_area);
+ 
++/**
++ * Presents a frame the guest drew in memory that is mapped in this process, without copying it first.
++ * The memory may change once this returns, so the implementation has to be done with it by then.
++ *
++ * Arguments:
++ *  "instance"      - userdata set by `krun_display_create`, represents this/self argument
++ *  "scanout_id"    - The identifier of the scanout on which to present the frame.
++ *  "memory"        - Page-aligned start of the memory. The same address is the same memory until
++ *                    `krun_display_release_memory`, so what the implementation makes from it can be kept.
++ *  "memory_size"   - Size of the memory in bytes.
++ *  "offset"        - Where the first pixel is, in bytes from the start of the memory.
++ *  "stride"        - Bytes from one row to the next.
++ *  "damage_area"   - See `krun_display_present_frame`.
++ *
++ * Returns:
++ *  Zero on success or a negative error code (KRUN_DISPLAY_ERR_*) otherwise. After an error the frame is copied
++ *  with `alloc_frame` and `present_frame` instead.
++ */
++typedef int32_t (*krun_display_present_memory_fn)(void *instance, uint32_t scanout_id, const uint8_t *memory, size_t memory_size, size_t offset, size_t stride, const struct krun_rect* damage_area);
++
++/**
++ * Tells that memory passed to `krun_display_present_memory` is about to be unmapped.
++ */
++typedef void (*krun_display_release_memory_fn)(void *instance, const uint8_t *memory);
++
++/**
++ * Sets the guest's pointer image. It's never part of the frames: without this method the guest has no visible pointer.
++ *
++ * Arguments:
++ *  "instance"      - userdata set by `krun_display_create`, represents this/self argument
++ *  "scanout_id"    - The identifier of the scanout the pointer is on.
++ *  "pixels"        - width * height premultiplied B8G8R8A8 pixels, valid during the call, or NULL to hide the pointer.
++ *  "hot_x"/"hot_y" - The pixel that points.
++ */
++typedef void (*krun_display_set_cursor_fn)(void *instance, uint32_t scanout_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y);
++
+ /**
+  * Defines the set of callbacks for a display implementation.
+  * This structure holds function pointers that a display backend implements to integrate with the libkrun.
+@@ -168,6 +204,9 @@ struct krun_display_basic_framebuffer_vtable {
+     krun_display_configure_scanout_fn   configure_scanout; // Required by KRUN_DISPLAY_FEATURE_BASIC_FRAMEBUFFER
+     krun_display_alloc_frame_fn         alloc_frame; // Required by KRUN_DISPLAY_FEATURE_BASIC_FRAMEBUFFER
+     krun_display_present_frame_fn       present_frame; // Required by KRUN_DISPLAY_FEATURE_BASIC_FRAMEBUFFER
++    krun_display_present_memory_fn      present_memory; // (optional)
++    krun_display_release_memory_fn      release_memory; // Required if present_memory is set
++    krun_display_set_cursor_fn          set_cursor; // (optional)
+ };
+ 
+ union krun_display_vtable {
+diff --git a/src/display/src/c_to_rust.rs b/src/display/src/c_to_rust.rs
+index a15a5bb..3f50c82 100644
+--- a/src/display/src/c_to_rust.rs
++++ b/src/display/src/c_to_rust.rs
+@@ -132,6 +132,54 @@ impl DisplayBackendBasicFramebuffer for DisplayBackendInstance {
+     }
+ }
+ 
++/// The optional methods. They do nothing, or report so, when the backend doesn't have them.
++impl DisplayBackendInstance {
++    /// # Safety
++    /// `memory` must be mapped for `size` bytes, and stay so until `release_memory`.
++    pub unsafe fn present_memory(
++        &mut self,
++        scanout_id: u32,
++        memory: *const u8,
++        size: usize,
++        offset: usize,
++        stride: usize,
++        rect: &Rect,
++    ) -> Result<(), DisplayBackendError> {
++        into_rust_result! {
++            method_call! {
++                self.present_memory(scanout_id, memory, size, offset, stride, rect)
++            },
++            0 => Ok(()),
++            -2 => Err(DisplayBackendError::MethodNotSupported)
++        }
++    }
++
++    pub fn release_memory(&mut self, memory: *const u8) {
++        if let Some(release) = self.vtable.release_memory {
++            unsafe { release(self.instance, memory) }
++        }
++    }
++
++    pub fn has_cursor(&self) -> bool {
++        self.vtable.set_cursor.is_some()
++    }
++
++    /// `pixels` holds width * height BGRA pixels; None hides the pointer.
++    pub fn set_cursor(
++        &mut self,
++        scanout_id: u32,
++        pixels: Option<&[u8]>,
++        (width, height): (u32, u32),
++        (hot_x, hot_y): (u32, u32),
++    ) {
++        assert!(pixels.is_none_or(|p| p.len() == width as usize * height as usize * 4));
++        if let Some(set_cursor) = self.vtable.set_cursor {
++            let pixels = pixels.map_or(null(), |p| p.as_ptr());
++            unsafe { set_cursor(self.instance, scanout_id, pixels, width, height, hot_x, hot_y) }
++        }
++    }
++}
++
+ #[derive(Copy, Clone)]
+ #[repr(C)]
+ pub struct DisplayBackend<'userdata> {
+@@ -179,6 +227,8 @@ impl DisplayBackend<'_> {
+                         || self.vtable.basic_framebuffer.configure_scanout.is_none()
+                         || self.vtable.basic_framebuffer.alloc_frame.is_none()
+                         || self.vtable.basic_framebuffer.present_frame.is_none()
++                        || (self.vtable.basic_framebuffer.present_memory.is_some()
++                            && self.vtable.basic_framebuffer.release_memory.is_none())
+                 } {
+                     error!("Missing required methods for BASIC_FRAMEBUFFER");
+                     return false;
+diff --git a/src/display/src/rust_to_c.rs b/src/display/src/rust_to_c.rs
+index 7bee37a..8043707 100644
+--- a/src/display/src/rust_to_c.rs
++++ b/src/display/src/rust_to_c.rs
+@@ -144,6 +144,9 @@ impl<T: Sync, I: DisplayBackendBasicFramebuffer + DisplayBackendNew<T>> IntoDisp
+                     present_frame: Some(present_frame::<I>),
+                     alloc_frame: Some(alloc_frame::<I>),
+                     disable_scanout: Some(disable_scanout_fb::<I>),
++                    present_memory: None,
++                    release_memory: None,
++                    set_cursor: None,
+                 },
+             },
+         }
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index cd98467..c539f6f 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -1749,6 +1749,27 @@ pub unsafe extern "C" fn krun_add_display(_ctx_id: u32, _width: u32, _height: u3
+     -libc::ENOTSUP
+ }
+ 
++#[cfg(feature = "gpu")]
++#[no_mangle]
++pub extern "C" fn krun_display_resize(display_id: u32, width: u32, height: u32) -> i32 {
++    use devices::virtio::gpu::{display::MAX_DISPLAY_SIZE, resize_display};
++    let sizes = 1..=MAX_DISPLAY_SIZE;
++    if !sizes.contains(&width) || !sizes.contains(&height) {
++        return -libc::EINVAL;
++    }
++    if resize_display(display_id, width, height) {
++        KRUN_SUCCESS
++    } else {
++        -libc::ENOENT
++    }
++}
++
++#[cfg(not(feature = "gpu"))]
++#[no_mangle]
++pub extern "C" fn krun_display_resize(_display_id: u32, _width: u32, _height: u32) -> i32 {
++    -libc::ENOTSUP
++}
++
+ #[cfg(feature = "gpu")]
+ #[no_mangle]
+ pub extern "C" fn krun_display_set_refresh_rate(
+diff --git a/src/rutabaga_gfx/src/rutabaga_core.rs b/src/rutabaga_gfx/src/rutabaga_core.rs
+index f5b349a..4cdf778 100644
+--- a/src/rutabaga_gfx/src/rutabaga_core.rs
++++ b/src/rutabaga_gfx/src/rutabaga_core.rs
+@@ -566,7 +566,18 @@ impl Rutabaga {
+                 .get_mut(&self.default_component)
+                 .ok_or(RutabagaError::InvalidComponent)?;
+ 
+-            component.create_fence(fence)?;
++            // A renderer without GL rejects global fences, which then only
++            // cover 2D resources: Rutabaga2D's copies are done, so it signals.
++            if let Err(e) = component.create_fence(fence) {
++                match self.components.get_mut(&RutabagaComponentType::Rutabaga2D) {
++                    Some(component_2d)
++                        if self.default_component != RutabagaComponentType::Rutabaga2D =>
++                    {
++                        component_2d.create_fence(fence)?
++                    }
++                    _ => return Err(e),
++                }
++            }
+         }
+ 
+         Ok(())
+@@ -586,15 +597,36 @@ impl Rutabaga {
+         component.poll_descriptor()
+     }
+ 
++    /// The component that owns a resource: Rutabaga2D for the 2D resources a
++    /// renderer without GL (Venus only) cannot draw, otherwise the default.
++    fn component_type_of(&self, resource_id: u32) -> RutabagaComponentType {
++        match self.resources.get(&resource_id) {
++            Some(r) if r.component_mask == 1 << (RutabagaComponentType::Rutabaga2D as u8) => {
++                RutabagaComponentType::Rutabaga2D
++            }
++            _ => self.default_component,
++        }
++    }
++
+     /// Creates a resource with the `resource_create_3d` metadata.
+     pub fn resource_create_3d(
+         &mut self,
+         resource_id: u32,
+         resource_create_3d: ResourceCreate3D,
+     ) -> RutabagaResult<()> {
++        // Present next to another component only if that one has no GL. Such a
++        // virglrenderer accepts 2D resources but ignores their transfers.
++        let component_type = if self
++            .components
++            .contains_key(&RutabagaComponentType::Rutabaga2D)
++        {
++            RutabagaComponentType::Rutabaga2D
++        } else {
++            self.default_component
++        };
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&component_type)
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         if self.resources.contains_key(&resource_id) {
+@@ -614,7 +646,7 @@ impl Rutabaga {
+     ) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         let resource = self
+@@ -631,7 +663,7 @@ impl Rutabaga {
+     pub fn detach_backing(&mut self, resource_id: u32) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         let resource = self
+@@ -648,7 +680,7 @@ impl Rutabaga {
+     pub fn unref_resource(&mut self, resource_id: u32) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         self.resources
+@@ -669,7 +701,7 @@ impl Rutabaga {
+     ) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get(&self.default_component)
++            .get(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         let resource = self
+@@ -693,7 +725,7 @@ impl Rutabaga {
+     ) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get(&self.default_component)
++            .get(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         let resource = self
+@@ -707,7 +739,7 @@ impl Rutabaga {
+     pub fn resource_flush(&mut self, resource_id: u32) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get(&self.default_component)
++            .get(&self.component_type_of(resource_id))
+             .ok_or(RutabagaError::Unsupported)?;
+ 
+         let resource = self
+@@ -1268,6 +1300,14 @@ impl RutabagaBuilder {
+                     rutabaga_server_descriptor,
+                 )?;
+                 rutabaga_components.insert(RutabagaComponentType::VirglRenderer, virgl);
++                // For the 2D resources (dumb framebuffers) a renderer without
++                // GL cannot create; see resource_create_3d.
++                if !self.virglrenderer_flags.uses_virgl() {
++                    rutabaga_components.insert(
++                        RutabagaComponentType::Rutabaga2D,
++                        Rutabaga2D::init(fence_handler.clone())?,
++                    );
++                }
+ 
+                 push_capset(RUTABAGA_CAPSET_VIRGL);
+                 push_capset(RUTABAGA_CAPSET_VIRGL2);
+@@ -1384,4 +1424,87 @@ mod tests {
+         // NOTE: We attached an backing iovec, but it should be gone post-restore.
+         assert!(rutabaga_resource.backing_iovecs.is_none());
+     }
++
++    // virglrenderer can only be initialized once per process, so this is the
++    // only test that uses it.
++    #[cfg(feature = "virgl_renderer")]
++    #[test]
++    fn virgl_without_gl_2d_resources_and_global_fences() {
++        use std::io::IoSliceMut;
++        use std::sync::{Arc, Mutex};
++
++        const VIRGLRENDERER_NO_VIRGL: u32 = 1 << 7;
++
++        let signaled = Arc::new(Mutex::new(Vec::new()));
++        let signaled_by_handler = signaled.clone();
++        let mut rutabaga = RutabagaBuilder::new(
++            RutabagaComponentType::VirglRenderer,
++            VIRGLRENDERER_NO_VIRGL,
++            0,
++        )
++        .build(
++            RutabagaHandler::new(move |fence: RutabagaFence| {
++                signaled_by_handler.lock().unwrap().push(fence.fence_id)
++            }),
++            None,
++        )
++        .unwrap();
++
++        let (width, height) = (2, 2);
++        rutabaga
++            .resource_create_3d(
++                1,
++                ResourceCreate3D {
++                    target: RUTABAGA_PIPE_TEXTURE_2D,
++                    format: 1,
++                    bind: RUTABAGA_PIPE_BIND_RENDER_TARGET,
++                    width,
++                    height,
++                    depth: 1,
++                    array_size: 1,
++                    last_level: 0,
++                    nr_samples: 0,
++                    flags: 0,
++                },
++            )
++            .unwrap();
++        let mut guest: Vec<u8> = (0..width * height * 4).map(|b| b as u8).collect();
++        rutabaga
++            .attach_backing(
++                1,
++                vec![RutabagaIovec {
++                    base: guest.as_mut_ptr().cast(),
++                    len: guest.len(),
++                }],
++            )
++            .unwrap();
++        let transfer = Transfer3D::new_2d(0, 0, width, height);
++        rutabaga.transfer_write(0, 1, transfer).unwrap();
++        let mut host = vec![0u8; guest.len()];
++        rutabaga
++            .transfer_read(
++                0,
++                1,
++                Transfer3D {
++                    stride: width * 4,
++                    ..transfer
++                },
++                Some(IoSliceMut::new(&mut host)),
++            )
++            .unwrap();
++        assert_eq!(host, guest);
++
++        rutabaga
++            .create_fence(RutabagaFence {
++                flags: 0,
++                fence_id: 7,
++                ctx_id: 0,
++                ring_idx: 0,
++            })
++            .unwrap();
++        assert_eq!(*signaled.lock().unwrap(), [7]);
++
++        rutabaga.detach_backing(1).unwrap();
++        rutabaga.unref_resource(1).unwrap();
++    }
+ }
+diff --git a/src/rutabaga_gfx/src/rutabaga_utils.rs b/src/rutabaga_gfx/src/rutabaga_utils.rs
+index 1377ddc..c32e92b 100644
+--- a/src/rutabaga_gfx/src/rutabaga_utils.rs
++++ b/src/rutabaga_gfx/src/rutabaga_utils.rs
+@@ -407,6 +407,11 @@ impl VirglRendererFlags {
+         self.set_flag(VIRGLRENDERER_NO_VIRGL, !v)
+     }
+ 
++    /// Whether virgl (the GL renderer) is enabled
++    pub fn uses_virgl(self) -> bool {
++        self.0 & VIRGLRENDERER_NO_VIRGL == 0
++    }
++
+     /// Enable venus support
+     pub fn use_venus(self, v: bool) -> VirglRendererFlags {
+         self.set_flag(VIRGLRENDERER_VENUS, v)

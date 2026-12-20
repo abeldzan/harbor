@@ -2,6 +2,7 @@
 import PackageDescription
 
 let libkrun = Context.packageDirectory + "/build/lib"
+let desktop = Context.packageDirectory + "/build/desktop"
 
 let package = Package(
     name: "Harbor",
@@ -11,6 +12,7 @@ let package = Package(
         .executable(name: "hb", targets: ["hb"]),
         .executable(name: "Harbor", targets: ["Harbor"]),
         .executable(name: "harbor-vm", targets: ["harbor-vm"]),
+        .executable(name: "harbor-desktop", targets: ["harbor-desktop"]),
         .library(name: "HarborVMHooks", type: .dynamic, targets: ["HarborVMHooks"]),
     ],
     dependencies: [
@@ -28,16 +30,28 @@ let package = Package(
         // libkrun with Harbor's patches, built by `just libkrun` into build/lib; at run time it sits next to harbor-vm.
         .executableTarget(
             name: "harbor-vm",
+            dependencies: ["HarborNet"],
             cSettings: [.unsafeFlags(["-I\(libkrun)/include"])],
             linkerSettings: [
                 .unsafeFlags(["-L\(libkrun)", "-lkrun", "-Xlinker", "-rpath", "-Xlinker", "@executable_path"]),
-                .linkedFramework("vmnet"),
             ]
         ),
+        .target(name: "HarborNet", linkerSettings: [.linkedFramework("vmnet")]),
+        // Runs a Linux desktop: a libkrun of its own, with a GPU, built by `just desktop` into build/desktop.
+        .executableTarget(
+            name: "harbor-desktop",
+            dependencies: ["HarborNet", "HarborScreen"],
+            cSettings: [.unsafeFlags(["-I\(desktop)/include", "-fobjc-arc"])],
+            linkerSettings: [
+                .unsafeFlags(["-L\(desktop)", "-lkrun-desktop", "-Xlinker", "-rpath", "-Xlinker", "@executable_path"]),
+                .linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"),
+            ]
+        ),
+        .target(name: "HarborScreen", linkerSettings: [.linkedLibrary("bsm"), .linkedFramework("IOSurface")]),
         .target(name: "HarborVMHooks", publicHeadersPath: "."),
         .executableTarget(
             name: "Harbor",
-            dependencies: ["HarborCore", .product(name: "SwiftTerm", package: "SwiftTerm")],
+            dependencies: ["HarborCore", "HarborScreen", .product(name: "SwiftTerm", package: "SwiftTerm")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(name: "HarborCoreTests", dependencies: ["HarborCore", .product(name: "Yams", package: "Yams")]),

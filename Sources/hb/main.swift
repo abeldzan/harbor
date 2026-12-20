@@ -18,6 +18,9 @@ let usage = """
       hb new NAME [DISTRO] [--intel]   make a Linux machine: your user, sudo, and your Mac's files at /Users
                                        DISTRO: \(Machines.distros.map(\.id).joined(separator: ", ")) (ubuntu if left out)
                                        --intel runs it as x86-64
+      hb new NAME SYSTEM --desktop [--intel]
+                                       make one with a screen, which Harbor shows
+                                       SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
 
     NAME is a name from hb ls; a pod can also be namespace/name.
     With one machine, hb shell alone opens it. hb ssh is hb shell.
@@ -129,9 +132,84 @@ func table(_ title: String, _ rows: [[String]]) {
     }
 }
 
+/// The commands a desktop takes; it has its own VM, so it needs no Docker.
+func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
+    func start() async {
+        do { try await Desktops.start(d) } catch { fail("\(error)") }
+    }
+    /// Starts it if it's stopped, and waits until it takes commands.
+    func ready() async {
+        await start()
+        guard await Desktops.waitUntilUp(d) else { fail("\(d.name) doesn't answer: hb logs \(d.name) shows how it started.") }
+    }
+    func become(_ c: (executable: String, args: [String])) -> Never {
+        var argv = ([c.executable] + c.args).map { strdup($0) } + [nil]
+        execv(c.executable, &argv)
+        fail("can't run \(c.executable): \(String(cString: strerror(errno)))")
+    }
+    switch command {
+    case "shell":
+        await ready()
+        become(Desktops.shell(d))
+    case "run":
+        await ready()
+        become(Desktops.shell(d, command: args, terminal: isatty(0) == 1 && isatty(1) == 1))
+    case "logs":
+        become(("/usr/bin/tail", ["-n", "200", "-F", Desktops.log(d).path]))
+    case "start":
+        await start()
+        print("\(d.name): started")
+    case "stop":
+        await Desktops.stop(d)
+        print("\(d.name): stopped")
+    case "restart":
+        await Desktops.stop(d)
+        await start()
+        print("\(d.name): restarted")
+    case "rm":
+        if !args.contains("-f"), !args.contains("--force") {
+            guard isatty(0) == 1 else { fail("deleting a machine asks first; hb rm -f \(d.name) doesn't.") }
+            print("Delete the machine \(d.name)? Its disk, with everything on it, is deleted. [y/N] ", terminator: "")
+            guard readLine()?.lowercased().hasPrefix("y") == true else { exit(1) }
+        }
+        do { try await Desktops.delete(d) } catch { fail("\(error)") }
+        print("\(d.name): deleted")
+    default:
+        fail("\(d.name) is a desktop: open it in Harbor.")
+    }
+    exit(0)
+}
+
+func newDesktop(_ name: String, _ id: String, x86: Bool) async {
+    guard let system = Desktops.systems.first(where: { $0.id == id }) else {
+        fail("no desktop \(id). Pick one of: \(Desktops.systems.map(\.id).joined(separator: ", "))")
+    }
+    var password = isatty(0) == 1 ? String(cString: getpass("Password for \(Desktops.defaultUser) on \(name): ")) : readLine() ?? ""
+    if isatty(0) == 1, String(cString: getpass("Again: ")) != password { fail("the passwords differ.") }
+    defer { password = "" }
+    do {
+        try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: Desktops.defaultMemoryGiB,
+                                  diskGiB: Desktops.defaultDiskGiB, sharesFiles: true, x86: x86) { line in
+            if isatty(1) == 1 { print("\r\u{1B}[K\(line)", terminator: ""); fflush(stdout) } else { print(line) }
+        }
+    } catch { fail("\(error)") }
+    if isatty(1) == 1 { print() }
+    print("Ready. Harbor shows its screen; hb shell \(name) opens a shell in it.")
+}
+
 setlinebuf(stdout)  // progress lines in order with stderr's, through a pipe too
 var args = Array(CommandLine.arguments.dropFirst())
 let command = args.isEmpty ? "help" : args.removeFirst()
+
+let verbs = ["ssh": "shell", "sh": "shell", "exec": "run", "log": "logs", "delete": "rm"]
+let desktops = Desktops.list()
+if let name = args.first(where: { !$0.hasPrefix("-") }), let d = desktops.first(where: { $0.name == name }),
+   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete"].contains(command) {
+    if command == "run" || command == "exec", args.count < 2 { fail("hb run NAME COMMAND...") }
+    await desktop(d, verbs[command] ?? command, Array(args.drop { $0 != name }.dropFirst()) + args.prefix { $0 != name })
+} else if let d = desktops.first(where: { $0.name == command }) {
+    await desktop(d, args.isEmpty ? "shell" : "run", args)
+}
 
 switch command {
 case "help", "-h", "--help":
@@ -146,9 +224,11 @@ case "ls", "list", "ps":
         if c.labels["io.kubernetes.pod.namespace"] == "kube-system", !args.contains("-a") { hidden.insert(podPath(c)); continue }
         pods[podPath(c), default: []].append(c)
     }
-    if machines.isEmpty, containers.isEmpty, pods.isEmpty { print("Nothing yet. hb new NAME makes a Linux machine."); break }
-    table("MACHINES", machines.map { [$0.name, $0.state, $0.machine ?? "", $0.domain] })
-    if !machines.isEmpty, !containers.isEmpty || !pods.isEmpty { print() }
+    if machines.isEmpty, desktops.isEmpty, containers.isEmpty, pods.isEmpty { print("Nothing yet. hb new NAME makes a Linux machine."); break }
+    table("MACHINES", (machines.map { [$0.name, $0.state, $0.machine ?? "", $0.domain] } + desktops.map {
+        [$0.name, Desktops.runningPID($0) == nil ? "exited" : "running", "\($0.system) desktop", $0.domain]
+    }).sorted { $0[0] < $1[0] })
+    if !machines.isEmpty || !desktops.isEmpty, !containers.isEmpty || !pods.isEmpty { print() }
     table("CONTAINERS", containers.map { [$0.name, $0.state, $0.image.components(separatedBy: "@")[0], $0.domain] })
     if !containers.isEmpty, !pods.isEmpty { print() }
     table("PODS", pods.keys.sorted().map { path in [path, pods[path]!.contains(where: \.isRunning) ? "running" : pods[path]![0].state] })
@@ -207,11 +287,13 @@ case "rm", "delete":
 
 case "new", "create":
     guard let name = args.first, !name.hasPrefix("-") else { fail("hb new NAME [DISTRO] [--intel]") }
+    guard Machines.isValidName(name) else { fail("a machine name is lowercase letters, digits and dashes, like my-box.") }
+    if desktops.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
     let id = args.dropFirst().first { !$0.hasPrefix("-") } ?? "ubuntu"
+    if args.contains("--desktop") { await newDesktop(name, id, x86: args.contains("--intel")); break }
     guard let distro = Machines.distros.first(where: { $0.id == id }) else {
         fail("no distro \(id). Pick one of: \(Machines.distros.map(\.id).joined(separator: ", "))")
     }
-    guard Machines.isValidName(name) else { fail("a machine name is lowercase letters, digits and dashes, like my-box.") }
     let intel = args.contains("--intel")
     let all = await everything()
     if all.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }

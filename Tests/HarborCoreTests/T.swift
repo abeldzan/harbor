@@ -533,3 +533,84 @@ func fileBrowserUploads() async throws {
     #expect(env.contains("export NO_PROXY='*.corp,localhost,127.0.0.1,10.87.0.1/16,.harbor.local,host.docker.internal'\n"))
     #expect(!env.contains("HTTP_PROXY="))
 }
+
+// MARK: Linux desktops
+
+@Test func sha512PasswordHashMatchesCrypt() {
+    // From `openssl passwd -6`.
+    #expect(PasswordHash.sha512("harbortest", salt: "abcdefgh") == "$6$abcdefgh$8cNgYBDKXngkgdLX7IrHTcsAiNcwCBH01g6bbKP1gmAmvHnLwXmLlXeCxnlmjQKckvBHP6ZoxRAIs.ITMMvRa.")
+    #expect(PasswordHash.sha512("Hello world!", salt: "saltstring") == "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1")
+    #expect(PasswordHash.sha512("pässwörd, a long one with more than sixty-four bytes in it, so that blocks repeat", salt: "0123456789abcdef")
+        == "$6$0123456789abcdef$TmFvbt3t2DCf3mhE4CwIHm2VDbxRQsTFh9Xflu1fgR..E56REDeotfbG2ixcs9IdYMulnddi62fnSppoEusJS/")
+}
+
+@Test func qcow2ConvertsPlainCompressedAndEmptyClusters() throws {
+    // Three clusters of 64 KiB: one as it is, one compressed, one that was never written; and half of a fourth.
+    let cluster = 65536
+    let plain = (0..<cluster).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 3) }, text = (0..<cluster).map { UInt8(truncatingIfNeeded: ($0 &* 1_103_515_245 &+ 12345) >> 16 &* $0 >> 3 & 31) }
+    let packed = try (Data(text) as NSData).compressed(using: .zlib) as Data  // raw deflate, as in qcow2
+    #expect(packed.count > 10 * 512)  // longer than what a wrong length, from the low bits of its place, would read
+    func big(_ v: UInt64, _ n: Int) -> [UInt8] { (0..<n).reversed().map { UInt8(truncatingIfNeeded: v >> (8 * UInt64($0))) } }
+    var image = [UInt8](repeating: 0, count: 5 * cluster)
+    func put(_ at: Int, _ b: [UInt8]) { image.replaceSubrange(at..<at + b.count, with: b) }
+    put(0, [0x51, 0x46, 0x49, 0xFB] + big(3, 4)); put(20, big(16, 4)); put(24, big(UInt64(3 * cluster + cluster / 2), 8))
+    put(36, big(1, 4)); put(40, big(UInt64(cluster), 8)); put(100, big(104, 4))
+    put(cluster, big(1 << 63 | UInt64(2 * cluster), 8))
+    let at = 4 * cluster + 520, sectors = (at % 512 + packed.count - 1) / 512
+    put(2 * cluster, big(1 << 63 | UInt64(3 * cluster), 8))
+    put(2 * cluster + 8, big(1 << 62 | UInt64(sectors) << 54 | UInt64(at), 8))
+    put(2 * cluster + 24, big(1 << 63 | UInt64(3 * cluster), 8))
+    put(3 * cluster, plain); put(at, Array(packed))
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let from = dir.appendingPathComponent("a.img"), to = dir.appendingPathComponent("b.img")
+    try Data(image).write(to: from); try Data().write(to: to)
+    try QCOW2.convert(from, to: to)
+    #expect(try Data(contentsOf: to) == Data(plain + text + [UInt8](repeating: 0, count: cluster) + plain.prefix(cluster / 2)))
+    try Data(image.prefix(4 * cluster)).write(to: from); try Data().write(to: to)
+    #expect(throws: VM.Failure.self) { try QCOW2.convert(from, to: to) }  // cut off
+    try Data(repeating: 7, count: 4096).write(to: from)
+    #expect(throws: VM.Failure.self) { try QCOW2.convert(from, to: to) }
+}
+
+@Test func desktopInstallersGetTheirAnswers() throws {
+    let d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true)
+    let files = Dictionary(uniqueKeysWithValues: try DesktopSetup.ubuntu(d, password: "it's", key: "ssh-ed25519 AAAA harbor"))
+    let config = try #require(JSONSerialization.jsonObject(with: Data(files["user-data"]!.drop { $0 != "{" }.utf8)) as? [String: Any])
+    let script = try #require((config["runcmd"] as? [[String]])?.first?.last)
+    let finish = DesktopSetup.omarchyFinish(d, key: "ssh-ed25519 AAAA harbor")
+    #expect(!script.contains("fex-emu") && !finish.contains("fex-emu"))
+    for s in [script, finish] {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try s.write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        #expect(Daemon.shell("/bin/bash", ["-n", file.path]) == "")  // it parses
+        #expect(!s.contains("\\n            E"))  // here-documents end at the margin
+    }
+    #expect(!files["user-data"]!.contains("it's"))  // only the password's hash
+    #expect(d.address == "10.88.3.2" && d.domain == "box.harbor.local")
+    let disk = try #require(try DesktopSetup.omarchy(d, password: "x").first { $0.0 == "user_configuration.json" })
+    #expect((try JSONSerialization.jsonObject(with: Data(disk.1.utf8)) as? [String: Any])?["hostname"] as? String == "box")
+    // An x86-64 one boots through FEX; the ones from before there was a choice are arm64.
+    let x86 = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: true, x86: true)
+    let kernel = URL(filePath: "/k"), initrd = URL(filePath: "/i")
+    let boots = try [x86, d].map { try DesktopSetup.boot($0, image: nil, dir: URL(filePath: "/d"), kernel: kernel, x86Initrd: initrd) }
+    #expect(boots.map(\.initrd) == [initrd, nil] && boots.map { $0.cmdline.contains("rdinit=/harbor-init") } == [true, false])
+    #expect(DesktopSetup.omarchyFinish(x86, key: "k").contains("fex-emu/Config.json"))  // seccomp filters need it
+    let old = #"{"name":"a","system":"ubuntu","user":"u","cpus":2,"memoryMiB":4096,"net":1,"sharesFiles":true}"#
+    #expect(try !JSONDecoder().decode(Desktop.self, from: Data(old.utf8)).isX86)
+    #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
+}
+
+@Test func aDetachedProcessCanBeTerminated() async throws {
+    let log = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-spawn-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: log) }
+    // From a thread that blocks signals, as Swift's own do.
+    let pid = try await Task.detached { try VM.spawnDetached("/bin/sleep", ["30"], log: log.path, env: []) }.value
+    kill(pid, SIGTERM)
+    var status: Int32 = 0
+    for _ in 0..<100 where waitpid(pid, &status, WNOHANG) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+    kill(pid, SIGKILL)
+    #expect(status & 0x7f == SIGTERM)
+}

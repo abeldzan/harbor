@@ -1,0 +1,1849 @@
+diff --git a/src/meson.build b/src/meson.build
+index 11e14e6..b556e71 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -87,6 +87,7 @@ venus_sources = [
+    'venus/vkr_library.c',
+    'venus/vkr_physical_device.c',
+    'venus/vkr_pipeline.c',
++   'venus/vkr_spirv.c',
+    'venus/vkr_query_pool.c',
+    'venus/vkr_queue.c',
+    'venus/vkr_render_pass.c',
+diff --git a/src/venus/vkr_buffer.c b/src/venus/vkr_buffer.c
+index bba1f6a..d4ea696 100644
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -37,6 +37,11 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->emulate_dma_buf)
++      vkr_unlink_struct((void *)args->pCreateInfo,
++                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++
+    vkr_buffer_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -144,6 +149,10 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_dma_buf)
++      vkr_unlink_struct((void *)args->pInfo->pCreateInfo,
++                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
+diff --git a/src/venus/vkr_command_buffer.c b/src/venus/vkr_command_buffer.c
+index 766c5c7..3d805ed 100644
+--- a/src/venus/vkr_command_buffer.c
++++ b/src/venus/vkr_command_buffer.c
+@@ -6,6 +6,7 @@
+ #include "vkr_command_buffer.h"
+ 
+ #include "vkr_command_buffer_gen.h"
++#include "vkr_pipeline.h"
+ 
+ #ifdef __clang__
+ #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
+@@ -21,6 +22,32 @@
+       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
+    } while (0)
+ 
++/* A draw, dispatch or ray trace at a bind point where a placeholder pipeline is
++ * bound is dropped: the driver never sees the placeholder's VK_NULL_HANDLE.
++ */
++#define VKR_CMD_DRAW(bind_point, cmd_name, args, ...)                                    \
++   do {                                                                                  \
++      if (vkr_command_buffer_from_handle(args->commandBuffer)                            \
++             ->placeholder_bound[bind_point])                                            \
++         break;                                                                          \
++      VKR_CMD_CALL(cmd_name, args, ##__VA_ARGS__);                                       \
++   } while (0)
++
++static int
++vkr_bind_point_index(VkPipelineBindPoint bind_point)
++{
++   switch (bind_point) {
++   case VK_PIPELINE_BIND_POINT_GRAPHICS:
++      return VKR_BIND_POINT_GRAPHICS;
++   case VK_PIPELINE_BIND_POINT_COMPUTE:
++      return VKR_BIND_POINT_COMPUTE;
++   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
++      return VKR_BIND_POINT_RAY_TRACING;
++   default:
++      return -1;
++   }
++}
++
+ static void
+ vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
+                                  struct vn_command_vkCreateCommandPool *args)
+@@ -125,6 +152,10 @@ vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+ 
++   memset(cmd->placeholder_bound, 0, sizeof(cmd->placeholder_bound));
++   cmd->fan = false;
++   cmd->index_buffer = VK_NULL_HANDLE;
++
+    vn_replace_vkBeginCommandBuffer_args_handle(args);
+    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
+ }
+@@ -142,9 +173,30 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+ }
+ 
+ static void
+-vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
++vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdBindPipeline *args)
+ {
++   /* An unknown pipeline id fails the lookup and is fatal, but id 0 decodes to
++    * VK_NULL_HANDLE without an error, and the driver dereferences it.
++    */
++   if (!args->pipeline) {
++      vkr_log("vkCmdBindPipeline with VK_NULL_HANDLE pipeline");
++      vkr_context_set_fatal(dispatch->data);
++      return;
++   }
++
++   /* A pipeline the driver failed to create is a placeholder: the bind is not
++    * passed to the driver and the draws at its bind point are dropped until a
++    * real pipeline is bound.
++    */
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   const bool placeholder = vkr_pipeline_is_placeholder(args->pipeline);
++   const int index = vkr_bind_point_index(args->pipelineBindPoint);
++   if (index >= 0)
++      cmd->placeholder_bound[index] = placeholder;
++   if (placeholder)
++      return;
++
+    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
+ }
+ 
+@@ -223,34 +275,122 @@ vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch
+                 args->dynamicOffsetCount, args->pDynamicOffsets);
+ }
+ 
++static void
++vkr_track_index_buffer(struct vkr_command_buffer *cmd,
++                       VkBuffer buffer,
++                       VkDeviceSize offset,
++                       VkDeviceSize size,
++                       bool has_size,
++                       VkIndexType type)
++{
++   cmd->index_buffer = buffer;
++   cmd->index_offset = offset;
++   cmd->index_size = size;
++   cmd->index_has_size = has_size;
++   cmd->index_type = type;
++}
++
++/* MoltenVK goes by the pipeline's topology when it converts fans, so it draws a
++ * dynamic one as a plain list. Metal takes both as lists: only indices are missing.
++ *
++ * shortcut: indexed and indirect fans still draw wrong, and a dynamic fan followed
++ * by a pipeline with static topology is taken for a fan. Fix MoltenVK if an app
++ * does either.
++ */
++static bool
++vkr_draw_fan(struct vkr_command_buffer *cmd,
++             VkCommandBuffer handle,
++             uint32_t vertex_count,
++             uint32_t instance_count,
++             uint32_t first_vertex,
++             uint32_t first_instance)
++{
++   const struct vn_device_proc_table *vk = &cmd->device->proc_table;
++
++   if (!cmd->fan || !cmd->device->null_buffer || vertex_count < 3 ||
++       vertex_count > VKR_FAN_MAX_VERTICES)
++      return false;
++
++   vk->CmdBindIndexBuffer(handle, cmd->device->null_buffer, VKR_FAN_INDEX_OFFSET,
++                          VK_INDEX_TYPE_UINT16);
++   vk->CmdDrawIndexed(handle, 3 * (vertex_count - 2), instance_count, 0, first_vertex,
++                      first_instance);
++   if (cmd->index_buffer && cmd->index_has_size)
++      vk->CmdBindIndexBuffer2(handle, cmd->index_buffer, cmd->index_offset, cmd->index_size,
++                              cmd->index_type);
++   else if (cmd->index_buffer)
++      vk->CmdBindIndexBuffer(handle, cmd->index_buffer, cmd->index_offset, cmd->index_type);
++   return true;
++}
++
+ static void
+ vkr_dispatch_vkCmdBindIndexBuffer(UNUSED struct vn_dispatch_context *dispatch,
+                                   struct vn_command_vkCmdBindIndexBuffer *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    VKR_CMD_CALL(CmdBindIndexBuffer, args, args->buffer, args->offset, args->indexType);
++   vkr_track_index_buffer(cmd, args->buffer, args->offset, 0, false,
++                          args->indexType);
++}
++
++static void
++vkr_stand_in_null_vertex_buffers(struct vkr_device *dev,
++                                 uint32_t count,
++                                 const VkBuffer *buffers,
++                                 const VkDeviceSize *offsets,
++                                 const VkDeviceSize *sizes,
++                                 const VkDeviceSize *strides)
++{
++   if (!dev->null_buffer)
++      return;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (buffers[i])
++         continue;
++      ((VkBuffer *)buffers)[i] = dev->null_buffer;
++      ((VkDeviceSize *)offsets)[i] = 0;
++      if (sizes)
++         ((VkDeviceSize *)sizes)[i] = VK_WHOLE_SIZE;
++      if (strides)
++         ((VkDeviceSize *)strides)[i] = 0;
++   }
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdBindVertexBuffers(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkCmdBindVertexBuffers *args)
+ {
+-   VKR_CMD_CALL(CmdBindVertexBuffers, args, args->firstBinding, args->bindingCount,
+-                args->pBuffers, args->pOffsets);
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   struct vn_device_proc_table *vk = &cmd->device->proc_table;
++
++   vn_replace_vkCmdBindVertexBuffers_args_handle(args);
++   vkr_stand_in_null_vertex_buffers(cmd->device, args->bindingCount, args->pBuffers,
++                                    args->pOffsets, NULL, NULL);
++   vk->CmdBindVertexBuffers(args->commandBuffer, args->firstBinding, args->bindingCount,
++                            args->pBuffers, args->pOffsets);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
+                        struct vn_command_vkCmdDraw *args)
+ {
+-   VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
+-                args->firstInstance);
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   if (cmd->placeholder_bound[VKR_BIND_POINT_GRAPHICS])
++      return;
++
++   vn_replace_vkCmdDraw_args_handle(args);
++   if (!vkr_draw_fan(cmd, args->commandBuffer, args->vertexCount, args->instanceCount,
++                     args->firstVertex, args->firstInstance))
++      cmd->device->proc_table.CmdDraw(args->commandBuffer, args->vertexCount,
++                                      args->instanceCount, args->firstVertex,
++                                      args->firstInstance);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkCmdDrawIndexed *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndexed, args, args->indexCount, args->instanceCount,
+                 args->firstIndex, args->vertexOffset, args->firstInstance);
+ }
+ 
+@@ -258,7 +398,7 @@ static void
+ vkr_dispatch_vkCmdDrawIndirect(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdDrawIndirect *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndirect, args, args->buffer, args->offset, args->drawCount,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndirect, args, args->buffer, args->offset, args->drawCount,
+                 args->stride);
+ }
+ 
+@@ -266,7 +406,7 @@ static void
+ vkr_dispatch_vkCmdDrawIndexedIndirect(UNUSED struct vn_dispatch_context *dispatch,
+                                       struct vn_command_vkCmdDrawIndexedIndirect *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndexedIndirect, args, args->buffer, args->offset, args->drawCount,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndexedIndirect, args, args->buffer, args->offset, args->drawCount,
+                 args->stride);
+ }
+ 
+@@ -274,7 +414,7 @@ static void
+ vkr_dispatch_vkCmdDispatch(UNUSED struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCmdDispatch *args)
+ {
+-   VKR_CMD_CALL(CmdDispatch, args, args->groupCountX, args->groupCountY,
++   VKR_CMD_DRAW(VKR_BIND_POINT_COMPUTE, CmdDispatch, args, args->groupCountX, args->groupCountY,
+                 args->groupCountZ);
+ }
+ 
+@@ -282,7 +422,7 @@ static void
+ vkr_dispatch_vkCmdDispatchIndirect(UNUSED struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCmdDispatchIndirect *args)
+ {
+-   VKR_CMD_CALL(CmdDispatchIndirect, args, args->buffer, args->offset);
++   VKR_CMD_DRAW(VKR_BIND_POINT_COMPUTE, CmdDispatchIndirect, args, args->buffer, args->offset);
+ }
+ 
+ static void
+@@ -537,7 +677,7 @@ static void
+ vkr_dispatch_vkCmdDispatchBase(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdDispatchBase *args)
+ {
+-   VKR_CMD_CALL(CmdDispatchBase, args, args->baseGroupX, args->baseGroupY,
++   VKR_CMD_DRAW(VKR_BIND_POINT_COMPUTE, CmdDispatchBase, args, args->baseGroupX, args->baseGroupY,
+                 args->baseGroupZ, args->groupCountX, args->groupCountY,
+                 args->groupCountZ);
+ }
+@@ -568,7 +708,7 @@ static void
+ vkr_dispatch_vkCmdDrawIndirectCount(UNUSED struct vn_dispatch_context *dispatch,
+                                     struct vn_command_vkCmdDrawIndirectCount *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndirectCount, args, args->buffer, args->offset, args->countBuffer,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndirectCount, args, args->buffer, args->offset, args->countBuffer,
+                 args->countBufferOffset, args->maxDrawCount, args->stride);
+ }
+ 
+@@ -577,7 +717,7 @@ vkr_dispatch_vkCmdDrawIndexedIndirectCount(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkCmdDrawIndexedIndirectCount *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndexedIndirectCount, args, args->buffer, args->offset,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndexedIndirectCount, args, args->buffer, args->offset,
+                 args->countBuffer, args->countBufferOffset, args->maxDrawCount,
+                 args->stride);
+ }
+@@ -639,7 +779,7 @@ vkr_dispatch_vkCmdDrawIndirectByteCountEXT(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkCmdDrawIndirectByteCountEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawIndirectByteCountEXT, args, args->instanceCount,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawIndirectByteCountEXT, args, args->instanceCount,
+                 args->firstInstance, args->counterBuffer, args->counterBufferOffset,
+                 args->counterOffset, args->vertexStride);
+ }
+@@ -648,16 +788,26 @@ static void
+ vkr_dispatch_vkCmdBindVertexBuffers2(UNUSED struct vn_dispatch_context *dispatch,
+                                      struct vn_command_vkCmdBindVertexBuffers2 *args)
+ {
+-   VKR_CMD_CALL(CmdBindVertexBuffers2, args, args->firstBinding, args->bindingCount,
+-                args->pBuffers, args->pOffsets, args->pSizes, args->pStrides);
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
++   struct vn_device_proc_table *vk = &cmd->device->proc_table;
++
++   vn_replace_vkCmdBindVertexBuffers2_args_handle(args);
++   vkr_stand_in_null_vertex_buffers(cmd->device, args->bindingCount, args->pBuffers,
++                                    args->pOffsets, args->pSizes, args->pStrides);
++   vk->CmdBindVertexBuffers2(args->commandBuffer, args->firstBinding, args->bindingCount,
++                             args->pBuffers, args->pOffsets, args->pSizes,
++                             args->pStrides);
+ }
+ 
+ static void
+ vkr_dispatch_vkCmdBindIndexBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCmdBindIndexBuffer2 *args)
+ {
++   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+    VKR_CMD_CALL(CmdBindIndexBuffer2, args, args->buffer, args->offset, args->size,
+                 args->indexType);
++   vkr_track_index_buffer(cmd, args->buffer, args->offset, args->size, true,
++                          args->indexType);
+ }
+ 
+ static void
+@@ -707,6 +857,8 @@ static void
+ vkr_dispatch_vkCmdSetPrimitiveTopology(UNUSED struct vn_dispatch_context *dispatch,
+                                        struct vn_command_vkCmdSetPrimitiveTopology *args)
+ {
++   vkr_command_buffer_from_handle(args->commandBuffer)->fan =
++      args->primitiveTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    VKR_CMD_CALL(CmdSetPrimitiveTopology, args, args->primitiveTopology);
+ }
+ 
+@@ -847,7 +999,7 @@ static void
+ vkr_dispatch_vkCmdDrawMultiEXT(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdDrawMultiEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawMultiEXT, args, args->drawCount, args->pVertexInfo,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawMultiEXT, args, args->drawCount, args->pVertexInfo,
+                 args->instanceCount, args->firstInstance, args->stride);
+ }
+ 
+@@ -855,7 +1007,7 @@ static void
+ vkr_dispatch_vkCmdDrawMultiIndexedEXT(UNUSED struct vn_dispatch_context *dispatch,
+                                       struct vn_command_vkCmdDrawMultiIndexedEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawMultiIndexedEXT, args, args->drawCount, args->pIndexInfo,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawMultiIndexedEXT, args, args->drawCount, args->pIndexInfo,
+                 args->instanceCount, args->firstInstance, args->stride,
+                 args->pVertexOffset);
+ }
+@@ -1174,7 +1326,7 @@ static void
+ vkr_dispatch_vkCmdTraceRaysIndirectKHR(UNUSED struct vn_dispatch_context *dispatch,
+                                        struct vn_command_vkCmdTraceRaysIndirectKHR *args)
+ {
+-   VKR_CMD_CALL(CmdTraceRaysIndirectKHR, args, args->pRaygenShaderBindingTable,
++   VKR_CMD_DRAW(VKR_BIND_POINT_RAY_TRACING, CmdTraceRaysIndirectKHR, args, args->pRaygenShaderBindingTable,
+                 args->pMissShaderBindingTable, args->pHitShaderBindingTable,
+                 args->pCallableShaderBindingTable, args->indirectDeviceAddress);
+ }
+@@ -1183,7 +1335,7 @@ static void
+ vkr_dispatch_vkCmdTraceRaysKHR(UNUSED struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCmdTraceRaysKHR *args)
+ {
+-   VKR_CMD_CALL(CmdTraceRaysKHR, args, args->pRaygenShaderBindingTable,
++   VKR_CMD_DRAW(VKR_BIND_POINT_RAY_TRACING, CmdTraceRaysKHR, args, args->pRaygenShaderBindingTable,
+                 args->pMissShaderBindingTable, args->pHitShaderBindingTable,
+                 args->pCallableShaderBindingTable, args->width, args->height,
+                 args->depth);
+@@ -1193,7 +1345,7 @@ static void
+ vkr_dispatch_vkCmdTraceRaysIndirect2KHR(UNUSED struct vn_dispatch_context *dispatch,
+                                         struct vn_command_vkCmdTraceRaysIndirect2KHR *args)
+ {
+-   VKR_CMD_CALL(CmdTraceRaysIndirect2KHR, args, args->indirectDeviceAddress);
++   VKR_CMD_DRAW(VKR_BIND_POINT_RAY_TRACING, CmdTraceRaysIndirect2KHR, args, args->indirectDeviceAddress);
+ }
+ 
+ static void
+@@ -1223,7 +1375,7 @@ static void
+ vkr_dispatch_vkCmdDrawMeshTasksEXT(UNUSED struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCmdDrawMeshTasksEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawMeshTasksEXT, args, args->groupCountX, args->groupCountY,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawMeshTasksEXT, args, args->groupCountX, args->groupCountY,
+                 args->groupCountZ);
+ }
+ 
+@@ -1232,7 +1384,7 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkCmdDrawMeshTasksIndirectEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawMeshTasksIndirectEXT, args, args->buffer, args->offset,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawMeshTasksIndirectEXT, args, args->buffer, args->offset,
+                 args->drawCount, args->stride);
+ }
+ 
+@@ -1241,7 +1393,7 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT(
+    UNUSED struct vn_dispatch_context *dispatch,
+    struct vn_command_vkCmdDrawMeshTasksIndirectCountEXT *args)
+ {
+-   VKR_CMD_CALL(CmdDrawMeshTasksIndirectCountEXT, args, args->buffer, args->offset,
++   VKR_CMD_DRAW(VKR_BIND_POINT_GRAPHICS, CmdDrawMeshTasksIndirectCountEXT, args, args->buffer, args->offset,
+                 args->countBuffer, args->countBufferOffset, args->maxDrawCount,
+                 args->stride);
+ }
+diff --git a/src/venus/vkr_command_buffer.h b/src/venus/vkr_command_buffer.h
+index 90b6d38..f9e888d 100644
+--- a/src/venus/vkr_command_buffer.h
++++ b/src/venus/vkr_command_buffer.h
+@@ -17,10 +17,33 @@ struct vkr_command_pool {
+ };
+ VKR_DEFINE_OBJECT_CAST(command_pool, VK_OBJECT_TYPE_COMMAND_POOL, VkCommandPool)
+ 
++enum vkr_bind_point {
++   VKR_BIND_POINT_GRAPHICS,
++   VKR_BIND_POINT_COMPUTE,
++   VKR_BIND_POINT_RAY_TRACING,
++   VKR_BIND_POINT_COUNT,
++};
++
+ struct vkr_command_buffer {
+    struct vkr_object base;
+ 
+    struct vkr_device *device;
++
++   /* A placeholder pipeline (vkr_pipeline_is_placeholder) is bound at the bind
++    * point: its draws, dispatches and ray traces are not recorded. Cleared by
++    * vkBeginCommandBuffer and by binding a real pipeline.
++    */
++   bool placeholder_bound[VKR_BIND_POINT_COUNT];
++
++   /* The dynamic topology is a triangle fan, and the guest's index buffer to bind
++    * again after vkr_draw_fan. Cleared by vkBeginCommandBuffer.
++    */
++   bool fan;
++   bool index_has_size;
++   VkBuffer index_buffer;
++   VkDeviceSize index_offset;
++   VkDeviceSize index_size;
++   VkIndexType index_type;
+ };
+ VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
+ 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 6eb2e6e..b6cd6a6 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -72,6 +72,88 @@ vkr_dispatch_debug_log(UNUSED struct vn_dispatch_context *dispatch, const char *
+    vkr_log(msg);
+ }
+ 
++/* The type of the object a vkDestroy* or vkFree* command destroys, or
++ * VK_OBJECT_TYPE_UNKNOWN. The device and the instance are never created
++ * asynchronously and stay strict.
++ */
++static VkObjectType
++vkr_command_destroy_type(VkCommandTypeEXT cmd_type)
++{
++   switch (cmd_type) {
++   case VK_COMMAND_TYPE_vkFreeMemory_EXT:
++      return VK_OBJECT_TYPE_DEVICE_MEMORY;
++   case VK_COMMAND_TYPE_vkDestroyBuffer_EXT:
++      return VK_OBJECT_TYPE_BUFFER;
++   case VK_COMMAND_TYPE_vkDestroyBufferView_EXT:
++      return VK_OBJECT_TYPE_BUFFER_VIEW;
++   case VK_COMMAND_TYPE_vkDestroyImage_EXT:
++      return VK_OBJECT_TYPE_IMAGE;
++   case VK_COMMAND_TYPE_vkDestroyImageView_EXT:
++      return VK_OBJECT_TYPE_IMAGE_VIEW;
++   case VK_COMMAND_TYPE_vkDestroySampler_EXT:
++      return VK_OBJECT_TYPE_SAMPLER;
++   case VK_COMMAND_TYPE_vkDestroySamplerYcbcrConversion_EXT:
++      return VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION;
++   case VK_COMMAND_TYPE_vkDestroyFence_EXT:
++      return VK_OBJECT_TYPE_FENCE;
++   case VK_COMMAND_TYPE_vkDestroySemaphore_EXT:
++      return VK_OBJECT_TYPE_SEMAPHORE;
++   case VK_COMMAND_TYPE_vkDestroyEvent_EXT:
++      return VK_OBJECT_TYPE_EVENT;
++   case VK_COMMAND_TYPE_vkDestroyQueryPool_EXT:
++      return VK_OBJECT_TYPE_QUERY_POOL;
++   case VK_COMMAND_TYPE_vkDestroyShaderModule_EXT:
++      return VK_OBJECT_TYPE_SHADER_MODULE;
++   case VK_COMMAND_TYPE_vkDestroyPipelineCache_EXT:
++      return VK_OBJECT_TYPE_PIPELINE_CACHE;
++   case VK_COMMAND_TYPE_vkDestroyPipelineLayout_EXT:
++      return VK_OBJECT_TYPE_PIPELINE_LAYOUT;
++   case VK_COMMAND_TYPE_vkDestroyPipeline_EXT:
++      return VK_OBJECT_TYPE_PIPELINE;
++   case VK_COMMAND_TYPE_vkDestroyDescriptorSetLayout_EXT:
++      return VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
++   case VK_COMMAND_TYPE_vkDestroyDescriptorPool_EXT:
++      return VK_OBJECT_TYPE_DESCRIPTOR_POOL;
++   case VK_COMMAND_TYPE_vkFreeDescriptorSets_EXT:
++      return VK_OBJECT_TYPE_DESCRIPTOR_SET;
++   case VK_COMMAND_TYPE_vkDestroyDescriptorUpdateTemplate_EXT:
++      return VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE;
++   case VK_COMMAND_TYPE_vkDestroyFramebuffer_EXT:
++      return VK_OBJECT_TYPE_FRAMEBUFFER;
++   case VK_COMMAND_TYPE_vkDestroyRenderPass_EXT:
++      return VK_OBJECT_TYPE_RENDER_PASS;
++   case VK_COMMAND_TYPE_vkDestroyCommandPool_EXT:
++      return VK_OBJECT_TYPE_COMMAND_POOL;
++   case VK_COMMAND_TYPE_vkFreeCommandBuffers_EXT:
++      return VK_OBJECT_TYPE_COMMAND_BUFFER;
++   case VK_COMMAND_TYPE_vkDestroyAccelerationStructureKHR_EXT:
++      return VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
++   default:
++      return VK_OBJECT_TYPE_UNKNOWN;
++   }
++}
++
++void
++vkr_dispatch_command(struct vn_dispatch_context *dispatch)
++{
++   struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
++
++   /* peek at the command type and flags; a short stream fails in vn_dispatch_command */
++   VkCommandTypeEXT cmd_type = (VkCommandTypeEXT)-1;
++   VkCommandFlagsEXT cmd_flags = 0;
++   if ((size_t)(dec->end - dec->cur) >= sizeof(cmd_type) + sizeof(cmd_flags)) {
++      memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
++      memcpy(&cmd_flags, dec->cur + sizeof(cmd_type), sizeof(cmd_flags));
++   }
++   dec->lenient_type = vkr_command_destroy_type(cmd_type);
++   dec->cmd_flags = cmd_flags;
++
++   vn_dispatch_command(dispatch);
++
++   dec->lenient_type = VK_OBJECT_TYPE_UNKNOWN;
++   dec->cmd_flags = 0;
++}
++
+ static void
+ vkr_context_init_dispatch(struct vkr_context *ctx)
+ {
+@@ -173,7 +255,7 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
+    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(&ctx->decoder)) {
+-      vn_dispatch_command(&ctx->dispatch);
++      vkr_dispatch_command(&ctx->dispatch);
+       if (vkr_context_get_fatal(ctx)) {
+          vkr_log("submit_cmd: vn_dispatch_command failed");
+ 
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 092c987..1b3b39c 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -140,6 +140,10 @@ vkr_context_submit_fence(struct vkr_context *ctx,
+ bool
+ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
+ 
++/* dispatch the next command of dispatch->decoder */
++void
++vkr_dispatch_command(struct vn_dispatch_context *dispatch);
++
+ bool
+ vkr_context_create_resource(struct vkr_context *ctx,
+                             uint32_t res_id,
+diff --git a/src/venus/vkr_cs.h b/src/venus/vkr_cs.h
+index 5e7d4b1..3cade45 100644
+--- a/src/venus/vkr_cs.h
++++ b/src/venus/vkr_cs.h
+@@ -80,6 +80,17 @@ struct vkr_cs_decoder {
+ 
+    const uint8_t *cur;
+    const uint8_t *end;
++
++   /* The type of the object a vkDestroy* or vkFree* command destroys, set by
++    * vkr_dispatch_command for that command only. Venus creates most objects
++    * asynchronously, so the guest destroys objects whose creation failed on the
++    * host; an unknown id of this type decodes to no object, which the destroy
++    * dispatchers skip, instead of being fatal.
++    */
++   VkObjectType lenient_type;
++
++   /* the VkCommandFlagsEXT of the command being dispatched, set by vkr_dispatch_command */
++   uint32_t cmd_flags;
+ };
+ 
+ static inline int
+@@ -314,10 +325,14 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
+    obj = likely(entry) ? entry->data : NULL;
+    mtx_unlock(dec->object_mutex);
+    if (unlikely(!obj || obj->type != type)) {
+-      if (obj)
++      if (obj) {
+          vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
+-      else
++      } else if (type == dec->lenient_type) {
++         vkr_log("ignoring the destroy of unknown object %" PRIu64 " of type %d", id, type);
++         return NULL;
++      } else {
+          vkr_log("failed to look up object %" PRIu64 " of type %d", id, type);
++      }
+       vkr_cs_decoder_set_fatal(dec);
+    }
+ 
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index f196d87..e16deaf 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -77,6 +77,72 @@ vkr_device_init_proc_table(struct vkr_device *dev,
+                                   api_version, &ext_table, &dev->proc_table);
+ }
+ 
++static void
++vkr_device_fini_null_buffer(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   vk->DestroyBuffer(dev->base.handle.device, dev->null_buffer, NULL);
++   vk->FreeMemory(dev->base.handle.device, dev->null_memory, NULL);
++}
++
++static VkResult
++vkr_device_init_null_buffer(struct vkr_device *dev)
++{
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   const VkDevice handle = dev->base.handle.device;
++   /* bound with stride 0, so only one attribute's worth is ever read */
++   const VkBufferCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = VKR_FAN_INDEX_OFFSET + 3 * (VKR_FAN_MAX_VERTICES - 2) * sizeof(uint16_t),
++      .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
++   };
++   VkResult ret = vk->CreateBuffer(handle, &info, NULL, &dev->null_buffer);
++   if (ret != VK_SUCCESS)
++      return ret;
++
++   VkMemoryRequirements reqs;
++   vk->GetBufferMemoryRequirements(handle, dev->null_buffer, &reqs);
++   /* the host's own memory types, not the spoofed ones */
++   VkPhysicalDeviceMemoryProperties mem;
++   dev->physical_device->proc_table.GetPhysicalDeviceMemoryProperties(
++      dev->physical_device->base.handle.physical_device, &mem);
++   const VkMemoryPropertyFlags flags =
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++   uint32_t type = 0;
++   while (type < mem.memoryTypeCount &&
++          (!(reqs.memoryTypeBits & (1u << type)) ||
++           (mem.memoryTypes[type].propertyFlags & flags) != flags))
++      type++;
++
++   const VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = reqs.size,
++      .memoryTypeIndex = type,
++   };
++   void *ptr;
++   ret = type < mem.memoryTypeCount
++            ? vk->AllocateMemory(handle, &alloc, NULL, &dev->null_memory)
++            : VK_ERROR_INITIALIZATION_FAILED;
++   if (ret == VK_SUCCESS)
++      ret = vk->BindBufferMemory(handle, dev->null_buffer, dev->null_memory, 0);
++   if (ret == VK_SUCCESS)
++      ret = vk->MapMemory(handle, dev->null_memory, 0, VK_WHOLE_SIZE, 0, &ptr);
++   if (ret == VK_SUCCESS) {
++      memset(ptr, 0, VKR_FAN_INDEX_OFFSET);
++      uint16_t *idx = (uint16_t *)((char *)ptr + VKR_FAN_INDEX_OFFSET);
++      for (uint32_t i = 1; i < VKR_FAN_MAX_VERTICES - 1; i++) {
++         /* Vulkan's order for fans, which keeps the provoking vertex */
++         *idx++ = i;
++         *idx++ = i + 1;
++         *idx++ = 0;
++      }
++      vk->UnmapMemory(handle, dev->null_memory);
++   } else {
++      vkr_device_fini_null_buffer(dev);
++   }
++   return ret;
++}
++
+ static void
+ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+                             struct vn_command_vkCreateDevice *args)
+@@ -153,6 +219,12 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+             has_external_memory_host = true;
+          else if (!strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME))
+             has_queue_family_foreign = true;
++         if (physical_dev->emulate_dma_buf &&
++             (!strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
++              !strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
++              !strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) ||
++              !strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)))
++            continue;
+          exts[ext_count++] = name;
+       }
+ 
+@@ -185,6 +257,12 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   VkPhysicalDeviceRobustness2FeaturesEXT *rb2 =
++      vkr_find_struct(args->pCreateInfo,
++                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT);
++   if (rb2 && physical_dev->emulate_null_descriptor)
++      rb2->nullDescriptor = false;
++
+    vn_replace_vkCreateDevice_args_handle(args);
+    args->ret = vk->CreateDevice(args->physicalDevice, args->pCreateInfo, NULL,
+                                 &dev->base.handle.device);
+@@ -214,10 +292,20 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+ 
+    free(exts);
+ 
++   if (physical_dev->emulate_null_descriptor) {
++      args->ret = vkr_device_init_null_buffer(dev);
++      if (args->ret != VK_SUCCESS) {
++         dev->proc_table.DestroyDevice(dev->base.handle.device, NULL);
++         free(dev);
++         return;
++      }
++   }
++
+    args->ret = vkr_device_create_queues(ctx, dev, args->pCreateInfo->queueCreateInfoCount,
+                                         args->pCreateInfo->pQueueCreateInfos);
+    if (args->ret != VK_SUCCESS) {
+       struct vn_device_proc_table *vk = &dev->proc_table;
++      vkr_device_fini_null_buffer(dev);
+       vk->DestroyDevice(dev->base.handle.device, NULL);
+       free(dev);
+       return;
+@@ -376,8 +464,10 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+ 
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+-   if (destroy_vk || ctx->on_worker_thread)
++   if (destroy_vk || ctx->on_worker_thread) {
++      vkr_device_fini_null_buffer(dev);
+       vk->DestroyDevice(device, NULL);
++   }
+ 
+    list_del(&dev->base.track_head);
+ 
+diff --git a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+index cac0a21..bcce932 100644
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -12,6 +12,9 @@
+ 
+ #include "vkr_context.h"
+ 
++#define VKR_FAN_INDEX_OFFSET 4096
++#define VKR_FAN_MAX_VERTICES 16384
++
+ struct vkr_device {
+    struct vkr_object base;
+ 
+@@ -27,6 +30,12 @@ struct vkr_device {
+    mtx_t object_mutex;
+    struct list_head objects;
+ 
++   /* With emulate_null_descriptor: zeros, bound in place of null vertex buffers,
++    * then the 16-bit indices that draw a triangle fan as a list.
++    */
++   VkBuffer null_buffer;
++   VkDeviceMemory null_memory;
++
+    /* set when EXT_external_memory_host is supported */
+    PFN_vkGetMemoryHostPointerPropertiesEXT GetMemoryHostPointerPropertiesEXT;
+ 
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 162255e..4749980 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -5,6 +5,7 @@
+ 
+ #include "vkr_device_memory.h"
+ 
++#include <inttypes.h>
+ #include <math.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -76,6 +77,30 @@ vkr_select_mem_type_index(const struct vkr_physical_device *physical_dev,
+    return (uint32_t)(ffs(mem_type_bits) - 1);
+ }
+ 
++/* The guest may pick a type that isn't host visible for a resource import, which
++ * MoltenVK refuses for host pointers. Move to a type the pointer allows.
++ */
++static bool
++vkr_select_host_ptr_mem_type_index(struct vkr_device *dev,
++                                   void *ptr,
++                                   VkMemoryAllocateInfo *alloc_info)
++{
++   VkMemoryHostPointerPropertiesEXT props = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++   };
++   if (dev->GetMemoryHostPointerPropertiesEXT(
++          dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++          ptr, &props) != VK_SUCCESS ||
++       !props.memoryTypeBits)
++      return false;
++
++   vkr_physical_device_mem_type_spoof(dev->physical_device, &props.memoryTypeBits);
++   alloc_info->memoryTypeIndex = vkr_select_mem_type_index(
++      dev->physical_device, props.memoryTypeBits, alloc_info->memoryTypeIndex,
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++   return true;
++}
++
+ static inline VkResult
+ vkr_select_dma_buf_mem_type_index(struct vkr_device *dev,
+                                   int dmabuf_fd,
+@@ -492,7 +517,10 @@ vkr_fix_import_info(struct vkr_context *ctx,
+       const VkDeviceSize alignment =
+          physical_dev->host_ptr_props.minImportedHostPointerAlignment;
+       struct vkr_shm *shm = vkr_shm_create(res->u.fd, res->size, alignment);
+-      if (!shm || alloc_info->allocationSize > shm->size) {
++      if (!shm || alloc_info->allocationSize > shm->size ||
++          !vkr_select_host_ptr_mem_type_index(dev, shm->ptr, alloc_info)) {
++         vkr_log("failed to import resource %u: size %zu, wanted %" PRIu64, res_info->resourceId,
++                 (size_t)res->size, (uint64_t)alloc_info->allocationSize);
+          vkr_shm_destroy(shm);
+          return false;
+       }
+@@ -710,6 +738,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      vkr_log("vkAllocateMemory failed: %d (import %d, type %u, size %" PRIu64 ")", args->ret,
++              is_import, alloc_info->memoryTypeIndex, (uint64_t)alloc_info->allocationSize);
+       if (blob_info.fd.fd >= 0)
+          close(blob_info.fd.fd);
+       if (blob_info.gbm_bo)
+diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
+index e1dee8e..3229209 100644
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -8,6 +8,67 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++/* Make a guest dma-buf image a plain linear one. */
++static VkResult
++vkr_image_emulate_modifier(struct vkr_device *dev, VkImageCreateInfo *info)
++{
++   if (!dev->physical_device->emulate_dma_buf)
++      return VK_SUCCESS;
++
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *one = vkr_find_struct(
++      info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   const VkImageDrmFormatModifierListCreateInfoEXT *list = vkr_find_struct(
++      info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++
++   vkr_unlink_struct(info, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++   if (info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return VK_SUCCESS;
++
++   bool linear = one && one->drmFormatModifier == 0 &&
++                 one->drmFormatModifierPlaneCount == 1 && one->pPlaneLayouts;
++   for (uint32_t i = 0; !one && list && i < list->drmFormatModifierCount; i++)
++      linear |= list->pDrmFormatModifiers[i] == 0;
++   if (!linear)
++      return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++
++   info->tiling = VK_IMAGE_TILING_LINEAR;
++   vkr_unlink_struct(
++      info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   vkr_unlink_struct(info,
++                     VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   if (!one)
++      return VK_SUCCESS;
++
++   /* The host picks the pitch itself: refuse a buffer laid out in another way. */
++   struct vn_device_proc_table *vk = &dev->proc_table;
++   const VkDevice handle = dev->base.handle.device;
++   VkImage probe;
++   const VkResult ret = vk->CreateImage(handle, info, NULL, &probe);
++   if (ret != VK_SUCCESS)
++      return ret;
++   const VkImageSubresource color = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT };
++   VkSubresourceLayout layout;
++   vk->GetImageSubresourceLayout(handle, probe, &color, &layout);
++   vk->DestroyImage(handle, probe, NULL);
++   if (one->pPlaneLayouts[0].offset == 0 &&
++       one->pPlaneLayouts[0].rowPitch == layout.rowPitch)
++      return VK_SUCCESS;
++
++   vkr_log("dma-buf image %ux%u format %d: offset %" PRIu64 " pitch %" PRIu64
++           ", the host needs pitch %" PRIu64,
++           info->extent.width, info->extent.height, info->format,
++           one->pPlaneLayouts[0].offset, one->pPlaneLayouts[0].rowPitch, layout.rowPitch);
++   return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++}
++
++static void
++vkr_image_emulate_plane_aspect(struct vkr_device *dev, VkImageSubresource *sub)
++{
++   if (dev->physical_device->emulate_dma_buf &&
++       sub->aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      sub->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -31,6 +92,11 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+     * situation because the app does not consider the memory external.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   args->ret = vkr_image_emulate_modifier(dev, (void *)args->pCreateInfo);
++   if (args->ret != VK_SUCCESS)
++      return;
++
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -129,6 +195,7 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   vkr_image_emulate_plane_aspect(dev, (void *)args->pSubresource);
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                  args->pLayout);
+@@ -142,6 +209,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   vkr_image_emulate_plane_aspect(
++      dev, (VkImageSubresource *)&args->pSubresource->imageSubresource);
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
+    vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+                                   args->pLayout);
+@@ -155,6 +224,11 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_image_emulate_modifier(dev, (void *)args->pInfo->pCreateInfo) != VK_SUCCESS)
++      return;
++
++   vkr_image_emulate_plane_aspect(
++      dev, (VkImageSubresource *)&args->pInfo->pSubresource->imageSubresource);
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+ }
+@@ -167,6 +241,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_dma_buf) {
++      args->pProperties->drmFormatModifier = 0;
++      args->ret = VK_SUCCESS;
++      return;
++   }
++
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
+@@ -224,6 +304,9 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_image_emulate_modifier(dev, (void *)args->pInfo->pCreateInfo) != VK_SUCCESS)
++      return;
++
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
+@@ -240,6 +323,9 @@ vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_image_emulate_modifier(dev, (void *)args->pInfo->pCreateInfo) != VK_SUCCESS)
++      return;
++
+    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
+                                               args->pSparseMemoryRequirementCount,
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7a2ab7e..bd2295b 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -508,16 +508,43 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+     */
+    if (physical_dev->EXT_external_memory_host && !physical_dev->KHR_external_memory_fd &&
+        !physical_dev->EXT_external_memory_dma_buf) {
++      static const char *const names[] = {
++         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++         VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++      };
+       VkExtensionProperties *new_exts =
+-         realloc(exts, sizeof(*exts) * (advertised_count + 1));
++         realloc(exts, sizeof(*exts) * (advertised_count + ARRAY_SIZE(names)));
+       if (new_exts) {
+          exts = new_exts;
+-         strcpy(new_exts[advertised_count].extensionName,
+-                VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+-         new_exts[advertised_count].specVersion = 0;
+-         advertised_count++;
++         for (uint32_t i = 0; i < ARRAY_SIZE(names); i++) {
++            VkExtensionProperties *ext = &exts[advertised_count++];
++            strcpy(ext->extensionName, names[i]);
++            ext->specVersion = vkr_extension_get_spec_version(names[i]);
++         }
++         physical_dev->emulate_dma_buf = true;
++
++         /* MoltenVK has no memory type for a depth image with host transfer usage,
++          * and every other such image loses private memory. Zink looks at the
++          * extension only, not at the feature.
++          */
++         for (uint32_t i = 0; i < advertised_count; i++) {
++            if (!strcmp(exts[i].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME))
++               exts[i--] = exts[--advertised_count];
++         }
++
++         VkPhysicalDeviceRobustness2FeaturesEXT rb2 = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
++         };
++         VkPhysicalDeviceFeatures2 features = {
++            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++            .pNext = &rb2,
++         };
++         vk->GetPhysicalDeviceFeatures2(handle, &features);
++         physical_dev->emulate_null_descriptor = !rb2.nullDescriptor;
+       } else {
+-         vkr_log("failed to inject VK_KHR_external_memory_fd");
++         vkr_log("failed to inject the dma-buf extensions");
+       }
+    }
+ 
+@@ -803,6 +830,13 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
+    *args->pMemoryProperties = physical_dev->memory_properties;
+ }
+ 
++static const VkExternalMemoryProperties vkr_emulated_dma_buf_props = {
++   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++   .exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++};
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceFormatProperties(
+    UNUSED struct vn_dispatch_context *dispatch,
+@@ -858,6 +892,23 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures2(
+ 
+    vn_replace_vkGetPhysicalDeviceFeatures2_args_handle(args);
+    vk->GetPhysicalDeviceFeatures2(args->physicalDevice, args->pFeatures);
++
++   VkPhysicalDeviceRobustness2FeaturesEXT *rb2 = vkr_find_struct(
++      args->pFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT);
++   if (rb2 && physical_dev->emulate_null_descriptor)
++      rb2->nullDescriptor = true;
++
++   /* goes with the extensions hidden in vkr_physical_device_init_extensions */
++   if (physical_dev->emulate_dma_buf) {
++      VkPhysicalDeviceVulkan14Features *vk14 = vkr_find_struct(
++         args->pFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES);
++      if (vk14)
++         vk14->hostImageCopy = false;
++      VkPhysicalDeviceHostImageCopyFeatures *hic = vkr_find_struct(
++         args->pFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES);
++      if (hic)
++         hic->hostImageCopy = false;
++   }
+ }
+ 
+ static void
+@@ -921,6 +972,43 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++
++   if (!physical_dev->emulate_dma_buf)
++      return;
++
++   /* only DRM_FORMAT_MOD_LINEAR, and no planar formats */
++   const VkFormatFeatureFlags features =
++      args->format >= VK_FORMAT_G8B8G8R8_422_UNORM &&
++            args->format <= VK_FORMAT_G16_B16R16_2PLANE_444_UNORM
++         ? 0
++         : args->pFormatProperties->formatProperties.linearTilingFeatures;
++   VkDrmFormatModifierPropertiesListEXT *list = vkr_find_struct(
++      args->pFormatProperties, VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++   if (list) {
++      if (!list->pDrmFormatModifierProperties) {
++         list->drmFormatModifierCount = !!features;
++      } else if (list->drmFormatModifierCount) {
++         list->drmFormatModifierCount = !!features;
++         list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
++            .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = features,
++         };
++      }
++   }
++   VkDrmFormatModifierPropertiesList2EXT *list2 =
++      vkr_find_struct(args->pFormatProperties,
++                      VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++   if (list2) {
++      if (!list2->pDrmFormatModifierProperties) {
++         list2->drmFormatModifierCount = !!features;
++      } else if (list2->drmFormatModifierCount) {
++         list2->drmFormatModifierCount = !!features;
++         list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
++            .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = features,
++         };
++      }
++   }
+ }
+ 
+ static void
+@@ -932,9 +1020,44 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   bool external = false;
++   if (physical_dev->emulate_dma_buf) {
++      VkPhysicalDeviceImageFormatInfo2 *info = (void *)args->pImageFormatInfo;
++      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod = vkr_find_struct(
++         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      const VkPhysicalDeviceExternalImageFormatInfo *ext = vkr_find_struct(
++         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++      external = ext && ext->handleType;
++
++      if (info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++         if (!mod || mod->drmFormatModifier != 0) {
++            args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++            return;
++         }
++         info->tiling = VK_IMAGE_TILING_LINEAR;
++      }
++      /* an optimal image does not live in the shm */
++      if (external &&
++          (ext->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
++           info->tiling != VK_IMAGE_TILING_LINEAR)) {
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++      vkr_unlink_struct(
++         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      vkr_unlink_struct(info,
++                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++   }
++
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++
++   VkExternalImageFormatProperties *ext_props =
++      vkr_find_struct(args->pImageFormatProperties,
++                      VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++   if (external && ext_props && args->ret == VK_SUCCESS)
++      ext_props->externalMemoryProperties = vkr_emulated_dma_buf_props;
+ }
+ 
+ static void
+@@ -960,6 +1083,14 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   if (physical_dev->emulate_dma_buf) {
++      const bool dma_buf = args->pExternalBufferInfo->handleType ==
++                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      args->pExternalBufferProperties->externalMemoryProperties =
++         dma_buf ? vkr_emulated_dma_buf_props : (VkExternalMemoryProperties){ 0 };
++      return;
++   }
++
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 6b7330f..4d57ba9 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -33,6 +33,13 @@ struct vkr_physical_device {
+    bool ANDROID_external_memory_android_hardware_buffer;
+    bool EXT_queue_family_foreign;
+ 
++   /* no fd based sharing on the host: guest dma-bufs are shm imported as host memory,
++    * and images in them are linear
++    */
++   bool emulate_dma_buf;
++   /* the host takes null descriptors without saying so (MoltenVK) */
++   bool emulate_null_descriptor;
++
+    VkPhysicalDeviceMemoryProperties memory_properties;
+    bool mem_type_spoof;
+    VkPhysicalDeviceIDProperties id_properties;
+@@ -65,4 +72,12 @@ vkr_physical_device_mem_type_spoof(const struct vkr_physical_device *physical_de
+       *mem_type_bits = (*mem_type_bits << 1) | (*mem_type_bits & 1u);
+ }
+ 
++static inline void
++vkr_unlink_struct(void *s, VkStructureType type)
++{
++   void *prev;
++   while ((prev = vkr_find_prev_struct(s, type)))
++      vkr_pnext_set_next(prev, vkr_pnext_get_next(vkr_pnext_get_next(prev)));
++}
++
+ #endif /* VKR_PHYSICAL_DEVICE_H */
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index 76709b9..d49cba7 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -5,7 +5,9 @@
+ 
+ #include "vkr_pipeline.h"
+ 
++#include "vkr_physical_device.h"
+ #include "vkr_pipeline_gen.h"
++#include "vkr_spirv.h"
+ 
+ static void
+ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+@@ -41,7 +43,15 @@ vkr_dispatch_vkCreateShaderModule(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
++   VkShaderModuleCreateInfo *info = (VkShaderModuleCreateInfo *)args->pCreateInfo;
++   size_t count;
++   uint32_t *code = vkr_spirv_for_metal(info->pCode, info->codeSize / 4, &count);
++   if (code) {
++      info->pCode = code;
++      info->codeSize = count * 4;
++   }
+    vkr_shader_module_create_and_add(dispatch->data, args);
++   free(code);
+ }
+ 
+ static void
+@@ -69,6 +79,19 @@ static void
+ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+                                    struct vn_command_vkCreatePipelineCache *args)
+ {
++   const VkDevice device = args->device;
++   if (vkr_pipeline_cache_create_and_add(dispatch->data, args) ||
++       !args->pCreateInfo->initialDataSize)
++      return;
++
++   /* Data that can't be used is to be ignored, but MoltenVK fails if one of the
++    * shaders in it does not compile. The guest does not wait for the reply, and
++    * using a cache that is not there would kill its whole context.
++    */
++   VkPipelineCacheCreateInfo *info = (VkPipelineCacheCreateInfo *)args->pCreateInfo;
++   info->initialDataSize = 0;
++   info->pInitialData = NULL;
++   args->device = device;
+    vkr_pipeline_cache_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -105,6 +128,138 @@ vkr_dispatch_vkMergePipelineCaches(UNUSED struct vn_dispatch_context *dispatch,
+                                        args->pSrcCaches);
+ }
+ 
++/* Whether the guest waits for the reply of the pipeline creation being
++ * dispatched. Otherwise the Venus driver creates pipelines asynchronously: the
++ * guest uses the handles before the host has created anything and never learns
++ * about a failure.
++ */
++static bool
++vkr_pipeline_guest_waits(struct vn_dispatch_context *dispatch)
++{
++   const struct vkr_cs_decoder *dec = (const struct vkr_cs_decoder *)dispatch->decoder;
++   return dec->cmd_flags & VK_COMMAND_GENERATE_REPLY_BIT_EXT;
++}
++
++static bool
++vkr_pipeline_libraries_use_placeholder(const VkPipelineLibraryCreateInfoKHR *libs)
++{
++   for (uint32_t i = 0; libs && i < libs->libraryCount; i++) {
++      if (vkr_pipeline_is_placeholder(libs->pLibraries[i]))
++         return true;
++   }
++   return false;
++}
++
++/* Whether a pipeline creation refers to a placeholder as its base pipeline or
++ * as a pipeline library. The driver must not see the placeholder's
++ * VK_NULL_HANDLE there, so such a creation fails without reaching the driver.
++ */
++static bool
++vkr_graphics_pipelines_use_placeholder(const struct vn_command_vkCreateGraphicsPipelines *args)
++{
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
++      if (vkr_pipeline_is_placeholder(info->basePipelineHandle) ||
++          vkr_pipeline_libraries_use_placeholder(vkr_find_struct(
++             info->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR)))
++         return true;
++   }
++   return false;
++}
++
++static bool
++vkr_compute_pipelines_use_placeholder(const struct vn_command_vkCreateComputePipelines *args)
++{
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      if (vkr_pipeline_is_placeholder(args->pCreateInfos[i].basePipelineHandle))
++         return true;
++   }
++   return false;
++}
++
++static bool
++vkr_ray_tracing_pipelines_use_placeholder(
++   const struct vn_command_vkCreateRayTracingPipelinesKHR *args)
++{
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      const VkRayTracingPipelineCreateInfoKHR *info = &args->pCreateInfos[i];
++      if (vkr_pipeline_is_placeholder(info->basePipelineHandle) ||
++          vkr_pipeline_libraries_use_placeholder(info->pLibraryInfo))
++         return true;
++   }
++   return false;
++}
++
++/* Steal the vkr_pipelines from an object_array and add them to the device,
++ * keeping the ones the driver created even if the creation as a whole failed.
++ *
++ * A pipeline the driver failed to create is still added, as a placeholder with
++ * a VK_NULL_HANDLE driver handle, unless the guest waits for the reply, which
++ * reports the failure with VK_NULL_HANDLE: an asynchronously created pipeline
++ * is already in use in the guest, and a lookup failure on its id would kill the
++ * whole context. Binding the placeholder is not passed to the driver and the
++ * draws at its bind point are dropped (vkr_command_buffer.c), and destroying it
++ * only removes the object.
++ */
++static void
++vkr_pipeline_add_placeholders(struct vkr_context *ctx,
++                              struct vkr_device *dev,
++                              struct object_array *arr,
++                              VkPipeline *args_pipelines,
++                              bool guest_waits)
++{
++   for (uint32_t i = 0; i < arr->count; i++) {
++      struct vkr_pipeline *obj = arr->objects[i];
++
++      obj->base.handle.pipeline = ((VkPipeline *)arr->handle_storage)[i];
++      if (obj->base.handle.pipeline == VK_NULL_HANDLE) {
++         args_pipelines[i] = VK_NULL_HANDLE;
++         if (guest_waits) {
++            free(obj);
++            arr->objects[i] = NULL;
++            continue;
++         }
++         vkr_log("pipeline %" PRIu64 " creation failed on the host; draws using it "
++                 "will be dropped",
++                 obj->base.id);
++      }
++
++      vkr_device_add_object(ctx, dev, &obj->base);
++   }
++
++   arr->objects_stolen = true;
++   object_array_fini(arr);
++}
++
++/* The generated vkr_*_pipeline_create_array drops every vkr_pipeline when the
++ * creation as a whole fails, although the driver still creates the pipelines
++ * it can, and vkr_pipeline_add_array drops the failed ones. The dispatchers
++ * below add each pipeline with vkr_pipeline_add_placeholders instead. The
++ * driver must report a failed pipeline as VK_NULL_HANDLE; the handles are
++ * cleared first in case it does not.
++ */
++/* MoltenVK takes every draw for a fan if the pipeline was created as one, even when
++ * the topology is dynamic and the draw is a list. Vulkan ignores all but the class of
++ * the topology here, so name the list. vkr_draw_fan handles the real fans.
++ */
++static void
++vkr_graphics_pipelines_hide_dynamic_fans(struct vn_command_vkCreateGraphicsPipelines *args)
++{
++   for (uint32_t i = 0; i < args->createInfoCount; i++) {
++      const VkGraphicsPipelineCreateInfo *info = &args->pCreateInfos[i];
++      const VkPipelineDynamicStateCreateInfo *dyn = info->pDynamicState;
++      if (!dyn || !info->pInputAssemblyState ||
++          info->pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)
++         continue;
++
++      for (uint32_t j = 0; j < dyn->dynamicStateCount; j++) {
++         if (dyn->pDynamicStates[j] == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
++            ((VkPipelineInputAssemblyStateCreateInfo *)info->pInputAssemblyState)->topology =
++               VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++      }
++   }
++}
++
+ static void
+ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+                                        struct vn_command_vkCreateGraphicsPipelines *args)
+@@ -114,10 +269,22 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   if (vkr_graphics_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS)
+       return;
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   if (dev->physical_device->emulate_null_descriptor)
++      vkr_graphics_pipelines_hide_dynamic_fans(args);
++
++   memset(arr.handle_storage, 0, sizeof(VkPipeline) * arr.count);
++   if (vkr_graphics_pipelines_use_placeholder(args)) {
++      vkr_log("vkCreateGraphicsPipelines refers to a pipeline whose creation failed");
++      args->ret = VK_ERROR_UNKNOWN;
++   } else {
++      vkr_graphics_pipeline_create_driver_handles(ctx, args, &arr);
++   }
++
++   vkr_pipeline_add_placeholders(ctx, dev, &arr, args->pPipelines,
++                                 vkr_pipeline_guest_waits(dispatch));
+ }
+ 
+ static void
+@@ -129,16 +296,32 @@ vkr_dispatch_vkCreateComputePipelines(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_compute_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   if (vkr_compute_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS)
+       return;
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   memset(arr.handle_storage, 0, sizeof(VkPipeline) * arr.count);
++   if (vkr_compute_pipelines_use_placeholder(args)) {
++      vkr_log("vkCreateComputePipelines refers to a pipeline whose creation failed");
++      args->ret = VK_ERROR_UNKNOWN;
++   } else {
++      vkr_compute_pipeline_create_driver_handles(ctx, args, &arr);
++   }
++
++   vkr_pipeline_add_placeholders(ctx, dev, &arr, args->pPipelines,
++                                 vkr_pipeline_guest_waits(dispatch));
+ }
+ 
+ static void
+ vkr_dispatch_vkDestroyPipeline(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkDestroyPipeline *args)
+ {
++   /* the driver has nothing to destroy for a placeholder */
++   if (vkr_pipeline_is_placeholder(args->pipeline)) {
++      vkr_device_remove_object(dispatch->data, vkr_device_from_handle(args->device),
++                               &((struct vkr_pipeline *)(uintptr_t)args->pipeline)->base);
++      return;
++   }
++
+    vkr_pipeline_destroy_and_remove(dispatch->data, args);
+ }
+ 
+@@ -152,10 +335,19 @@ vkr_dispatch_vkCreateRayTracingPipelinesKHR(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct object_array arr;
+ 
+-   if (vkr_ray_tracing_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
++   if (vkr_ray_tracing_pipeline_init_array(ctx, args, &arr) != VK_SUCCESS)
+       return;
+ 
+-   vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
++   memset(arr.handle_storage, 0, sizeof(VkPipeline) * arr.count);
++   if (vkr_ray_tracing_pipelines_use_placeholder(args)) {
++      vkr_log("vkCreateRayTracingPipelinesKHR refers to a pipeline whose creation failed");
++      args->ret = VK_ERROR_UNKNOWN;
++   } else {
++      vkr_ray_tracing_pipeline_create_driver_handles(ctx, args, &arr);
++   }
++
++   vkr_pipeline_add_placeholders(ctx, dev, &arr, args->pPipelines,
++                                 vkr_pipeline_guest_waits(dispatch));
+ }
+ 
+ static void
+@@ -166,6 +358,11 @@ vkr_dispatch_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_pipeline_is_placeholder(args->pipeline)) {
++      args->ret = VK_ERROR_UNKNOWN;
++      return;
++   }
++
+    vn_replace_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR_args_handle(args);
+    args->ret = vk->GetRayTracingCaptureReplayShaderGroupHandlesKHR(
+       args->device, args->pipeline, args->firstGroup, args->groupCount, args->dataSize,
+@@ -180,6 +377,11 @@ vkr_dispatch_vkGetRayTracingShaderGroupHandlesKHR(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_pipeline_is_placeholder(args->pipeline)) {
++      args->ret = VK_ERROR_UNKNOWN;
++      return;
++   }
++
+    vn_replace_vkGetRayTracingShaderGroupHandlesKHR_args_handle(args);
+    args->ret = vk->GetRayTracingShaderGroupHandlesKHR(args->device, args->pipeline,
+                                                       args->firstGroup, args->groupCount,
+@@ -194,6 +396,11 @@ vkr_dispatch_vkGetRayTracingShaderGroupStackSizeKHR(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (vkr_pipeline_is_placeholder(args->pipeline)) {
++      args->ret = 0;
++      return;
++   }
++
+    vn_replace_vkGetRayTracingShaderGroupStackSizeKHR_args_handle(args);
+    args->ret = vk->GetRayTracingShaderGroupStackSizeKHR(args->device, args->pipeline,
+                                                         args->group, args->groupShader);
+diff --git a/src/venus/vkr_pipeline.h b/src/venus/vkr_pipeline.h
+index a356ebf..54f20b0 100644
+--- a/src/venus/vkr_pipeline.h
++++ b/src/venus/vkr_pipeline.h
+@@ -28,6 +28,17 @@ struct vkr_pipeline {
+ };
+ VKR_DEFINE_OBJECT_CAST(pipeline, VK_OBJECT_TYPE_PIPELINE, VkPipeline)
+ 
++/* A pipeline the driver failed to create: the object exists for the guest, its
++ * driver handle is VK_NULL_HANDLE (see vkr_pipeline_add_placeholders).
++ */
++static inline bool
++vkr_pipeline_is_placeholder(VkPipeline pipeline)
++{
++   /* not vkr_pipeline_from_handle: it asserts the driver handle a placeholder lacks */
++   const struct vkr_pipeline *obj = (const struct vkr_pipeline *)(uintptr_t)pipeline;
++   return obj && obj->base.handle.pipeline == VK_NULL_HANDLE;
++}
++
+ void
+ vkr_context_init_shader_module_dispatch(struct vkr_context *ctx);
+ 
+diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
+index a3fce79..d24d8f9 100644
+--- a/src/venus/vkr_ring.c
++++ b/src/venus/vkr_ring.c
+@@ -231,7 +231,7 @@ vkr_ring_submit_cmd(struct vkr_ring *ring,
+    vkr_cs_decoder_set_buffer_stream(dec, buffer, size);
+ 
+    while (vkr_cs_decoder_has_command(dec)) {
+-      vn_dispatch_command(&ring->dispatch);
++      vkr_dispatch_command(&ring->dispatch);
+       if (vkr_cs_decoder_get_fatal(dec)) {
+          vkr_log("ring_submit_cmd: vn_dispatch_command failed");
+ 
+diff --git a/src/venus/vkr_spirv.c b/src/venus/vkr_spirv.c
+new file mode 100644
+index 0000000..9bd06ac
+--- /dev/null
++++ b/src/venus/vkr_spirv.c
+@@ -0,0 +1,155 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vkr_spirv.h"
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++   OP_NAME = 5,
++   OP_MEMBER_NAME = 6,
++   OP_TYPE_INT = 21,
++   OP_TYPE_VECTOR = 23,
++   OP_FUNCTION = 54,
++   OP_BITCAST = 124,
++   OP_IADD = 128,
++   OP_ISUB = 130,
++   OP_IMUL = 132,
++};
++
++#define HEADER_WORDS 5
++/* the most ids a module may have by the SPIR-V specification's universal limits */
++#define MAX_BOUND 0x3fffff
++#define WORD(len, op) ((uint32_t)(len) << 16 | (op))
++
++/* an integer scalar (size 1) or vector type of 32 or 64 bits; size 0 is any other id */
++struct int_type {
++   uint8_t size;
++   bool is_64;
++   bool is_signed;
++};
++
++static const struct int_type *
++wrapping_op_type(const uint32_t *inst, const struct int_type *types, uint32_t bound)
++{
++   const uint32_t op = inst[0] & 0xffff;
++   if ((op != OP_IADD && op != OP_ISUB && op != OP_IMUL) || inst[0] >> 16 != 5 ||
++       inst[1] >= bound)
++      return NULL;
++   const struct int_type *type = &types[inst[1]];
++   return type->size && type->is_signed ? type : NULL;
++}
++
++uint32_t *
++vkr_spirv_for_metal(const uint32_t *code, size_t count, size_t *out_count)
++{
++   if (count < HEADER_WORDS || code[0] != 0x07230203 || code[3] > MAX_BOUND)
++      return NULL;
++
++   const uint32_t bound = code[3];
++   struct int_type *types = calloc((size_t)bound + 1, sizeof(*types));
++   if (!types)
++      return NULL;
++
++   /* the unsigned types by is_64 and size, and whether an operation needs them */
++   uint32_t unsigned_ids[2][5] = { 0 };
++   bool needed[2][5] = { 0 };
++   size_t wrapping = 0;
++
++   for (size_t i = HEADER_WORDS, len; i < count; i += len) {
++      const uint32_t *inst = &code[i];
++      const uint32_t op = inst[0] & 0xffff;
++      len = inst[0] >> 16;
++      if (!len || len > count - i) {
++         free(types);
++         return NULL;
++      }
++
++      struct int_type type = { 0 };
++      if (op == OP_TYPE_INT && len == 4 && (inst[2] == 32 || inst[2] == 64)) {
++         type = (struct int_type){ 1, inst[2] == 64, inst[3] != 0 };
++      } else if (op == OP_TYPE_VECTOR && len == 4 && inst[2] < bound && inst[3] >= 2 &&
++                 inst[3] <= 4 && types[inst[2]].size == 1) {
++         type = types[inst[2]];
++         type.size = inst[3];
++      }
++      if (type.size && inst[1] < bound) {
++         types[inst[1]] = type;
++         if (!type.is_signed)
++            unsigned_ids[type.is_64][type.size] = inst[1];
++      }
++   }
++
++   /* only now that the types are final: the module may be hostile, and the size of the
++    * copy depends on this count being the same as the copy's
++    */
++   for (size_t i = HEADER_WORDS; i < count; i += code[i] >> 16) {
++      const struct int_type *result = wrapping_op_type(&code[i], types, bound);
++      if (result) {
++         needed[result->is_64][result->size] = true;
++         needed[result->is_64][1] = true;
++         wrapping++;
++      }
++   }
++
++   /* an operation takes 12 words more, and there are up to 8 types of 4 words */
++   uint32_t *out = malloc((count + wrapping * 12 + 8 * 4) * sizeof(*out));
++   if (!out) {
++      free(types);
++      return NULL;
++   }
++   memcpy(out, code, HEADER_WORDS * sizeof(*out));
++
++   uint32_t next_id = bound;
++   size_t n = HEADER_WORDS;
++   bool in_functions = false;
++   for (size_t i = HEADER_WORDS, len; i < count; i += len) {
++      const uint32_t *inst = &code[i];
++      const uint32_t op = inst[0] & 0xffff;
++      len = inst[0] >> 16;
++
++      if (op == OP_NAME || op == OP_MEMBER_NAME)
++         continue;
++
++      if (op == OP_FUNCTION && !in_functions) {
++         in_functions = true;
++         for (int is_64 = 0; is_64 < 2; is_64++) {
++            for (uint32_t size = 1; size <= 4; size++) {
++               if (!needed[is_64][size] || unsigned_ids[is_64][size])
++                  continue;
++               const uint32_t id = unsigned_ids[is_64][size] = next_id++;
++               const uint32_t scalar[] = { WORD(4, OP_TYPE_INT), id, is_64 ? 64 : 32, 0 };
++               const uint32_t vector[] = { WORD(4, OP_TYPE_VECTOR), id,
++                                           unsigned_ids[is_64][1], size };
++               memcpy(&out[n], size == 1 ? scalar : vector, sizeof(scalar));
++               n += 4;
++            }
++         }
++      }
++
++      const struct int_type *type = wrapping_op_type(inst, types, bound);
++      if (type && in_functions) {
++         const uint32_t uint = unsigned_ids[type->is_64][type->size];
++         const uint32_t a = next_id++, b = next_id++, result = next_id++;
++         const uint32_t insts[] = {
++            WORD(4, OP_BITCAST), uint,    a,       inst[3],
++            WORD(4, OP_BITCAST), uint,    b,       inst[4],
++            inst[0],             uint,    result,  a,       b,
++            WORD(4, OP_BITCAST), inst[1], inst[2], result,
++         };
++         memcpy(&out[n], insts, sizeof(insts));
++         n += 17;
++      } else {
++         memcpy(&out[n], inst, len * sizeof(*out));
++         n += len;
++      }
++   }
++   out[3] = next_id;
++
++   free(types);
++   *out_count = n;
++   return out;
++}
+diff --git a/src/venus/vkr_spirv.h b/src/venus/vkr_spirv.h
+new file mode 100644
+index 0000000..8596eb6
+--- /dev/null
++++ b/src/venus/vkr_spirv.h
+@@ -0,0 +1,25 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_SPIRV_H
++#define VKR_SPIRV_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* Returns a copy of a SPIR-V module that MoltenVK translates right, to be freed, or
++ * NULL if the module is malformed or memory ran out: use the original then.
++ *
++ * - Integers wrap around in SPIR-V. MoltenVK writes signed additions, subtractions
++ *   and multiplications as such in Metal, where the result of an overflow is open and
++ *   the compiler makes use of that. They become unsigned ones.
++ *   shortcut: only with a signed result type, which Mesa's always have. Look at the
++ *   operands' types too if an app mixes them.
++ * - Metal variables are named after OpName, and the shader fails if that is a word
++ *   Metal reserves, such as "sampler". Names only matter to debuggers: they go.
++ */
++uint32_t *
++vkr_spirv_for_metal(const uint32_t *code, size_t count, size_t *out_count);
++
++#endif /* VKR_SPIRV_H */
+diff --git a/src/venus/vkr_transport.c b/src/venus/vkr_transport.c
+index 98a857a..36f2c40 100644
+--- a/src/venus/vkr_transport.c
++++ b/src/venus/vkr_transport.c
+@@ -80,7 +80,7 @@ vkr_dispatch_vkExecuteCommandStreamsMESA(
+       }
+ 
+       while (vkr_cs_decoder_has_command(dec)) {
+-         vn_dispatch_command(dispatch);
++         vkr_dispatch_command(dispatch);
+          if (vkr_context_get_fatal(ctx))
+             break;
+       }
+diff --git a/src/virgl_resource.c b/src/virgl_resource.c
+index 7957b52..801353a 100644
+--- a/src/virgl_resource.c
++++ b/src/virgl_resource.c
+@@ -28,6 +28,9 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <string.h>
++#ifdef __APPLE__
++#include <sys/mman.h>
++#endif
+ #include <unistd.h>
+ 
+ #include "util/os_file.h"
+@@ -49,6 +52,10 @@ virgl_resource_destroy_func(void *val)
+ #ifdef __ANDROID__
+    if (res->ahb)
+       AHardwareBuffer_release(res->ahb);
++#endif
++#ifdef __APPLE__
++   if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->mapped)
++      munmap(res->mapped, res->map_size);
+ #endif
+    if (res->fd_type == VIRGL_RESOURCE_VA_HANDLE) {
+       res->va_release(res->va_owner);
+diff --git a/src/virglrenderer.c b/src/virglrenderer.c
+index aa68af4..d66f148 100644
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -1562,6 +1562,25 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
+    return ret;
+ }
+ 
++#ifdef __APPLE__
++int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, uint64_t *map_ptr)
++{
++   struct virgl_resource *res = virgl_resource_lookup(res_handle);
++   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM)
++      return -EINVAL;
++
++   if (!res->mapped) {
++      void *map;
++      uint64_t size;
++      const int ret = virgl_renderer_resource_map(res_handle, &map, &size);
++      if (ret)
++         return ret;
++   }
++   *map_ptr = (uintptr_t)res->mapped;
++   return 0;
++}
++#endif
++
+ int virgl_renderer_resource_map_fixed(uint32_t res_handle, void *addr)
+ {
+    void *map = NULL;
+diff --git a/src/virglrenderer.h b/src/virglrenderer.h
+index 2d3a015..eda62a2 100644
+--- a/src/virglrenderer.h
++++ b/src/virglrenderer.h
+@@ -433,6 +433,11 @@ VIRGL_EXPORT int virgl_renderer_resource_unmap(uint32_t res_handle);
+ #define VIRGL_RENDERER_MAP_CACHE_UNCACHED  0x02
+ #define VIRGL_RENDERER_MAP_CACHE_WC        0x03
+ 
++#ifdef __APPLE__
++/* The resource's memory in this process, mapped on first use and kept until the resource goes. */
++VIRGL_EXPORT int virgl_renderer_resource_get_map_ptr(uint32_t res_handle, uint64_t *map_ptr);
++#endif
++
+ VIRGL_EXPORT int virgl_renderer_resource_get_map_info(uint32_t res_handle, uint32_t *map_info);
+ 
+ #define VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF        0x0001

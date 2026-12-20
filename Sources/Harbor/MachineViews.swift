@@ -6,12 +6,18 @@ struct MachinesList: View {
     @Environment(AppModel.self) private var model
     @State private var creating = false
     @State private var deleting: ContainerView?
+    @State private var deletingDesktop: Desktop?
 
     var body: some View {
         let machines = model.machines
         let pending = model.busy.filter { $0.hasPrefix("new-machine:") }.map { String($0.dropFirst(12)) }.sorted()
         List(selection: model.selection(.machines)) {
             ForEach(machines) { m in MachineRow(machine: m) { deleting = m }.tag(m.id) }
+            ForEach(model.desktops) { d in DesktopRow(desktop: d) { deletingDesktop = d }.tag("desktop:\(d.name)") }
+            ForEach(model.desktopProgress.sorted { $0.key < $1.key }, id: \.key) { name, line in
+                ItemRow(title: name, subtitle: line, busy: true) { Image(systemName: SidebarItem.machines.symbol).frame(width: Metrics.rowIcon) } actions: {}
+                    .selectionDisabled()
+            }
             ForEach(pending, id: \.self) { name in
                 ItemRow(title: name, subtitle: "Creating…", busy: true) { Image(systemName: SidebarItem.machines.symbol).frame(width: Metrics.rowIcon) } actions: {}
                     .selectionDisabled()
@@ -19,18 +25,18 @@ struct MachinesList: View {
         }
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
         .overlay {
-            if model.loaded, machines.isEmpty, pending.isEmpty, model.serviceProblem == nil {
+            if model.loaded, machines.isEmpty, pending.isEmpty, model.desktops.isEmpty, model.desktopProgress.isEmpty, model.serviceProblem == nil {
                 ContentUnavailableView {
                     Label("No machines yet", systemImage: SidebarItem.machines.symbol)
                 } description: {
-                    Text("A Linux machine is a full distribution with your user, sudo, and your Mac's files at /Users.")
+                    Text("A Linux machine is a full distribution with your user, sudo, and your Mac's files at /Users, with or without a desktop.")
                 } actions: {
                     Button("New Machine…") { creating = true }.buttonStyle(.borderedProminent)
                 }
             }
         }
         .navigationTitle("Machines")
-        .navigationSubtitle(model.loaded ? "\(machines.filter(\.isRunning).count) running" : "")
+        .navigationSubtitle(model.loaded ? "\(machines.filter(\.isRunning).count + model.desktops.filter { model.desktopState($0) == .running }.count) running" : "")
         .toolbar {
             ToolbarItem {
                 Button { creating = true } label: { Label("New Machine", systemImage: "plus") }.help("New Linux machine")
@@ -41,6 +47,11 @@ struct MachinesList: View {
             Button("Delete Machine", role: .destructive) { model.removeMachine(m) }
         } message: { _ in
             Text("Everything in it outside /Users and /Volumes is deleted. This can't be undone.")
+        }
+        .confirmationDialog("Delete \(deletingDesktop?.name ?? "")?", isPresented: .init(get: { deletingDesktop != nil }, set: { if !$0 { deletingDesktop = nil } }), presenting: deletingDesktop) { d in
+            Button("Delete Machine", role: .destructive) { model.remove(d) }
+        } message: { _ in
+            Text("Its disk, with everything on it, is deleted. Your Mac's files in /Users and /Volumes stay. This can't be undone.")
         }
     }
 }
@@ -91,47 +102,105 @@ struct NewMachineSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @State private var hasDesktop = false
     @State private var distro = Machines.distros[0]
     @State private var x86 = false
+    @State private var system = Desktops.systems[0]
+    @State private var password = ""
+    @State private var memoryGiB = Desktops.defaultMemoryGiB
+    @State private var diskGiB = Desktops.defaultDiskGiB
+    @State private var sharesFiles = true
 
     var body: some View {
-        let taken = model.containers.contains { $0.name == name }
         Form {
             Section {
-                TextField("Name", text: $name, prompt: Text(distro.id))
-                Picker("Distribution", selection: $distro) {
-                    ForEach(Machines.distros) { Text($0.name).tag($0) }
+                Picker("Kind", selection: $hasDesktop) {
+                    Text("Terminal").tag(false)
+                    Text("Desktop").tag(true)
                 }
-                Toggle("Intel (x86-64)", isOn: distro.x86Only ? .constant(true) : $x86)
-                    .disabled(distro.x86Only)
-            } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    if !name.isEmpty, !Machines.isValidName(name) {
-                        Text("Use lowercase letters, digits and dashes.").foregroundStyle(.red)
-                    } else if taken {
-                        Text("A container or machine is already named \(name).").foregroundStyle(.red)
+                .pickerStyle(.segmented)
+                TextField("Name", text: $name, prompt: Text(defaultName))
+                if hasDesktop {
+                    Picker("System", selection: $system) {
+                        ForEach(Desktops.systems) { Text("\($0.name) (\($0.detail))").tag($0) }
                     }
-                    Text("Your user \(NSUserName()) with sudo, your Mac's files at /Users, and the name \(effectiveName).\(Harbor.domain). Intel machines run through translation, slower than Apple silicon ones.")
-                        .foregroundStyle(.secondary)
+                    Picker("Processor", selection: $x86) {
+                        Text("ARM (as fast as your Mac)").tag(false)
+                        Text("Intel x86-64 (translated, slower)").tag(true)
+                    }
+                    SecureField("Password", text: $password, prompt: Text("Required"))
+                } else {
+                    Picker("Distribution", selection: $distro) {
+                        ForEach(Machines.distros) { Text($0.name).tag($0) }
+                    }
+                    Toggle("Intel (x86-64)", isOn: distro.x86Only ? .constant(true) : $x86)
+                        .disabled(distro.x86Only)
                 }
-                .font(.caption)
+            } footer: {
+                if !hasDesktop { footer }
+            }
+            if hasDesktop {
+                Section {
+                    Picker("Memory", selection: $memoryGiB) {
+                        ForEach(memorySizes, id: \.self) { Text("Up to \($0) GB").tag($0) }
+                    }
+                    Picker("Disk", selection: $diskGiB) {
+                        ForEach([32, 64, 128, 256, 512], id: \.self) { Text("Up to \($0) GB").tag($0) }
+                    }
+                    Toggle("Share the Mac's files", isOn: $sharesFiles)
+                } footer: {
+                    footer
+                }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 420)
+        .frame(width: 440)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
-                    model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
+                    if hasDesktop {
+                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: x86)
+                    } else {
+                        model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
+                    }
                     dismiss()
                 }
-                .disabled(!Machines.isValidName(effectiveName) || model.containers.contains { $0.name == effectiveName })
+                .disabled(!isValid(effectiveName) || isTaken(effectiveName) || hasDesktop && password.isEmpty)
             }
         }
     }
 
-    var effectiveName: String { name.isEmpty ? distro.id : name }
+    var footer: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !name.isEmpty, !isValid(name) {
+                Text("Use lowercase letters, digits and dashes\(hasDesktop ? ", 40 at most" : "").").foregroundStyle(.red)
+            } else if !name.isEmpty, isTaken(name) {
+                Text("A container or machine is already named \(name).").foregroundStyle(.red)
+            }
+            Group {
+                if hasDesktop {
+                    Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: x86), countStyle: .file)) the first time, then installs, which takes \(x86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them\(sharesFiles ? ", and your Mac's files are at /Users" : "").")
+                } else {
+                    Text("Your user \(NSUserName()) with sudo, your Mac's files at /Users, and the name \(effectiveName).\(Harbor.domain). Intel machines run through translation, slower than Apple silicon ones.")
+                }
+            }
+            .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+    }
+
+    var defaultName: String { hasDesktop ? "\(system.id)-\(x86 ? "intel" : "desktop")" : distro.id }
+    var effectiveName: String { name.isEmpty ? defaultName : name }
+    /// Up to three quarters of the Mac's memory.
+    var memorySizes: [Int] {
+        let most = Int(ProcessInfo.processInfo.physicalMemory >> 30) * 3 / 4
+        return Set([4, 6, 8, 12, 16, 24, 32, 64].filter { $0 <= most } + [Desktops.defaultMemoryGiB]).sorted()
+    }
+    func isValid(_ name: String) -> Bool { hasDesktop ? Desktops.isValidName(name) : Machines.isValidName(name) }
+    func isTaken(_ name: String) -> Bool {
+        model.containers.contains { $0.name == name } || model.desktops.contains { $0.name == name } || model.desktopProgress[name] != nil
+    }
 }
 
 /// A machine's Terminal tab: a login shell as the user, in their home folder.

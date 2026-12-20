@@ -31,6 +31,13 @@ struct HarborApp: App {
         }
         .defaultSize(width: 980, height: 600)
 
+        // A Linux desktop's screen in a window of its own; it can go full screen.
+        WindowGroup("Linux", id: "desktop", for: String.self) { $name in
+            if let name { DesktopWindow(name: name).environment(model).frame(minWidth: 640, minHeight: 400) }
+        }
+        .defaultSize(width: 1280, height: 800)
+        .windowToolbarStyle(.unifiedCompact)
+
         Window("Activity", id: "activity") {
             ActivityView().frame(minWidth: 640, minHeight: 300)
         }
@@ -97,6 +104,7 @@ struct RootView: View {
             // HARBOR_UI=activity or logs/<project> (screenshots).
             let ui = ProcessInfo.processInfo.environment["HARBOR_UI"] ?? ""
             if ui == "activity" { openWindow(id: "activity") }
+            if ui.hasPrefix("desktop/") { openWindow(id: "desktop", value: String(ui.dropFirst(8))) }
             if ui.hasPrefix("logs/") { openWindow(id: "project-logs", value: String(ui.dropFirst(5))) }
         }
         .alert("Harbor", isPresented: .init(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
@@ -144,6 +152,8 @@ struct RootView: View {
         case .machines:
             if let id = model.selections[.machines]?.first, let m = model.machines.first(where: { $0.id == id }) {
                 ContainerDetail(container: m).id(m.id)
+            } else if let id = model.selections[.machines]?.first, let d = model.desktops.first(where: { "desktop:\($0.name)" == id }) {
+                DesktopDetail(desktop: d).id(id)
             } else {
                 NoSelection(noun: "machine")
             }

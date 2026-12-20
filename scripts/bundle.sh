@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds dist/Harbor.app (SwiftUI app, harbord, the hb command, and harbor-vm with the Linux VM's guest scripts) and ad-hoc signs it.
+# Builds dist/Harbor.app (SwiftUI app, harbord, the hb command, harbor-vm with the Linux VM's guest scripts, and
+# harbor-desktop, which runs Linux desktops) and ad-hoc signs it.
 set -eu
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
@@ -20,13 +21,22 @@ cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
 # libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).
 [ -f build/lib/libkrun.1.dylib ] || { echo "build/lib/libkrun.1.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
 cp build/lib/libkrun.1.dylib "$APP/Contents/MacOS/libkrun.1.dylib"
+# What runs Linux desktops: built by `just desktop` (not in git).
+for f in libkrun-desktop.1 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
+  [ -f "build/desktop/$f.dylib" ] || { echo "build/desktop/$f.dylib is missing: run \`just desktop\` first" >&2; exit 1; }
+  cp "build/desktop/$f.dylib" "$APP/Contents/MacOS/$f.dylib"
+done
+swift build -c "$CONFIG" --product harbor-desktop  # it links them
+cp "$BIN/harbor-desktop" "$APP/Contents/MacOS/harbor-desktop"
+cp -R build/desktop/licenses "$APP/Contents/Resources/licenses"
 # The docker CLI and its compose and buildx plugins (`just cli`, fetched here the first time; not in git).
 [ -f build/bin/docker-buildx ] || ./scripts/fetch-docker-cli.sh
 cp build/bin/docker build/bin/docker-compose build/bin/docker-buildx "$APP/Contents/MacOS/"
-# The Linux VM's kernel and read-only root: built by `just kernel` and `just rootfs` (not in git).
+# The Linux VM's kernel and read-only root, and the desktops' kernel: built by `just kernel`, `just rootfs` and
+# `just desktop` (not in git).
 mkdir -p "$APP/Contents/Resources/vm"
-for f in kernel root.erofs; do
-  [ -f "build/vm/$f" ] || { echo "build/vm/$f is missing: run \`just kernel\` and \`just rootfs\` first" >&2; exit 1; }
+for f in kernel root.erofs kernel-desktop initrd-x86; do
+  [ -f "build/vm/$f" ] || { echo "build/vm/$f is missing: run \`just kernel\`, \`just rootfs\` and \`just desktop\` first" >&2; exit 1; }
   cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
 done
 cp Resources/harbor-vm.entitlements "$APP/Contents/Resources/harbor-vm.entitlements"
@@ -55,9 +65,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --deep --sign - "$APP"
-# harbor-vm needs Hypervisor.framework and vmnet; signed after --deep so its entitlements stay.
+# harbor-vm and harbor-desktop need Hypervisor.framework and vmnet; signed after --deep so its entitlements stay.
 codesign --force --sign - -i dev.harbor.vm --entitlements Resources/harbor-vm.entitlements "$APP/Contents/MacOS/harbor-vm"
-# Re-seal the app over the re-signed harbor-vm (without --deep, which would strip its entitlements).
+codesign --force --sign - -i dev.harbor.desktop --entitlements Resources/harbor-vm.entitlements "$APP/Contents/MacOS/harbor-desktop"
+# Re-seal the app over the re-signed programs (without --deep, which would strip its entitlements).
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "Built $APP"

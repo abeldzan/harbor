@@ -170,10 +170,10 @@ public enum VM {
         let a = try fm.attributesOfItem(atPath: source.path)
         let b = try? fm.attributesOfItem(atPath: dest.path)
         if let b, a[.size] as? Int == b[.size] as? Int, a[.modificationDate] as? Date == b[.modificationDate] as? Date { return }
-        let part = dest.appendingPathExtension("part")
-        try? fm.removeItem(at: part)
+        let part = dest.appendingPathExtension(UUID().uuidString)  // two desktops may start at once
+        defer { try? fm.removeItem(at: part) }
         try fm.copyItem(at: source, to: part)
-        _ = try fm.replaceItemAt(dest, withItemAt: part)
+        guard rename(part.path, dest.path) == 0 else { throw Failure("Could not write \(dest.path)") }
     }
 
     /// Resources/vm in the app bundle (bundle.sh), else build/vm in the source tree (swift run).
@@ -370,7 +370,11 @@ public enum VM {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
         // CLOEXEC_DEFAULT: the VM inherits only stdin/out/err, not the caller's DNS and relay sockets.
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        // SETSIGMASK: Swift's threads block signals, and the VM would inherit that and never see a SIGTERM.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK))
+        var none = sigset_t()
+        sigemptyset(&none)
+        posix_spawnattr_setsigmask(&attr, &none)
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }

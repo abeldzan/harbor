@@ -23,8 +23,10 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
 }
 
 enum DetailTab: String, CaseIterable, Identifiable {
-    case info = "Info", stats = "Stats", logs = "Logs", terminal = "Terminal", files = "Files"
+    case info = "Info", stats = "Stats", logs = "Logs", terminal = "Terminal", files = "Files", screen = "Screen"
     var id: String { rawValue }
+    /// A container's tabs: only a desktop has a screen.
+    static let container: [DetailTab] = [.info, .stats, .logs, .terminal, .files]
 }
 
 @MainActor
@@ -96,6 +98,71 @@ final class AppModel {
     /// Linux machines: containers the Containers list leaves out.
     var machines: [ContainerView] { containers.filter { $0.machine != nil }.sorted { $0.name < $1.name } }
 
+    /// Linux machines with a desktop, which run in VMs of their own, and what each is doing.
+    /// The ones that are still being prepared show as `desktopProgress`.
+    var desktops: [Desktop] = []
+    private var desktopStates: [String: Desktops.State] = [:]
+    /// What making a desktop is up to before its machine runs: "Downloading Ubuntu: 40%".
+    var desktopProgress: [String: String] = [:]
+    /// The ones shown in windows of their own.
+    var openDesktops: Set<String> = []
+    var desktopTab: DetailTab = .screen
+
+    func desktopState(_ d: Desktop) -> Desktops.State { desktopStates[d.name] ?? .stopped }
+    func isBusy(_ d: Desktop) -> Bool { busy.contains("desktop:\(d.name)") }
+
+    private func refreshDesktops() async {
+        let (list, states) = await Task.detached {
+            let l = Desktops.list()
+            return (l, Dictionary(uniqueKeysWithValues: l.map { ($0.name, Desktops.state($0)) }))
+        }.value
+        for name in desktopProgress.keys where states[name]?.isOn == true { desktopProgress[name] = nil }
+        let ready = list.filter { desktopProgress[$0.name] == nil }
+        if ready != desktops { desktops = ready }
+        if states != desktopStates { desktopStates = states }
+    }
+
+    func start(_ d: Desktop) { act("desktop:\(d.name)") { try await Desktops.start(d) } }
+    func stop(_ d: Desktop) { act("desktop:\(d.name)") { await Desktops.stop(d) } }
+    func restart(_ d: Desktop) {
+        act("desktop:\(d.name)") {
+            await Desktops.stop(d)
+            try await Desktops.start(d)
+        }
+    }
+    func remove(_ d: Desktop) {
+        deselect(.machines, "desktop:\(d.name)")
+        act("desktop:\(d.name)") { try await Desktops.delete(d) }
+    }
+
+    /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
+    func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, sharesFiles: Bool, x86: Bool) {
+        desktopProgress[name] = "Preparing"
+        Task {
+            // The installer says what it's doing in a file.
+            let watch = Task {
+                var shown = false
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2))
+                    await refreshDesktops()
+                    if !shown, desktopProgress[name] == nil {
+                        shown = true
+                        selections[.machines] = ["desktop:\(name)"]
+                        desktopTab = .screen
+                    }
+                }
+            }
+            do {
+                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: x86) { line in
+                    Task { @MainActor in if self.desktopProgress[name] != nil { self.desktopProgress[name] = line } }
+                }
+            } catch { self.error = String(describing: error) }
+            watch.cancel()
+            desktopProgress[name] = nil
+            await refreshDesktops()
+        }
+    }
+
     /// Whether `ref` came from a registry; only those get a logo looked up, so names of images built here stay on this Mac.
     func isPulled(_ ref: String, imageID: String? = nil) -> Bool {
         let key = Logos.key(ref)
@@ -109,7 +176,7 @@ final class AppModel {
             let parts = ui.split(separator: "/").map(String.init)
             section = parts.first.flatMap { SidebarItem(rawValue: $0.capitalized) } ?? .containers
             pendingSelection = parts.count > 1 ? parts[1] : nil
-            if parts.count > 2, let t = DetailTab(rawValue: parts[2].capitalized) { tab = t }
+            if parts.count > 2, let t = DetailTab(rawValue: parts[2].capitalized) { tab = t; desktopTab = t }
         }
         // Runs for the app's lifetime, not a window's: the menu bar menu stays current with every window closed.
         Task { await boot() }
@@ -185,6 +252,7 @@ final class AppModel {
     /// Reads what the UI shows. The engine also serves docker requests, so the app reads only what's on screen:
     /// containers always, and the visible resource section (all of them when `everything`).
     func refresh(everything: Bool = false) async {
+        await refreshDesktops()
         serviceProblem = await engine.serviceProblem()
         guard serviceProblem == nil else { return }
         busy.remove("service")
@@ -231,7 +299,7 @@ final class AppModel {
             case .builds: selectedBuild = builds?.first { $0.id == want || $0.service == want }?.id
             case .pods: selectedPod = pods.first { $0.name == want }?.id
             case .services: selectedService = services.first { $0.name == want }?.id
-            case .machines: selections[.machines] = Set(machines.filter { $0.name == want }.map(\.id))
+            case .machines: selections[.machines] = Set(machines.filter { $0.name == want }.map(\.id) + desktops.filter { $0.name == want }.map { "desktop:\($0.name)" })
             default: selectedID = containers.first { $0.name == want }?.id
             }
         }

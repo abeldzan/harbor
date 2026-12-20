@@ -44,6 +44,13 @@ cli:
 libkrun:
     ./scripts/build-libkrun.sh
 
+# Build what runs Linux desktops: its graphics libraries (build/desktop), kernel (build/vm/kernel-desktop) and what
+# x86-64 ones boot through (build/vm/initrd-x86, from `just fex`); the last two in containers.
+desktop:
+    ./scripts/build-desktop.sh
+    ./scripts/build-kernel.sh desktop
+    ./scripts/build-x86-initrd.sh
+
 # Build the app and package it as dist/Harbor.dmg: drag Harbor onto Applications to install.
 dmg:
     CONFIG=release ./scripts/bundle.sh
