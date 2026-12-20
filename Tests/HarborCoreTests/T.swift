@@ -621,6 +621,12 @@ func fileBrowserUploads() async throws {
     #expect(!WindowsSetup.isValidUser("administrator") && !WindowsSetup.isValidUser(String(repeating: "a", count: 21)) && WindowsSetup.isValidUser("ada"))
 }
 
+@Test func healthChecksAreNotChanges() {
+    #expect(!Engine.isChange(Data(#"{"Type":"container","Action":"exec_start: redis-cli ping","Actor":{}}"#.utf8)))
+    #expect(Engine.isChange(Data(#"{"Type":"container","Action":"health_status: healthy","Actor":{}}"#.utf8)))
+    #expect(Engine.isChange(Data(#"{"Type":"container","Action":"start","Actor":{"Attributes":{"x":"\"Action\":\"exec_"}}}"#.utf8)))
+}
+
 @Test func aDeadChildIsNotAlive() async throws {
     let pid = try VM.spawnDetached("/bin/sleep", ["30"], log: "/dev/null", env: [])
     #expect(VM.isAlive(pid))

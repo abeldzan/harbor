@@ -27,7 +27,7 @@ public enum Daemon {
 
         // Names and ports follow containers: on each Docker event, and every 30 s in case one was missed (or the VM
         // stopped). Polling more often keeps the VM busy for nothing.
-        let changed = AsyncStream<Void> { cont in
+        let changed = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { cont in
             let events = Engine.shared.events()
             let t1 = Task { for await _ in events { cont.yield() } }
             let t2 = Task {

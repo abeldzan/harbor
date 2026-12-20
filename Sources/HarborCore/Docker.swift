@@ -132,14 +132,17 @@ public final class Engine: Sendable {
         try await Docker.request("DELETE", "/containers/\(id)?force=\(force)&v=false", timeout: 120)
     }
 
-    /// Each Docker event (a `docker run` fires several), for as long as the subscriber listens; reconnects while the VM restarts.
+    /// False for a command run in a container. Health checks do that all the time, with three events each.
+    static func isChange(_ event: Data) -> Bool { event.range(of: Data(#""Action":"exec_"#.utf8)) == nil }
+
+    /// Docker's events that change something, for as long as the subscriber listens; reconnects while the VM restarts.
     public func events() -> AsyncStream<Void> {
-        AsyncStream { cont in
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { cont in  // one read of everything answers all that came before it
             let task = Task {
                 while !Task.isCancelled {
                     do {
                         for try await chunk in Docker.stream("/events") {
-                            for _ in chunk.split(separator: 10) { cont.yield() }
+                            if chunk.split(separator: 10).contains(where: Self.isChange) { cont.yield() }
                         }
                     } catch {}
                     try? await Task.sleep(for: .seconds(2))
