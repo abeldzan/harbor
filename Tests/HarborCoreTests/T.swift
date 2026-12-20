@@ -621,6 +621,14 @@ func fileBrowserUploads() async throws {
     #expect(!WindowsSetup.isValidUser("administrator") && !WindowsSetup.isValidUser(String(repeating: "a", count: 21)) && WindowsSetup.isValidUser("ada"))
 }
 
+@Test func aDeadChildIsNotAlive() async throws {
+    let pid = try VM.spawnDetached("/bin/sleep", ["30"], log: "/dev/null", env: [])
+    #expect(VM.isAlive(pid))
+    kill(pid, SIGKILL)  // and nothing else waits for it, as when the VM crashes
+    for _ in 0..<100 where VM.isAlive(pid) { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(!VM.isAlive(pid))
+}
+
 @Test func aDetachedProcessCanBeTerminated() async throws {
     let log = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-spawn-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: log) }

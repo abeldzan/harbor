@@ -86,9 +86,15 @@ public enum VM {
     /// harbor-vm's pid while it runs.
     static func runningPID() -> pid_t? {
         guard let s = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)),
-            kill(pid, 0) == 0
+            isAlive(pid)
         else { return nil }
         return pid
+    }
+
+    /// Whether the process runs. One this process started stays as a zombie once it's dead, and kill finds it, until it's waited for.
+    static func isAlive(_ pid: pid_t) -> Bool {
+        waitpid(pid, nil, WNOHANG)
+        return kill(pid, 0) == 0
     }
 
     private static let starting = StartGate()
@@ -98,15 +104,17 @@ public enum VM {
         if await isUp() { return }
         try await starting.run {
             if await isUp() { return }
-            if runningPID() == nil {
-                try install()
-                try launch()
-            }
+            var launched = false
             let deadline = Date().addingTimeInterval(60)
             // A boot that converts the disk (compressDisk) takes as long as reading it does, whoever started the VM.
             while Date() < deadline || converting {
                 if await isUp() { return }
-                if runningPID() == nil { throw Failure("The Linux VM exited: \(tail(of: log))") }
+                if runningPID() == nil {  // maybe only now: one that was powering off is waited for
+                    guard !launched else { throw Failure("The Linux VM exited: \(tail(of: log))") }
+                    try install()
+                    try launch()
+                    launched = true
+                }
                 try await Task.sleep(for: .milliseconds(100))
             }
             throw Failure("Docker did not start in the Linux VM: \(tail(of: log))")
@@ -130,8 +138,8 @@ public enum VM {
         guard let pid = runningPID() else { return }
         // dockerd stops its containers on TERM; those with a restart policy come back on the next boot.
         _ = try? await run("kill -TERM $(pidof dockerd) 2>/dev/null; for i in $(seq 1 200); do pidof dockerd >/dev/null || break; sleep 0.1; done; sync; poweroff -f", timeout: 30)
-        for _ in 0..<50 where kill(pid, 0) == 0 { try? await Task.sleep(for: .milliseconds(100)) }
-        if kill(pid, 0) == 0 { kill(pid, SIGTERM) }
+        for _ in 0..<50 where isAlive(pid) { try? await Task.sleep(for: .milliseconds(100)) }
+        if isAlive(pid) { kill(pid, SIGTERM) }
     }
 
     // MARK: Install
