@@ -1,0 +1,183 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -299,4 +299,16 @@
+ 
+ fextl::unique_ptr<FEX::HLE::SignalDelegator>
+ CreateSignalDelegator(FEXCore::Context::Context* CTX, const std::string_view ApplicationName, bool SupportsAVX, bool SupportsSVE256);
++
++// For a syscall that waits with a signal mask of its own, such as ppoll: that is the guest's mask meanwhile. With the usual
++// one, a signal that only the wait lets through would end the wait but never reach its handler.
++class GuestSigMaskDuringWait final {
++public:
++  GuestSigMaskDuringWait(FEXCore::Core::CpuStateFrame* Frame, const uint64_t* Set, size_t Size);
++  ~GuestSigMaskDuringWait();
++private:
++  FEX::HLE::ThreadStateObject* Thread {};
++  uint64_t Previous {};
++};
++
+ } // namespace FEX::HLE
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -1249,6 +1249,25 @@
+   }
+ }
+ 
++GuestSigMaskDuringWait::GuestSigMaskDuringWait(FEXCore::Core::CpuStateFrame* Frame, const uint64_t* Set, size_t Size) {
++  uint64_t Mask {};
++  if (!Set || Size != sizeof(Mask) || FaultSafeUserMemAccess::CopyFromUser(&Mask, Set, sizeof(Mask)) == EFAULT) {
++    // No mask, or the kernel is about to refuse it.
++    return;
++  }
++  Thread = FEX::HLE::ThreadManager::GetStateObjectFromCPUState(Frame);
++  Previous = Thread->SignalInfo.CurrentSignalMask.Val;
++  Thread->SignalInfo.CurrentSignalMask.Val = Mask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
++  CheckForPendingSignals(Thread);
++}
++
++GuestSigMaskDuringWait::~GuestSigMaskDuringWait() {
++  if (Thread) {
++    Thread->SignalInfo.CurrentSignalMask.Val = Previous;
++    CheckForPendingSignals(Thread);
++  }
++}
++
+ uint64_t SignalDelegator::GuestSigProcMask(FEX::HLE::ThreadStateObject* Thread, int how, const uint64_t* set, uint64_t* oldset) {
+   // The order in which we handle signal mask setting is important here
+   // old and new can point to the same location in memory.
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+@@ -6,6 +6,7 @@
+ $end_info$
+ */
+ 
++#include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/x64/Syscalls.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
+@@ -468,8 +469,24 @@
+     REGISTER_SYSCALL_IMPL_X64(mq_notify, SyscallPassthrough2<SYSCALL_DEF(mq_notify)>);
+     REGISTER_SYSCALL_IMPL_X64(mq_getsetattr, SyscallPassthrough3<SYSCALL_DEF(mq_getsetattr)>);
+     REGISTER_SYSCALL_IMPL_X64(waitid, SyscallPassthrough5<SYSCALL_DEF(waitid)>);
+-    REGISTER_SYSCALL_IMPL_X64(pselect6, SyscallPassthrough6<SYSCALL_DEF(pselect6)>);
+-    REGISTER_SYSCALL_IMPL_X64(ppoll, SyscallPassthrough5<SYSCALL_DEF(ppoll)>);
++    REGISTER_SYSCALL_IMPL_X64(pselect6,
++                              [](FEXCore::Core::CpuStateFrame* Frame, uint64_t nfds, uint64_t read, uint64_t write, uint64_t except,
++                                 uint64_t timeout, uint64_t pack) -> uint64_t {
++                                struct {
++                                  const uint64_t* Set;
++                                  size_t Size;
++                                } Pack {};
++                                if (pack && FaultSafeUserMemAccess::CopyFromUser(&Pack, reinterpret_cast<const void*>(pack), sizeof(Pack)) == EFAULT) {
++                                  return -EFAULT;
++                                }
++                                GuestSigMaskDuringWait Mask(Frame, Pack.Set, Pack.Size);
++                                return SyscallPassthrough6<SYSCALL_DEF(pselect6)>(Frame, nfds, read, write, except, timeout, pack);
++                              });
++    REGISTER_SYSCALL_IMPL_X64(ppoll,
++                              [](FEXCore::Core::CpuStateFrame* Frame, uint64_t fds, uint64_t nfds, uint64_t timeout, uint64_t sigmask, uint64_t size) -> uint64_t {
++                                GuestSigMaskDuringWait Mask(Frame, reinterpret_cast<const uint64_t*>(sigmask), size);
++                                return SyscallPassthrough5<SYSCALL_DEF(ppoll)>(Frame, fds, nfds, timeout, sigmask, size);
++                              });
+     REGISTER_SYSCALL_IMPL_X64(set_robust_list, SyscallPassthrough2<SYSCALL_DEF(set_robust_list)>);
+     REGISTER_SYSCALL_IMPL_X64(get_robust_list, SyscallPassthrough3<SYSCALL_DEF(get_robust_list)>);
+     REGISTER_SYSCALL_IMPL_X64(sync_file_range, SyscallPassthrough4<SYSCALL_DEF(sync_file_range)>);
+@@ -536,7 +553,11 @@
+     REGISTER_SYSCALL_IMPL_X32(timerfd_gettime64, SyscallPassthrough2<SYSCALL_DEF(timerfd_gettime)>);
+     REGISTER_SYSCALL_IMPL_X32(timerfd_settime64, SyscallPassthrough4<SYSCALL_DEF(timerfd_settime)>);
+     REGISTER_SYSCALL_IMPL_X32(utimensat_time64, SyscallPassthrough4<SYSCALL_DEF(utimensat)>);
+-    REGISTER_SYSCALL_IMPL_X32(ppoll_time64, SyscallPassthrough5<SYSCALL_DEF(ppoll)>);
++    REGISTER_SYSCALL_IMPL_X32(ppoll_time64,
++                              [](FEXCore::Core::CpuStateFrame* Frame, uint64_t fds, uint64_t nfds, uint64_t timeout, uint64_t sigmask, uint64_t size) -> uint64_t {
++                                GuestSigMaskDuringWait Mask(Frame, reinterpret_cast<const uint64_t*>(sigmask), size);
++                                return SyscallPassthrough5<SYSCALL_DEF(ppoll)>(Frame, fds, nfds, timeout, sigmask, size);
++                              });
+     REGISTER_SYSCALL_IMPL_X32(io_pgetevents_time64, SyscallPassthrough6<SYSCALL_DEF(io_pgetevents)>);
+     REGISTER_SYSCALL_IMPL_X32(mq_timedsend_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedsend)>);
+     REGISTER_SYSCALL_IMPL_X32(mq_timedreceive_time64, SyscallPassthrough5<SYSCALL_DEF(mq_timedreceive)>);
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x64/EPoll.cpp
+@@ -6,6 +6,7 @@
+ $end_info$
+ */
+ 
++#include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/Types.h"
+ #include "LinuxSyscalls/x64/Syscalls.h"
+@@ -62,6 +63,7 @@
+                                const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
+                               fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmask, sigsetsize);
+                               uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
+ 
+                               if (Result != -1) {
+@@ -79,6 +81,7 @@
+                                timespec* timeout, const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
+                               fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmask, sigsetsize);
+                               uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
+ 
+                               if (Result != -1) {
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/EPoll.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/EPoll.cpp
+@@ -6,6 +6,7 @@
+ $end_info$
+ */
+ 
++#include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/Types.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
+@@ -68,6 +69,7 @@
+                                int timeout, const uint64_t* sigmask, size_t sigsetsize) -> uint64_t {
+                               fextl::vector<struct epoll_event> Events(std::max(0, maxevent));
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmask, sigsetsize);
+                               uint64_t Result = ::syscall(SYSCALL_DEF(epoll_pwait), epfd, Events.data(), maxevent, timeout, sigmask, sigsetsize);
+ 
+                               if (Result != -1) {
+@@ -92,6 +94,7 @@
+                                 timed_ptr = &tp64;
+                               }
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmask, sigsetsize);
+                               uint64_t Result =
+                                 ::syscall(SYSCALL_DEF(epoll_pwait2), epfd, Events.data(), maxevent, timed_ptr, sigmask, sigsetsize);
+ 
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/x32/FD.cpp
+@@ -5,6 +5,7 @@
+ $end_info$
+ */
+ 
++#include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/x32/IoctlEmulation.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
+@@ -253,6 +254,7 @@
+                                 timed_ptr = &tp64;
+                               }
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmask, sigsetsize);
+                               uint64_t Result = ::syscall(SYSCALL_DEF(ppoll), fds, nfds, timed_ptr, sigmask, sigsetsize);
+ 
+                               if (timeout_ts) {
+@@ -659,6 +661,7 @@
+                                 }
+                               }
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmaskpack ? (const uint64_t*)sigmaskpack->sigset : nullptr, sizeof(uint64_t));
+                               uint64_t Result = ::pselect(nfds, readfds ? &Host_readfds : nullptr, writefds ? &Host_writefds : nullptr,
+                                                           exceptfds ? &Host_exceptfds : nullptr, timeout ? &tp64 : nullptr, &HostSet);
+ 
+@@ -769,6 +772,7 @@
+                                 }
+                               }
+ 
++                              GuestSigMaskDuringWait Mask(Frame, sigmaskpack ? (const uint64_t*)sigmaskpack->sigset : nullptr, sizeof(uint64_t));
+                               uint64_t Result = ::pselect(nfds, readfds ? &Host_readfds : nullptr, writefds ? &Host_writefds : nullptr,
+                                                           exceptfds ? &Host_exceptfds : nullptr, timeout, &HostSet);
+ 

@@ -1,0 +1,26 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -208,6 +208,23 @@
+ 
+   // AT_EMPTY_PATH is only used if the pathname is empty.
+   const bool IsFDExec = (Args.flags & AT_EMPTY_PATH) && strlen(pathname) == 0;
++
++  // What runs may be open only as a path (O_PATH), as snap-confine does it. FEX has to read it.
++  struct ReadableFD {
++    int FD {-1};
++    ~ReadableFD() {
++      if (FD != -1) {
++        close(FD);
++      }
++    }
++  } Readable;
++  if (IsFDExec && (fcntl(Args.dirfd, F_GETFL) & O_PATH)) {
++    Readable.FD = open(fextl::fmt::format("/proc/self/fd/{}", Args.dirfd).c_str(), O_RDONLY | O_CLOEXEC);
++    if (Readable.FD != -1) {
++      Args.dirfd = Readable.FD;
++    }
++  }
++
+   fextl::string FDExecEnv;
+   fextl::string FDSeccompEnv;
+ 

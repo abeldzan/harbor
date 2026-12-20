@@ -1,0 +1,25 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -960,7 +960,7 @@
+ #endif
+ 
+ uint64_t UnimplementedSyscall(FEXCore::Core::CpuStateFrame* Frame, uint64_t SyscallNumber) {
+-  ERROR_AND_DIE_FMT("Unhandled system call: {}", SyscallNumber);
++  // One that is newer than FEX: what a kernel without it says, so that the program does without.
+   return -ENOSYS;
+ }
+ 
+--- a/FEXCore/Source/Utils/AllocatorHooks.cpp
++++ b/FEXCore/Source/Utils/AllocatorHooks.cpp
+@@ -166,9 +166,8 @@
+     return;
+   }
+ 
+-  if (madvise(address, size, MADV_DONTNEED)) {
+-    fprintf(stderr, "Failed to decommit VMA region.");
+-  }
++  // Fails after the guest's mlockall, which does no harm.
++  madvise(address, size, MADV_DONTNEED);
+ 
+   // Drop the protections back to PROT_NONE so the pages are no longer charged towards VmData.
+   if (mprotect(address, size, PROT_NONE)) {

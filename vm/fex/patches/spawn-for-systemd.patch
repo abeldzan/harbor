@@ -1,0 +1,33 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -613,8 +613,10 @@
+     // CLONE_CLEAR_SIGHAND was added in kernel 5.5. FEX doesn't properly support this.
+     // glibc started using this flag in 2.38 as an optimization for posix_spawn.
+     // If clone returns EINVAL or ENOSYS then it will fallback to the non-optimized path.
+-    LogMan::Msg::IFmt("CLONE_CLEAR_SIGHAND passed to clone3. Returning EINVAL.");
+-    return -EINVAL;
++    // Not EINVAL: with a cgroup to start in, glibc has no fallback, and systemd only has one for an error that says
++    // it isn't supported. It starts every service this way.
++    LogMan::Msg::IFmt("CLONE_CLEAR_SIGHAND passed to clone3. Returning ENOSYS.");
++    return -ENOSYS;
+   }
+ 
+   auto HasUnhandledFlags = [](FEX::HLE::clone3_args* args) -> bool {
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -357,6 +357,15 @@
+       if (flags & CLONE_PARENT_SETTID) {
+         *parent_tid = Result;
+       }
++      if (flags & CLONE_PIDFD) {
++        // The child can't be gone: only this process can reap it. clone returns the pidfd where the parent's TID goes.
++        const int pidfd = ::syscall(SYSCALL_DEF(pidfd_open), Result, 0);
++        if (pidfd == -1) {
++          LogMan::Msg::EFmt("Couldn't get pidfd of PID {}. errno={}\n", Result, errno);
++        }
++        auto Out = args->Type == TypeOfClone::TYPE_CLONE3 ? reinterpret_cast<int*>(args->args.pidfd) : reinterpret_cast<int*>(parent_tid);
++        *Out = pidfd;
++      }
+     }
+ 
+     // Unlock the mutexes on both sides of the fork

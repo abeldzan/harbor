@@ -1,0 +1,57 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+@@ -11,8 +11,14 @@
+ #include "LinuxSyscalls/x64/Syscalls.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
+ 
++#include <FEXCore/Utils/SignalScopeGuards.h>
++
++#include <mutex>
++#include <optional>
+ #include <stdint.h>
+ #include <sys/epoll.h>
++#include <sys/resource.h>
++#include <unistd.h>
+ 
+ namespace FEX::HLE {
+ #ifdef ARCHITECTURE_arm64
+@@ -341,7 +347,38 @@
+   REGISTER_SYSCALL_IMPL(inotify_init1, SyscallPassthrough1<SYSCALL_DEF(inotify_init1)>);
+   REGISTER_SYSCALL_IMPL(fanotify_init, SyscallPassthrough2<SYSCALL_DEF(fanotify_init)>);
+   REGISTER_SYSCALL_IMPL(fanotify_mark, SyscallPassthrough5<SYSCALL_DEF(fanotify_mark)>);
+-  REGISTER_SYSCALL_IMPL(prlimit_64, SyscallPassthrough4<SYSCALL_DEF(prlimit_64)>);
++  REGISTER_SYSCALL_IMPL(prlimit_64, [](FEXCore::Core::CpuStateFrame* Frame, uint64_t pid, uint64_t resource, uint64_t set, uint64_t old) -> uint64_t {
++    if ((resource != RLIMIT_AS && resource != RLIMIT_DATA) || (pid != 0 && pid != ::getpid())) {
++      return SyscallPassthrough4<SYSCALL_DEF(prlimit_64)>(Frame, pid, resource, set, old);
++    }
++    // FEX's own tables take gigabytes of address space, more than some programs, such as Chromium's sandboxed processes,
++    // allow themselves. So these two limits are only remembered.
++    static std::mutex Mutex;
++    static std::optional<rlimit> Limits[2];
++    auto lk = FEXCore::MaskSignalsAndLockMutex(Mutex);
++    auto& Limit = Limits[resource == RLIMIT_AS];
++    if (!Limit) {
++      getrlimit(resource == RLIMIT_AS ? RLIMIT_AS : RLIMIT_DATA, &Limit.emplace());
++    }
++    const auto Old = *Limit;
++    if (set) {
++      rlimit New;
++      if (FaultSafeUserMemAccess::CopyFromUser(&New, reinterpret_cast<const void*>(set), sizeof(New)) == EFAULT) {
++        return -EFAULT;
++      }
++      if (New.rlim_cur > New.rlim_max) {
++        return -EINVAL;
++      }
++      if (New.rlim_max > Old.rlim_max && ::geteuid() != 0) {
++        return -EPERM;
++      }
++      Limit = New;
++    }
++    if (old && FaultSafeUserMemAccess::CopyToUser(reinterpret_cast<void*>(old), &Old, sizeof(Old)) == EFAULT) {
++      return -EFAULT;
++    }
++    return 0;
++  });
+   REGISTER_SYSCALL_IMPL(name_to_handle_at, SyscallPassthrough5<SYSCALL_DEF(name_to_handle_at)>);
+   REGISTER_SYSCALL_IMPL(open_by_handle_at, SyscallPassthrough3<SYSCALL_DEF(open_by_handle_at)>);
+   REGISTER_SYSCALL_IMPL(syncfs, SyscallPassthrough1<SYSCALL_DEF(syncfs)>);

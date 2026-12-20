@@ -1,0 +1,254 @@
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -364,10 +364,8 @@
+   // Set up the SignalDelegator config since core is initialized.
+   SignalDelegation->SetConfig(Dispatcher->MakeSignalDelegatorConfig());
+ 
+-  if (Config.GdbServer) {
+-    // If gdbserver is enabled then this needs to be enabled.
+-    Config.NeedsPendingInterruptFaultCheck = true;
+-  }
++  // Signals are delivered where a guest block starts: see SignalDelegator::HandleGuestSignal.
++  Config.NeedsPendingInterruptFaultCheck = true;
+ 
+   if constexpr (BLOCK_DEBUGGING) {
+     // If the developer wants to do any single-stepping points or watch points.
+@@ -640,7 +638,8 @@
+         // that more explicitly later.
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        // The first one of a block too: the check for pending signals goes there.
++        if (ExtendedDebugInfo || i == 0 || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -533,6 +533,18 @@
+     LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
+     str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
++#ifndef _WIN32
++    // A signal that came since the block started would wait for a syscall that may never return: take it now. From here on
++    // they are delivered at once.
++    constexpr size_t InterruptPageOffset =
++      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    if constexpr (InterruptPageOffset <= 32760) {
++      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++    } else {
++      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
++    }
++#endif
++
+     ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+     ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
+     mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -778,7 +778,6 @@
+ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     // Trigger a fault if there are any pending interrupts
+-    // Used only for gdbserver at the moment
+     constexpr size_t InterruptPageOffset =
+       offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+     if constexpr (InterruptPageOffset <= 32760) {
+@@ -821,8 +820,6 @@
+       sub(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::rsp, ARMEmitter::XReg::rsp, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
+     }
+   }
+-
+-  EmitSuspendInterruptCheck();
+ }
+ 
+ 
+@@ -952,9 +949,6 @@
+ 
+       // if there's a pending branch, and it is not fall-through
+       if (PendingTargetLabel && PendingTargetLabel != Target) {
+-        if (PendingTargetLabel->Backward.Location) {
+-          EmitSuspendInterruptCheck();
+-        }
+         b_OrRestart(PendingTargetLabel);
+         PendingTargetLabel = nullptr;
+       }
+@@ -989,7 +983,16 @@
+       BindOrRestart(Target);
+     }
+ 
++    bool BlockStart = true;
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (BlockStart && IROp->Op == IR::OP_GUESTOPCODE) {
++        // A guest block starts here, after every way into it, so each loop passes one. All guest state is in its registers
++        // and the CPU state, and belongs to this RIP: the place to take a signal.
++        DebugData->GuestOpcodes.push_back({IROp->C<IR::IROp_GuestOpcode>()->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        EmitSuspendInterruptCheck();
++      }
++      BlockStart = BlockStart && IROp->Op == IR::OP_BEGINBLOCK;
++
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1008,9 +1011,6 @@
+ 
+   // Make sure last branch is generated. It certainly can't be eliminated here.
+   if (PendingTargetLabel) {
+-    if (PendingTargetLabel->Backward.Location) {
+-      EmitSuspendInterruptCheck();
+-    }
+     b_OrRestart(PendingTargetLabel);
+   }
+   PendingTargetLabel = nullptr;
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -130,8 +130,12 @@
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Not going back to the syscall or the block that was interrupted: leave its stack too, or each time would take some.
++    // (In a nested signal, returning from the outer one does it.)
++    Frame->InSyscallInfo = 0;
++    if (Frame->SignalHandlerRefCounter == 1) {
++      ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
++    }
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -210,8 +214,12 @@
+   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Not going back to the syscall or the block that was interrupted: leave its stack too, or each time would take some.
++    // (In a nested signal, returning from the outer one does it.)
++    Frame->InSyscallInfo = 0;
++    if (Frame->SignalHandlerRefCounter == 1) {
++      ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
++    }
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -289,8 +297,12 @@
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Not going back to the syscall or the block that was interrupted: leave its stack too, or each time would take some.
++    // (In a nested signal, returning from the outer one does it.)
++    Frame->InSyscallInfo = 0;
++    if (Frame->SignalHandlerRefCounter == 1) {
++      ArchHelpers::Context::SetSp(ucontext, Frame->ReturningStackLocation);
++    }
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -189,7 +189,7 @@
+   Context->FPStateLocation = 0;
+   Context->UContextLocation = 0;
+   Context->SigInfoLocation = 0;
+-  Context->InSyscallInfo = 0;
++  Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+ 
+   // Store fault to top status and then reset it
+   Context->FaultToTopAndGeneratedException = Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException;
+@@ -278,6 +278,7 @@
+ 
+   // Reset the guest state
+   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
++  Thread->CurrentFrame->InSyscallInfo = Context->InSyscallInfo;
+ 
+   if (Context->UContextLocation) {
+     auto Frame = Thread->CurrentFrame;
+@@ -335,10 +336,6 @@
+     SpillSRA(Thread, ucontext, IgnoreMask);
+ 
+     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
+-
+-    // We are leaving the syscall information behind. Make sure to store the previous state.
+-    ContextBackup->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+-    Thread->CurrentFrame->InSyscallInfo = 0;
+   } else {
+     if (!IsAddressInDispatcher(OldPC)) {
+       // This is likely to cause issues but in some cases it isn't fatal
+@@ -352,6 +349,9 @@
+     }
+   }
+ 
++  // The handler is not in the syscall this interrupted, if it did. Returning from it restores this.
++  Frame->InSyscallInfo = 0;
++
+   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
+   uint64_t NewGuestSP = OldGuestSP;
+ 
+@@ -633,8 +633,14 @@
+   auto SigInfo = *static_cast<siginfo_t*>(Info);
+ 
+   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
++  // A handler may only see the guest's state where a block starts (the JIT checks for signals there) or in a syscall. Within
++  // a block it is between instructions, with RIP known for only some of them, and when FEX has just translated or linked a
++  // block RIP is still the last one's. That went unnoticed as long as the handler returned to where it was, but Go's
++  // runtime moves RIP to stop a goroutine, and resumes it from the state it was shown.
++  const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(UContext));
++  const bool InSyscall = Thread->CurrentFrame->InSyscallInfo != 0 && !InJIT;
+   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+-    if (!MustDeferSignal) {
++    if (!MustDeferSignal && (InJIT || InSyscall)) {
+       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
+       // Pull a signal frame off the stack.
+ 
+@@ -664,7 +670,7 @@
+       //  - No need to mprotect, it is already RW
+     } else {
+ #ifdef ARCHITECTURE_arm64
+-      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
++      // If RefCount != 0 then that means we hit an access with nested signal-deferring sections. Otherwise the next block is next.
+       // Increment the PC past the `str zr, [x1]` to continue code execution until we reach the outermost section.
+       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
+       return;
+@@ -674,7 +680,7 @@
+       ERROR_AND_DIE_FMT("X86 shouldn't hit this InterruptFaultPage");
+ #endif
+     }
+-  } else if (IsAsyncSignal(&SigInfo, Signal) && MustDeferSignal) {
++  } else if (IsAsyncSignal(&SigInfo, Signal) && (MustDeferSignal || !InSyscall)) {
+     // If the signal is asynchronous (as determined by si_code) and FEX is in a state of needing
+     // to defer the signal, then add the signal to the thread's signal queue.
+     LOGMAN_THROW_A_FMT(ThreadObject->SignalInfo.DeferredSignalFrames.size() != ThreadObject->SignalInfo.DeferredSignalFrames.capacity(),
+@@ -1073,7 +1079,7 @@
+   if (Thread->Thread) {
+     // Reserve a small amount of deferred signal frames. Usually the stack won't be utilized beyond
+     // 1 or 2 signals but add a few more just in case.
+-    Thread->SignalInfo.DeferredSignalFrames.reserve(8);
++    Thread->SignalInfo.DeferredSignalFrames.reserve(MAX_SIGNALS);
+   }
+ }
+ 
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -841,12 +841,16 @@
+   // Walk the signals we have that are required and make sure to remove it from the mask
+   // This'll likely be SIGILL, SIGBUS, SIG63
+ 
+-  // If the guest has masked some signals then we need to also mask those signals
++  // Any other signal waits until the host's handler is done, whatever the guest masks: one that came in between would be
++  // deferred with the mask of that handler, and returning from the guest's handler for it would leave that in place. With
++  // SIGBUS masked the next unaligned atomic access is fatal. What faults can raise stays unmasked, as those may not be
++  // marked as required yet.
++  constexpr uint64_t Faults =
++    (1ULL << (SIGILL - 1)) | (1ULL << (SIGTRAP - 1)) | (1ULL << (SIGBUS - 1)) | (1ULL << (SIGFPE - 1)) | (1ULL << (SIGSEGV - 1));
++  SignalHandler.HostAction.sa_mask = ~Faults;
+   for (size_t i = 1; i < HostHandlers.size(); ++i) {
+     if (HostHandlers[i].Required.load(std::memory_order_relaxed)) {
+       SignalHandler.HostAction.sa_mask &= ~(1ULL << (i - 1));
+-    } else if (SigIsMember(&SignalHandler.GuestAction.sa_mask, i)) {
+-      SignalHandler.HostAction.sa_mask |= (1ULL << (i - 1));
+     }
+   }
+ 

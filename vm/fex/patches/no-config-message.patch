@@ -1,0 +1,10 @@
+--- a/FEXCore/Source/Interface/Config/Config.cpp
++++ b/FEXCore/Source/Interface/Config/Config.cpp
+@@ -113,7 +113,6 @@
+   fextl::string ConfigFile = GetConfigDirectory(Global);
+ 
+   if (!Global && !FHU::Filesystem::Exists(ConfigFile) && !FHU::Filesystem::CreateDirectories(ConfigFile)) {
+-    LogMan::Msg::DFmt("Couldn't create config directory: '{}'", ConfigFile);
+     // Let's go local in this case
+     return fextl::fmt::format("./{}.json", Program);
+   }

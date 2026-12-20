@@ -1,0 +1,15 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Thread.cpp
+@@ -511,6 +511,12 @@
+                             return FEX::HLE::_SyscallHandler->SeccompEmulator.Handle(Frame, Operation, 0, reinterpret_cast<void*>(arg3));
+                           }
+                           case PR_GET_SECCOMP: return FEX::HLE::_SyscallHandler->SeccompEmulator.GetSeccomp(Frame);
++                          // No new executable memory, which many of systemd's services ask for (MemoryDenyWriteExecute=):
++                          // FEX itself couldn't go on, as it runs programs by generating code. Say what a kernel
++                          // without it says.
++                          case 65: // PR_SET_MDWE
++                          case 66: // PR_GET_MDWE
++                            return -EINVAL;
+                           case PR_GET_AUXV: {
+                             if (arg4 || arg5) {
+                               return -EINVAL;

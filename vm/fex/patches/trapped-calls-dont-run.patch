@@ -1,0 +1,47 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+@@ -437,7 +437,8 @@
+     Info.si_arch = Arch;
+ 
+     SignalDelegation->QueueSignal(::getpid(), ::gettid(), SIGSYS, &Info, true);
+-    break;
++    // The handler has run by now. The syscall must not: its result is what the handler left in RAX.
++    return {true, Frame->State.gregs[FEXCore::X86State::REG_RAX]};
+   }
+   case SECCOMP_RET_ERRNO: {
+     // errno return is clamped.
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -206,6 +206,10 @@
+       const auto modulo_i = (i + CurrentOffset) % 8;
+       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], sizeof(Frame->State.mm[0]));
+     }
++  } else {
++    // In a syscall the state is all in memory, so RAX can be changed: the result of one that seccomp trapped.
++    // shortcut: only RAX, as no handler is known to need more.
++    Frame->State.gregs[FEXCore::X86State::REG_RAX] = guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RAX];
+   }
+ }
+ 
+@@ -288,6 +292,10 @@
+       const auto modulo_i = (i + CurrentOffset) % 8;
+       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+     }
++  } else {
++    // In a syscall the state is all in memory, so RAX can be changed: the result of one that seccomp trapped.
++    // shortcut: only RAX, as no handler is known to need more.
++    Frame->State.gregs[FEXCore::X86State::REG_RAX] = guest_uctx->sc.ax;
+   }
+ }
+ 
+@@ -371,6 +379,10 @@
+       const auto modulo_i = (i + CurrentOffset) % 8;
+       memcpy(&Frame->State.mm[modulo_i], &fpstate->_st[i], 10);
+     }
++  } else {
++    // In a syscall the state is all in memory, so RAX can be changed: the result of one that seccomp trapped.
++    // shortcut: only RAX, as no handler is known to need more.
++    Frame->State.gregs[FEXCore::X86State::REG_RAX] = guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_RAX];
+   }
+ }
+ 

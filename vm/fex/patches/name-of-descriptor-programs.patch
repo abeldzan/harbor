@@ -1,0 +1,26 @@
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -523,8 +523,10 @@
+       FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, Program.ProgramPath);
+       FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_CONFIG_NAME, Program.ProgramName);
+     } else {
+-      // Anonymous program.
+-      FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, "<Anonymous>");
++      // Anonymous program. Its name is what /proc/self/exe shows: static glibc programs stop if that isn't a path.
++      char Path[PATH_MAX];
++      const auto Size = readlink(fextl::fmt::format("/proc/self/fd/{}", FEXFD).c_str(), Path, sizeof(Path));
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_FILENAME, Size > 0 ? std::string_view(Path, Size) : "<Anonymous>");
+       FEXCore::Config::Set(FEXCore::Config::CONFIG_APP_CONFIG_NAME, "<Anonymous>");
+     }
+   } else {
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -459,7 +459,7 @@
+     if (*OldArgv) {
+       // The direct fallback uses the executable path as argv[0]. An FD-backed load uses the
+       // binfmt preserve-argv0 layout, so the caller-supplied argv[0] has to stay in the vector.
+-      if (!NeedsLoaderFD) {
++      if (!NeedsLoaderFD && !(IsFDExec && !IsShebang)) {
+         ++OldArgv;
+       }
+       while (*OldArgv) {

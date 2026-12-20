@@ -1,0 +1,12 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -348,7 +348,8 @@
+       }
+     }
+ 
+-    if (!IsBinfmtCompatible || NeedsFDCopy) {
++    // Not for a script that is only here to pass on its seccomp filters: it has no FD.
++    if ((IsFDExec && !(IsBinfmtCompatible || IsOtherELF)) || NeedsFDCopy || NeedsLoaderFD) {
+       if (NeedsFDCopy) {
+         // FEX needs the FD to live past execve when binfmt_misc isn't used,
+         // so duplicate the FD if FD_CLOEXEC is set, which removes the FD_CLOEXEC flag.

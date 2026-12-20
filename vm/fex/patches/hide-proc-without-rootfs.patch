@@ -1,0 +1,14 @@
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -1280,10 +1280,8 @@
+   if (Result >= 0) {
+     RootFSFDInode = Buffer.st_ino;
+   } else {
+-    // Probably in a strict sandbox
++    // Probably in a strict sandbox, or there is no RootFS
+     RootFSFDInode = 0;
+-    ProcFDInode = 0;
+-    return;
+   }
+ 
+   // And track the ProcFSFD itself
