@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import HarborScreen
 import ImageIO
@@ -9,7 +10,12 @@ import UniformTypeIdentifiers
 /// socket the app uses (HarborScreen), next to the app if it's open. A place is a pixel of the picture, which is the
 /// screen made at most `largest`.
 public final class DesktopControl: @unchecked Sendable {
-    public static let largest = CGSize(width: 1280, height: 800)
+    /// What Anthropic advises for computer use: larger pictures cost an agent more tokens on every step, and `picture`
+    /// takes a part up close for what's too small to read.
+    public static let largest = CGSize(width: 1024, height: 768)
+
+    /// Whether Linux drew anything since then: when it didn't, a picture shows nothing new.
+    public func changed(since: Date) -> Bool { state.withLock { lastFrame > since } }
 
     /// The picture's size for a screen of this size: all of it, scaled down to fit `largest`.
     public static func fit(_ screen: CGSize) -> CGSize {
@@ -21,6 +27,9 @@ public final class DesktopControl: @unchecked Sendable {
     private let fd: Int32
     private let state = NSCondition()
     private var screen = CGSize.zero, generation: UInt32 = 0, frame = -1, open = true
+    /// Who else looks at the screen; nil from a harbor-desktop older than that message, which may have someone.
+    private var viewers: Int?
+    private var lastFrame = Date.distantPast
 
     public init(_ d: Desktop) throws {
         desktop = d
@@ -30,6 +39,8 @@ public final class DesktopControl: @unchecked Sendable {
         // It keeps telling about frames; reading them keeps it from cutting this off as an app that stopped reading.
         Thread { [self] in receive() }.start()
         guard wait(10, until: { screen != .zero }) else { throw VM.Failure("\(d.name) has no screen yet: it may be starting.") }
+        _ = wait(1, until: { frame >= 0 })  // the frame it shows now, which comes next, mustn't count as a change after an action
+
     }
 
     private func receive() {
@@ -39,7 +50,8 @@ public final class DesktopControl: @unchecked Sendable {
             state.lock()
             switch Int(m.type) {
             case screen_surfaces: (generation, screen, frame) = (UInt32(bitPattern: m.v.0), CGSize(width: Int(m.v.1), height: Int(m.v.2)), -1)
-            case screen_frame where UInt32(bitPattern: m.v.0) == generation: frame = Int(m.v.1)
+            case screen_frame where UInt32(bitPattern: m.v.0) == generation: (frame, lastFrame) = (Int(m.v.1), Date())
+            case screen_viewers: viewers = Int(m.v.0)
             default: break
             }
             state.broadcast()
@@ -65,7 +77,8 @@ public final class DesktopControl: @unchecked Sendable {
     // MARK: Looking
 
     /// What the screen shows, at `size` (Linux draws the pointer itself only in some desktops).
-    public func picture() throws -> CGImage {
+    /// With `region`, a part of it (in the places of the whole picture), from the screen's own pixels: up close.
+    public func picture(region: CGRect? = nil) throws -> CGImage {
         guard wait(5, until: { frame >= 0 }) else { throw VM.Failure("\(desktop.name)'s screen shows nothing yet.") }
         let (g, k) = state.withLock { (generation, frame) }
         var out = [Unmanaged<IOSurfaceRef>?](repeating: nil, count: screen_surface_count), got: UInt32 = 0
@@ -83,11 +96,21 @@ public final class DesktopControl: @unchecked Sendable {
         let order = IOSurfaceGetPixelFormat(s) == 0x5247_4241  // 'RGBA', else BGRA
             ? CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
             : CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        let to = Self.fit(CGSize(width: w, height: h))
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let provider = CGDataProvider(data: Data(bytes: IOSurfaceGetBaseAddress(s), count: row * h) as CFData),
-              let full = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
-                                 bitmapInfo: CGBitmapInfo(rawValue: order), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent),
+              let whole = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: order), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        else { throw VM.Failure("couldn't read \(desktop.name)'s screen.") }
+        var full = whole
+        if let region {
+            let f = CGFloat(w) / Self.fit(CGSize(width: w, height: h)).width
+            let part = CGRect(x: region.minX * f, y: region.minY * f, width: region.width * f, height: region.height * f).integral
+                .intersection(CGRect(x: 0, y: 0, width: w, height: h))
+            guard part.width >= 1, part.height >= 1, let cut = whole.cropping(to: part) else { throw VM.Failure("that region is off the screen.") }
+            full = cut
+        }
+        let to = Self.fit(CGSize(width: full.width, height: full.height))
+        guard
               let c = CGContext(data: nil, width: Int(to.width), height: Int(to.height), bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { throw VM.Failure("couldn't read \(desktop.name)'s screen.") }
@@ -117,8 +140,35 @@ public final class DesktopControl: @unchecked Sendable {
     /// What the actions are for, in a few words, shown under the agent's pointer in the app.
     public var intent: String?
 
-    /// Tells the app what comes, then gives its pointer the time to get there, so that a person sees where it acts.
-    /// shortcut: waits even when no app shows the screen, have the VM say whether one does if agents need the speed
+    /// What the agent saw last, kept as a hash in the desktop's folder: each hb screen is a process of its own.
+    private var seenFile: URL { Desktops.file(desktop, "screen-seen") }
+    private static func hash(_ image: CGImage) -> String {
+        guard let data = image.dataProvider?.data as Data? else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Keeps that the agent saw this picture, or the screen as it is now.
+    public func saw(_ image: CGImage? = nil) {
+        guard let image = image ?? (try? picture()) else { return }
+        try? Self.hash(image).write(to: seenFile, atomically: true, encoding: .utf8)
+    }
+
+    /// Whether the screen already differs from what the agent saw last: what it waits for may have come while it thought.
+    public func differs() -> Bool {
+        guard let seen = try? String(contentsOf: seenFile, encoding: .utf8), let now = try? picture() else { return false }
+        return Self.hash(now) != seen
+    }
+
+    /// Waits for the screen to change after an action made then, and to stop changing, a short while at most, so a
+    /// picture shows what it did. Apps can take most of a second to start drawing a menu, and seconds to open.
+    public func settle(since: Date, within: Double = 1.5) {
+        let first = Date(timeIntervalSinceNow: within), end = Date(timeIntervalSinceNow: within + 1.5)
+        while Date() < first, !changed(since: since) { usleep(20_000) }
+        while Date() < end, state.withLock({ Date().timeIntervalSince(lastFrame) }) < 0.2 { usleep(20_000) }
+    }
+
+    /// Tells the app what comes, then, while a window shows the screen, gives its pointer the time to get there, so
+    /// that a person sees where it acts.
     private func show(_ action: Int, at p: CGPoint? = nil, to end: CGPoint? = nil, way: Int32 = -1, detail: String = "") throws {
         let f = size
         func part(_ v: CGFloat, _ of: CGFloat) -> Int32 { Int32(min(max(v / of, 0), 1) * 32767) }
@@ -128,7 +178,8 @@ public final class DesktopControl: @unchecked Sendable {
                                size: UInt32(text.count))
         let sent = text.withUnsafeBytes { screen_send(fd, m, $0.baseAddress, true) }
         guard sent else { throw VM.Failure("\(desktop.name)'s screen went away.") }
-        usleep(action == screen_show_type || action == screen_show_key ? 250_000 : 550_000)
+        guard state.withLock({ viewers }) != 0 else { return }
+        usleep(action == screen_show_type || action == screen_show_key ? 150_000 : 350_000)
     }
 
     public func move(_ p: CGPoint) throws {
@@ -144,9 +195,9 @@ public final class DesktopControl: @unchecked Sendable {
         }
     }
 
-    private func go(_ p: CGPoint) throws {
+    private func go(_ p: CGPoint, pause: UInt32 = 30_000) throws {
         try send(screen_move, Int(p.x / size.width * 32767), Int(p.y / size.height * 32767))
-        usleep(30_000)
+        usleep(pause)
     }
 
     /// Buttons: 0 left, 1 right, 2 middle. `holding` is keys held down meanwhile, as `ctrl+shift`.
@@ -157,10 +208,10 @@ public final class DesktopControl: @unchecked Sendable {
         try show(action, at: p, detail: holding ?? "")
         try go(p)
         for c in held { try send(screen_key, c, 1); usleep(pace) }
-        for _ in 0..<count {
+        for k in 0..<count {
+            if k > 0 { usleep(60_000) }
             try send(screen_button, button, 1)
             try send(screen_button, button, 0)
-            usleep(60_000)
         }
         for c in held.reversed() { try send(screen_key, c, 0); usleep(pace) }
     }
@@ -174,7 +225,7 @@ public final class DesktopControl: @unchecked Sendable {
         // In steps, as a hand moves: some programs only start a drag once the pointer moved a little.
         for k in 1...20 {
             let t = CGFloat(k) / 20
-            try go(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+            try go(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), pause: 15_000)
         }
         try send(screen_button, 0, 0)
     }

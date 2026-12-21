@@ -43,7 +43,7 @@ Add `--intel` to either `hb new` for an x86-64 one.
 Windows' too, from a script or an agent. The desktop has to be on; Harbor's window doesn't have to be open.
 
 ```sh
-hb screen win shot screen.png      # a picture of it, at most 1280×800
+hb screen win shot screen.png      # a picture of it, at most 1024×768
 hb screen win click 590 786        # places are pixels of that picture
 hb screen win type "notepad"
 hb screen win key enter            # keys together are joined by +: ctrl+alt+t
@@ -51,7 +51,7 @@ hb screen win key enter            # keys together are joined by +: ctrl+alt+t
 
 | Action | What it does |
 |---|---|
-| `shot FILE.png` | Save a picture of the screen |
+| `shot FILE.png` | Save a picture of the screen. Add `X Y WIDTH HEIGHT` for that part up close, from the screen's own pixels |
 | `click X Y` | Click. Add `right` or `middle` for another button, `double` for a double click, and keys to hold, like `shift` or `ctrl+shift` |
 | `move X Y` | Move the pointer |
 | `drag X Y X2 Y2` | Press the left button, move, and let go |
@@ -62,7 +62,11 @@ hb screen win key enter            # keys together are joined by +: ctrl+alt+t
 While Harbor shows the desktop, you see the agent at work: its own purple pointer glides to each place a moment before
 it acts, a ring marks each click (two for a double click, an orange square for a right click), and a label names the
 kind of action, the keys or what it types. `--intent WORDS` right after the desktop's name, or `intent` in the MCP
-tools, puts a caption under the pointer, as `hb screen win --intent "Opening Notepad" click 590 786`.
+tools, puts a caption under the pointer, as `hb screen win --intent "Opening Notepad" click 590 786`. The pointer waits for you only while
+Harbor shows the desktop; otherwise actions go at full speed.
+
+`--shot FILE.png` right after the desktop's name saves a picture once the screen stops changing after the action, so
+one command acts and shows the result, or says the screen didn't change. The MCP tools do this by themselves.
 
 ## AI agents
 

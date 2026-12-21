@@ -10,6 +10,7 @@ enum {
     screen_surfaces = 1,  // generation, width, height: frames are now drawn into other surfaces (see screen_fetch)
     screen_frame = 2,     // generation, index: this surface holds the newest frame
     screen_cursor = 3,    // width, height, hot x, hot y, and BGRA premultiplied pixels; no pixels hide the pointer
+    screen_viewers = 4,   // how many others are connected, as the app's windows that show it: first, to each one that connects
     // From the app. v:
     screen_key = 16,      // Linux key code, down
     screen_move = 17,     // x, y, from 0 to 32767 across the screen

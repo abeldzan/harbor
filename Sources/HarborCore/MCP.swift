@@ -10,7 +10,7 @@ public enum MCP {
         var properties: [String: Any] = ["name": nameProperty]
         var required = ["name"]
         let annotations: [String: Any]
-        /// It answers with a picture: a PNG file the command is given last.
+        /// It answers with a picture: the PNG file its command names with `picture`, when it does.
         var image = false
         /// The hb command it is, and how many seconds it may take.
         let command: ([String: Any]) throws -> (args: [String], timeout: Double)
@@ -30,8 +30,11 @@ public enum MCP {
         set up, so install what it needs first in another machine, or leave the network on), and temporary true. \
         snapshot a machine before a risky step, and rollback to undo everything since, even after a temporary one is gone.
         A desktop (in list with "desktop": Linux or Windows, with a screen) is used as a person would: desktop_screenshot \
-        shows its screen, and places for desktop_click and the others are pixels of that picture. Take one after acting \
-        to see what happened. In a Linux desktop, run is quicker than clicking for anything a command does.
+        shows its screen, and places for desktop_click and the others are pixels of that picture. Each of them answers \
+        with a picture of the screen once it settles (or says it didn't change), so look at that rather than taking another. \
+        For an app that is still opening or a page still loading, desktop_screenshot with wait answers once it has, rather than sleeping. \
+        In a Linux desktop, run \
+        is quicker than clicking for anything a command does.
         guide returns the whole guide to Harbor: read it before working with desktops, sandboxes, or addresses and ports.
         """
 
@@ -49,14 +52,16 @@ public enum MCP {
         "name": ["type": "string", "description": "A desktop from list."],
         "x": ["type": "integer", "description": "Pixels from the left of desktop_screenshot's picture."],
         "y": ["type": "integer", "description": "Pixels from its top."],
+        "screenshot": ["type": "boolean", "description": "Answer with a picture of the screen once it settles (default true). false is quicker, for an action you follow right away without looking."],
         "intent": ["type": "string", "description": "What this step is for, in a few words, as \"Opening Settings\": the person watching the desktop sees it under your pointer."],
     ]
     static func screen(_ tool: String, _ description: String, properties: [String: Any] = [:], required: [String] = [],
                        _ action: @escaping ([String: Any]) throws -> [String]) -> Tool {
         Tool(name: tool, description: description, properties: placeProperties.merging(properties) { $1 }, required: ["name"] + required,
-             annotations: ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]) { a in
+             annotations: ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true], image: true) { a in
             let intent = (a["intent"] as? String).flatMap { $0.isEmpty ? nil : ["--intent", $0] } ?? []
-            return (["screen", try name(a)] + intent + (try action(a)), 300)
+            let shot = a["screenshot"] as? Bool == false ? [] : ["--shot", picture]
+            return (["screen", try name(a)] + intent + shot + (try action(a)), 300)
         }
     }
 
@@ -126,8 +131,17 @@ public enum MCP {
         },
         Tool(name: "desktop_screenshot",
              description: "A picture of a desktop's screen, Linux's or Windows', at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height)). "
-                 + "Places for the other desktop_ tools are its pixels.",
-             properties: ["name": placeProperties["name"]!], annotations: readOnly, image: true) { (["screen", try name($0), "shot"], 60) },
+                 + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture.",
+             properties: ["name": placeProperties["name"]!,
+                          "region": ["type": "array", "items": ["type": "integer"], "minItems": 4, "maxItems": 4,
+                                     "description": "x, y, width, height in the whole picture."],
+                          "wait": ["type": "number", "description": "Seconds to wait at most for the screen to change and settle first, as while an app opens or a page loads; it answers as soon as it has, or at once if the screen changed since the last picture."]],
+             annotations: readOnly, image: true) { a in
+            let region = (a["region"] as? [NSNumber])?.map { "\($0.intValue)" } ?? []
+            guard region.isEmpty || region.count == 4 else { throw Bad(message: "region: x, y, width, height.") }
+            let wait = (a["wait"] as? NSNumber).map { ["--wait", "\(min(30, max(0, $0.doubleValue)))"] } ?? []
+            return (["screen", try name(a)] + wait + ["shot", picture] + region, 60)
+        },
         screen("desktop_click", "Click at a place on a desktop's screen.",
                properties: ["button": ["type": "string", "enum": ["left", "right", "middle"], "description": "left if left out."],
                             "double": ["type": "boolean", "description": "A double click."],
@@ -171,6 +185,9 @@ public enum MCP {
     static let cachedMethods: Set = ["server/discover", "tools/list", "resources/list", "resources/read", "skills/list", "skills/get"]
 
     static let serverInfo = ["name": "harbor", "version": "1"]
+
+    /// Stands for the picture's file in a tool's command.
+    static let picture = "{picture}"
 
     static func encode(_ object: [String: Any]) -> String { String(decoding: JSON.encode(object), as: UTF8.self) }
 
@@ -224,7 +241,7 @@ public enum MCP {
             do {
                 var (args, timeout) = try tool.command(params["arguments"] as? [String: Any] ?? [:])
                 let picture = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString).png")
-                if tool.image { args.append(picture.path) }
+                args = args.map { $0 == MCP.picture ? picture.path : $0 }
                 defer { try? FileManager.default.removeItem(at: picture) }
                 let r = run(args, timeout)
                 var text = r.output.isEmpty ? "(no output)" : r.output

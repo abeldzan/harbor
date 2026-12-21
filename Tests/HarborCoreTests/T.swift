@@ -718,8 +718,8 @@ func fileBrowserUploads() async throws {
     #expect(LinuxKeys.typing("/")! == (53, false))
     #expect(LinuxKeys.typing("?")! == (53, true))
     #expect(LinuxKeys.typing("é") == nil)
-    #expect(DesktopControl.fit(CGSize(width: 2560, height: 1600)) == CGSize(width: 1280, height: 800))
-    #expect(DesktopControl.fit(CGSize(width: 3840, height: 1080)) == CGSize(width: 1280, height: 360))
+    #expect(DesktopControl.fit(CGSize(width: 2560, height: 1600)) == CGSize(width: 1024, height: 640))
+    #expect(DesktopControl.fit(CGSize(width: 3840, height: 1080)) == CGSize(width: 1024, height: 288))
     #expect(DesktopControl.fit(CGSize(width: 1024, height: 768)) == CGSize(width: 1024, height: 768))  // never larger
 }
 
@@ -736,22 +736,32 @@ func fileBrowserUploads() async throws {
     let content = JSON.decode(Data(reply.utf8))!.dict("result")["content"] as! [[String: Any]]
     #expect(content.last?["type"] as? String == "image" && content.last?["data"] as? String == "iVBORw==")
 
-    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":10,"y":20,"button":"right","double":true}}}"#) { args, _ in
+    // An action answers with a picture too, of the screen once it settles: one call to act and see.
+    let clicked = MCP.reply(to: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":10,"y":20,"button":"right","double":true}}}"#) { args, _ in
         ran = args
+        try? Data([0x89, 0x50, 0x4E, 0x47]).write(to: URL(fileURLWithPath: args[3]))
         return (0, "")
-    }
-    #expect(ran == ["screen", "win", "click", "10", "20", "right", "double"])
-    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":1,"y":2,"keys":"ctrl+shift"}}}"#) { args, _ in
+    }!
+    #expect(ran.count == 9 && Array(ran.prefix(3)) == ["screen", "win", "--shot"] && ran[3].hasSuffix(".png"))
+    #expect(Array(ran.suffix(5)) == ["click", "10", "20", "right", "double"])
+    #expect((JSON.decode(Data(clicked.utf8))!.dict("result")["content"] as! [[String: Any]]).last?["type"] as? String == "image")
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":1,"y":2,"keys":"ctrl+shift","screenshot":false}}}"#) { args, _ in
         ran = args
         return (0, "")
     }
     #expect(ran == ["screen", "win", "click", "1", "2", "left", "ctrl+shift"])
-    // What it's for goes before the action, for the app to show under the agent's pointer.
-    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_type","arguments":{"name":"win","text":"hi","intent":"Naming the file"}}}"#) { args, _ in
+    // What it's for goes before the action, for the app to show under the agent's pointer; nothing comes after the text.
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_type","arguments":{"name":"win","text":"hi","intent":"Naming the file","screenshot":false}}}"#) { args, _ in
         ran = args
         return (0, "")
     }
     #expect(ran == ["screen", "win", "--intent", "Naming the file", "type", "hi"])
+    // wait: the picture once an opening app has drawn, rather than the agent sleeping a fixed time.
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{"name":"win","wait":8}}}"#) { args, _ in
+        ran = args
+        return (0, "")
+    }
+    #expect(Array(ran.prefix(5)) == ["screen", "win", "--wait", "8.0", "shot"])
 }
 
 @Test func machineOptionsLiveInLabels() {

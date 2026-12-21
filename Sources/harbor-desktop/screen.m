@@ -363,6 +363,7 @@ static void serve_client(int fd) {
         // What it needs to draw the screen as it is now.
         if (waiting) copy_newest();
         clients[client_count++] = fd;
+        screen_send(fd, (struct screen_message){screen_viewers, {client_count - 1}}, NULL, false);
         if (pool[0]) screen_send(fd, (struct screen_message){screen_surfaces, {(int)generation, width, height}}, NULL, false);
         if (pool[0] && cur >= 0) screen_send(fd, (struct screen_message){screen_frame, {(int)generation, cur}}, NULL, false);
         if (pointer.v[0]) screen_send(fd, pointer, pointer_pixels.bytes, false);

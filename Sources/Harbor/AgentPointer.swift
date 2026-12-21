@@ -133,7 +133,7 @@ final class AgentPointer {
             return shown ? 0 : 0.2
         }
         let distance = hypot(p.x - from.x, p.y - from.y)
-        let time = min(0.48, max(0.22, 0.18 + Double(distance) / 1800))
+        let time = min(0.3, max(0.15, 0.12 + Double(distance) / 2500))  // hb waits 0.35 s
         let a = CABasicAnimation(keyPath: "position")
         a.fromValue = marker.presentation()?.position ?? from
         a.toValue = p
@@ -207,7 +207,7 @@ final class AgentPointer {
     /// Held down from one place to the other, in the time hb's drag takes, leaving a line that fades.
     private func drag(from a: CGPoint, to b: CGPoint, after delay: Double) {
         at = b
-        let time = 0.62
+        let time = 0.32
         // Once the pointer is there: an animation of its place waiting meanwhile would stop the glide.
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in
             let path = CGMutablePath()

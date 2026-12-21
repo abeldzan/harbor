@@ -117,10 +117,17 @@ public enum Skill {
 
         Work the screen as a person does, in a loop:
 
-        1. **Look**: `desktop_screenshot`. Places are pixels of that picture, at most 1280×800.
+        1. **Look**: `desktop_screenshot`, once at the start. Places are pixels of that picture, at most 1024×768.
+           For text too small to read, `region: [x, y, width, height]` shows that part up close (`hb screen DESKTOP
+           shot FILE.png X Y W H`); places stay those of the whole picture.
         2. **Act** once: click, type or press keys where the picture shows the target.
-        3. **Look again** after each action that changes the screen, since windows take a moment to open, focus
-           moves, and dialogs appear. Act on the new picture.
+        3. **Look at what it answers**: each action returns a picture of the screen once it stops changing, or says
+           it didn't change, as after a move: the pointer isn't in pictures (from a
+           shell: `hb screen DESKTOP --shot FILE.png ACTION`). Act on that picture; windows open, focus moves and
+           dialogs appear. `screenshot: false` skips it, for a step you follow right away without looking, such as
+           typing into a field you just clicked. An app opening or a page loading can take seconds more:
+           `desktop_screenshot` with `wait: 10` answers as soon as the screen has changed and settled, rather than
+           sleeping a fixed time (`hb screen DESKTOP --wait 10 shot FILE.png`).
 
         Keys go to whatever has the focus, so look before pressing them: `alt+f4` with no window focused opens
         Windows' shut-down dialog. Keys joined by `+` are pressed together (`ctrl+shift+t`), and a space separates

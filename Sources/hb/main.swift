@@ -34,11 +34,14 @@ let usage = """
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
 
-      hb screen DESKTOP [--intent WORDS] ACTION
+      hb screen DESKTOP [--intent WORDS] [--shot FILE.png] [--wait SECONDS] ACTION
                                        see and use a desktop's screen, Windows' too. Places are pixels of
                                        its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). Harbor shows the
-                                       agent's pointer going there first, and WORDS under it. ACTION:
-                                         shot FILE.png              a picture of it
+                                       agent's pointer going there first, and WORDS under it; --shot saves a
+                                       picture once the screen settles after it. ACTION:
+                                         shot FILE.png [X Y W H]    a picture of it, or of that part up close; with
+                                                                --wait, once it changes and settles, as an app opens
+                                                                (at once if it changed since the last picture)
                                          click X Y [right|middle] [double] [KEYS]   KEYS held, like ctrl+shift
                                          move X Y | drag X Y X2 Y2
                                          scroll X Y up|down|left|right [NOTCHES]
@@ -339,9 +342,13 @@ case "debug":
 case "screen":
     guard args.count >= 2 else { fail("hb screen DESKTOP ACTION: hb help shows them.") }
     guard let d = desktops.first(where: { $0.name == args[0] }) else { fail("no desktop is named \(args[0]). hb ls shows what there is.") }
-    // --intent WORDS, right after the desktop: shown under the agent's pointer in the app.
-    var intent: String?
-    if args[1] == "--intent", args.count >= 4 { intent = args[2]; args.removeSubrange(1...2) }
+    // Right after the desktop: --intent WORDS, shown under the agent's pointer in the app, and --shot FILE.png, a
+    // picture once the screen settles after the action, and --wait SECONDS, how long shot waits for the screen to change.
+    var intent: String?, shot: String?, wait: Double?
+    while args.count >= 4, ["--intent", "--shot", "--wait"].contains(args[1]) {
+        switch args[1] { case "--intent": intent = args[2]; case "--shot": shot = args[2]; default: wait = Double(args[2]) }
+        args.removeSubrange(1...2)
+    }
     let action = args[1], rest = Array(args.dropFirst(2))
     func place(_ k: Int) -> CGPoint {
         guard k + 1 < rest.count, let x = Double(rest[k]), let y = Double(rest[k + 1]) else { fail("hb screen \(d.name) \(action) X Y...") }
@@ -350,11 +357,15 @@ case "screen":
     do {
         let screen = try DesktopControl(d)
         screen.intent = intent
+        let started = Date()
         switch action {
         case "shot":
-            guard let path = rest.first else { fail("hb screen \(d.name) shot FILE.png") }
-            let image = try screen.picture()
+            guard let path = rest.first else { fail("hb screen \(d.name) shot FILE.png [X Y WIDTH HEIGHT]") }
+            if let wait { screen.differs() ? screen.settle(since: .distantPast, within: 0) : screen.settle(since: started, within: wait) }
+            let region = rest.count >= 5 ? CGRect(origin: place(1), size: CGSize(width: Double(rest[3]) ?? 0, height: Double(rest[4]) ?? 0)) : nil
+            let image = try screen.picture(region: region)
             try DesktopControl.png(image, to: URL(fileURLWithPath: path))
+            if region == nil { screen.saw(image) }
             print("\(path): \(image.width)×\(image.height)")
         case "click":
             let button = rest.contains("right") ? 1 : rest.contains("middle") ? 2 : 0
@@ -372,6 +383,17 @@ case "screen":
             guard !rest.isEmpty else { fail("hb screen \(d.name) key KEYS...") }
             for k in rest { try screen.keys(k) }
         default: fail("no screen action \(action): hb help shows them.")
+        }
+        if let shot, action != "shot" {
+            screen.settle(since: started)
+            // The pointer isn't in pictures, so after a move, for one, there's often nothing new to see.
+            guard screen.changed(since: started) else { print("The screen didn't change."); break }
+            let image = try screen.picture()
+            try DesktopControl.png(image, to: URL(fileURLWithPath: shot))
+            screen.saw(image)
+            print("\(shot): \(image.width)×\(image.height)")
+        } else if action != "shot" {
+            screen.saw()  // before what it does shows, so that a shot with --wait after it waits for that
         }
     } catch { fail("\(error)") }
 
