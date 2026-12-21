@@ -10,6 +10,10 @@ struct DesktopScreen: NSViewRepresentable {
     let desktop: Desktop
     /// Keyboard shortcuts macOS would take, such as ⌘Space and ⌘Tab, go to Linux too.
     var allShortcuts = false
+    /// Whether this Mac's mouse and keyboard reach it; without them, it's only watched.
+    var controlling = true
+    /// An AI agent is about to act on it.
+    var onAgent: () -> Void = {}
     var onGone: () -> Void = {}
     /// When the screen is put in a window.
     var onWindow: (NSWindow) -> Void = { _ in }
@@ -17,6 +21,8 @@ struct DesktopScreen: NSViewRepresentable {
     func makeNSView(context: Context) -> DesktopScreenView { DesktopScreenView(desktop) }
     func updateNSView(_ view: DesktopScreenView, context: Context) {
         view.allShortcuts = allShortcuts
+        view.controlling = controlling
+        view.onAgent = onAgent
         view.onGone = onGone
         view.onWindow = onWindow
     }
@@ -42,7 +48,21 @@ final class DesktopScreenView: NSView {
     private var hotKeys: UnsafeMutableRawPointer?
     var onGone: () -> Void = {}
     var onWindow: (NSWindow) -> Void = { _ in }
+    var onAgent: () -> Void = {}
     var allShortcuts = false { didSet { takeShortcuts() } }
+    /// Off, the Mac's mouse and keyboard pass over it, and what they held goes up.
+    var controlling = true {
+        didSet {
+            guard controlling != oldValue else { return }
+            if !controlling {
+                releaseKeys()
+                for b in buttons { link?.send(screen_button, b, 0) }
+                buttons = []
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    private var buttons: Set<Int> = []
 
     init(_ desktop: Desktop) {
         self.desktop = desktop
@@ -103,6 +123,7 @@ final class DesktopScreenView: NSView {
         link.onAgent = { clipboard.received($0) }
         link.onShow = { [weak self] m, words in
             guard let self else { return }
+            if controlling { onAgent() }  // the person's mouse would get in its way
             agent.show(m, words, picture: pictureFrame, flipped: layer?.isGeometryFlipped ?? true)
         }
         link.onSize = { [weak self, weak link] in
@@ -195,7 +216,7 @@ final class DesktopScreenView: NSView {
     // MARK: Keyboard
 
     private func key(_ code: Int, _ down: Bool) {
-        guard code != 0, held.contains(code) != down else { return }
+        guard code != 0, held.contains(code) != down, controlling || !down else { return }
         if down { held.insert(code) } else { held.remove(code) }
         link?.send(screen_key, code, down ? 1 : 0)
     }
@@ -211,7 +232,7 @@ final class DesktopScreenView: NSView {
 
     /// ⌘ shortcuts go to Linux before the menus see them, except the one that leaves full screen.
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard e.type == .keyDown, window?.firstResponder === self else { return false }
+        guard e.type == .keyDown, window?.firstResponder === self, controlling else { return false }
         if e.modifierFlags.contains([.command, .control]), e.keyCode == UInt16(kVK_ANSI_F) { return false }
         keyDown(with: e)
         return true
@@ -234,9 +255,10 @@ final class DesktopScreenView: NSView {
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: pointer ?? Self.noPointer) }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: controlling ? pointer ?? Self.noPointer : .arrow) }
 
     private func move(_ e: NSEvent) {
+        guard controlling else { return }
         let p = convert(e.locationInWindow, from: nil), f = pictureFrame
         guard f.width > 0, f.height > 0 else { return }
         // A program that holds the pointer, as Blender does while a drag turns its view, hides it and only hears how far the
@@ -248,6 +270,8 @@ final class DesktopScreenView: NSView {
     }
     private func button(_ e: NSEvent, _ n: Int, _ down: Bool) {
         if down { window?.makeFirstResponder(self) }
+        guard controlling || !down && buttons.contains(n) else { return }
+        if down { buttons.insert(n) } else { buttons.remove(n) }
         move(e)
         // shortcut: a Windows program that takes the pointer only once a button is down hears no distances, until one needs them
         dragging = down && desktop.isWindows && (dragging || pointer != nil)
@@ -266,6 +290,7 @@ final class DesktopScreenView: NSView {
     override func otherMouseUp(with e: NSEvent) { button(e, e.buttonNumber, false) }
 
     override func scrollWheel(with e: NSEvent) {
+        guard controlling else { return }
         // In 120ths of a wheel's notch; what's left of one is kept for the next event, so slow scrolling isn't lost.
         let f: CGFloat = e.hasPreciseScrollingDeltas ? 4 : 120
         var dx = e.scrollingDeltaX, dy = e.scrollingDeltaY

@@ -41,6 +41,7 @@ Choose ARM. It runs at your Mac's own speed. Choose Intel only for a program tha
 - Your Mac's files are at `/Users`, unless you turn off **Share the Mac's files** when you make it.
 - In Linux, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
 - The command button sends every shortcut to Linux, even the ones macOS would take.
+- **Control** decides whether your mouse and keyboard reach it. Turn it off to watch: moving or scrolling over the screen then does nothing there. An AI agent acting on it turns it off, so you don't get in its way; turn it on to take over.
 - Closing the window doesn't stop it. **Shut Down** does.
 
 {% include shot.html name="desktop-in-app" alt="A Fedora desktop shown inside Harbor's main window, next to the list of machines" %}

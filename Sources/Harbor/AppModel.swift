@@ -112,6 +112,8 @@ final class AppModel {
     var openDesktops: Set<String> = []
     /// The one whose window goes full screen when it opens.
     var fullScreenDesktop: String?
+    /// Desktops this Mac's mouse and keyboard don't reach, to watch them: one is put here when an AI agent acts on it.
+    var watching: Set<String> = []
     var desktopTab: DetailTab = .screen
 
     func desktopState(_ d: Desktop) -> Desktops.State { desktopStates[d.name] ?? .stopped }

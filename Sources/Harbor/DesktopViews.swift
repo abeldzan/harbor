@@ -128,12 +128,22 @@ struct DesktopPane: View {
     var body: some View {
         let state = model.desktopState(desktop)
         if state.isOn {
-            DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, onGone: { model.scheduleRefresh() }) { window in
+            DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, controlling: !model.watching.contains(desktop.name),
+                          onAgent: { model.watching.insert(desktop.name) }, onGone: { model.scheduleRefresh() }) { window in
                 guard model.fullScreenDesktop == desktop.name else { return }
                 model.fullScreenDesktop = nil
                 if !window.styleMask.contains(.fullScreen) { DispatchQueue.main.async { window.toggleFullScreen(nil) } }
             }
                 .id(desktop.name)
+                .toolbar {
+                    Toggle(isOn: Binding(get: { !model.watching.contains(desktop.name) },
+                                         set: { if $0 { model.watching.remove(desktop.name) } else { model.watching.insert(desktop.name) } })) {
+                        Label("Control", systemImage: "cursorarrow.click.2")
+                    }
+                    .help(model.watching.contains(desktop.name)
+                          ? "Use \(desktop.name) with your mouse and keyboard. Now they don't reach it, so you can watch without getting in the way."
+                          : "Watch \(desktop.name) without your mouse and keyboard reaching it. An AI agent acting on it turns this off.")
+                }
                 .overlay(alignment: .bottom) {
                     if case .installing(let stage) = state {
                         Label("\(stage)…", systemImage: "arrow.down.circle")
