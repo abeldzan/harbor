@@ -93,7 +93,7 @@ public enum Daemon {
 
     /// docker, docker-compose or docker-buildx as the app carries it (bundle.sh), else build/bin (`just cli`).
     static func bundled(_ name: String) -> String? {
-        [Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(name).path,
+        [Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent(name).path,
          URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../build/bin/\(name)").standardized.path]
             .compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }

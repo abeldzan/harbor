@@ -406,7 +406,8 @@ public enum Desktops {
         try fm.createDirectory(at: bin, withIntermediateDirectories: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let programs = Bundle.main.executableURL!.deletingLastPathComponent()
+        // hb runs as /usr/local/bin/hb, a link to the app's copy: its programs are next to where the link leads.
+        let programs = Bundle.main.executableURL!.resolvingSymlinksInPath().deletingLastPathComponent()
         func find(_ name: String, _ places: [URL], _ recipe: String) throws -> URL {
             guard let found = places.map({ $0.appendingPathComponent(name) }).first(where: { fm.fileExists(atPath: $0.path) }) else {
                 throw VM.Failure("\(name) is missing from the app (\(recipe) builds it).")

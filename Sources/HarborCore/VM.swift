@@ -197,7 +197,7 @@ public enum VM {
     /// harbor-vm, copied to ~/.harbor/bin: vmnet refuses binaries in folders macOS protects (Desktop, Documents…),
     /// which is where a source checkout often lives.
     static func binary() throws -> URL {
-        let names = [Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("harbor-vm")].compactMap { $0 }
+        let names = [Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("harbor-vm")].compactMap { $0 }
         guard let source = names.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
             throw Failure("harbor-vm is missing next to \(Bundle.main.executablePath ?? "Harbor").")
         }

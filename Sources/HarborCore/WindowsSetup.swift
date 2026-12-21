@@ -30,7 +30,7 @@ enum WindowsSetup {
     /// Makes the disk that installs Windows, in `folder`: a volume Windows PE starts from, and one with the image.
     static func makeInstaller(_ disk: URL, image: URL, answers: String, in folder: URL) throws {
         let fm = FileManager.default, files = try files(), guest = files.appendingPathComponent("guest")
-        let tool = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("harbor-wim")
+        let tool = Bundle.main.executableURL!.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("harbor-wim")
         guard fm.isExecutableFile(atPath: tool.path) else { throw VM.Failure("harbor-wim is missing from the app.") }
         let work = folder.appendingPathComponent("work")
         try fm.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
