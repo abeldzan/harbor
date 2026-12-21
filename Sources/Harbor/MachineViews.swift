@@ -15,11 +15,11 @@ struct MachinesList: View {
             ForEach(machines) { m in MachineRow(machine: m) { deleting = m }.tag(m.id) }
             ForEach(model.desktops) { d in DesktopRow(desktop: d) { deletingDesktop = d }.tag("desktop:\(d.name)") }
             ForEach(model.desktopProgress.sorted { $0.key < $1.key }, id: \.key) { name, line in
-                ItemRow(title: name, subtitle: line, busy: true) { Image(systemName: SidebarItem.machines.symbol).frame(width: Metrics.rowIcon) } actions: {}
+                ItemRow(title: name, subtitle: line, busy: true, desktop: true) { PendingBadge(name: name) } actions: {}
                     .selectionDisabled()
             }
             ForEach(pending, id: \.self) { name in
-                ItemRow(title: name, subtitle: "Creating…", busy: true) { Image(systemName: SidebarItem.machines.symbol).frame(width: Metrics.rowIcon) } actions: {}
+                ItemRow(title: name, subtitle: "Creating…", busy: true) { PendingBadge(name: name) } actions: {}
                     .selectionDisabled()
             }
         }
@@ -56,6 +56,16 @@ struct MachinesList: View {
     }
 }
 
+/// The logo of a machine that is still being made.
+private struct PendingBadge: View {
+    @Environment(AppModel.self) private var model
+    let name: String
+
+    var body: some View {
+        ImageBadge(image: model.pendingLogos[name] ?? "", symbol: SidebarItem.machines.symbol, isSystem: true)
+    }
+}
+
 struct MachineRow: View {
     @Environment(AppModel.self) private var model
     let machine: ContainerView
@@ -63,10 +73,11 @@ struct MachineRow: View {
 
     var body: some View {
         let m = machine
-        let distro = Machines.distros.first { $0.id == m.machine }?.name ?? m.image
+        let system = Machines.distros.first { $0.id == m.machine }
+        let distro = system?.name ?? m.image
         ItemRow(title: m.name, subtitle: m.isRunning ? "\(distro) · \(m.domain)" : "\(distro) · stopped", dimmed: !m.isRunning,
                 busy: model.busy.contains(m.id), emulated: m.isEmulated) {
-            ImageBadge(image: m.image, imageID: m.imageID, dim: !m.isRunning, dot: m.isRunning ? .green : nil)
+            ImageBadge(image: system?.logo ?? m.image, imageID: m.imageID, dim: !m.isRunning, dot: m.isRunning ? .green : nil, isSystem: system != nil)
         } actions: {
             if m.isRunning {
                 RowAction("terminal", "Open a shell in \(m.name)") { openShell() }

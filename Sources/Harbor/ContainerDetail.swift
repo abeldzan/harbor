@@ -99,7 +99,8 @@ struct InfoView: View {
         Form {
             Section {
                 DetailHeader(title: c.name, subtitle: c.image) {
-                    ImageBadge(image: c.image, imageID: c.imageID, size: Metrics.headerIcon, dim: !c.isRunning)
+                    let system = Machines.distros.first { $0.id == c.machine }
+                    ImageBadge(image: system?.logo ?? c.image, imageID: c.imageID, size: Metrics.headerIcon, dim: !c.isRunning, isSystem: system != nil)
                 }
             }
             Section {

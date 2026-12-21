@@ -10,7 +10,7 @@ struct DesktopRow: View {
 
     var body: some View {
         let d = desktop, state = model.desktopState(d)
-        ItemRow(title: d.name, subtitle: "\(d.systemName) · \(subtitle(state))", dimmed: state != .running, busy: model.isBusy(d), emulated: d.isX86) {
+        ItemRow(title: d.name, subtitle: "\(d.systemName) · \(subtitle(state))", dimmed: state != .running, busy: model.isBusy(d), emulated: d.isX86, desktop: true) {
             DesktopBadge(desktop: d, state: state)
         } actions: {
             if state == .running {
@@ -53,8 +53,8 @@ struct DesktopBadge: View {
     var size: CGFloat = Metrics.rowIcon
 
     var body: some View {
-        ImageBadge(image: ["omarchy", "cachyos"].contains(desktop.system) ? "archlinux" : desktop.isWindows ? "ghcr.io/microsoft/windows" : desktop.system, size: size, dim: state != .running,
-                   dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer")
+        ImageBadge(image: Desktops.systems.first { $0.id == desktop.system }?.logo ?? desktop.system, size: size, dim: !state.isOn,
+                   dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer", isSystem: true)
     }
 }
 

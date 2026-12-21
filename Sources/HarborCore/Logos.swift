@@ -58,6 +58,9 @@ public enum Logos {
                 return await image(avatar.replacingOccurrences(of: "d=mm", with: "d=404").replacingOccurrences(of: "s=80", with: "s=96"))
             }
             return .some(nil)
+        case "ghcr.io" where parts.dropFirst().elementsEqual(["omacom", "omarchy"]):
+            // The organisation's avatar is the company's mark, not Omarchy's.
+            return await image("https://raw.githubusercontent.com/omacom/omarchy/HEAD/icon.png")
         case "ghcr.io":
             return await image("https://github.com/\(parts[1]).png?size=96")
         default:

@@ -32,6 +32,8 @@ public enum Desktops {
         public let id: String
         public let name: String
         public let detail: String
+        /// The image reference `Logos` finds its logo by: an official image, or its GitHub organisation.
+        public let logo: String
         /// What is downloaded the first time, in bytes, for arm64 and for x86-64.
         let downloads: (arm: Int64, x86: Int64)
         public let minimumDiskGiB: Int
@@ -45,11 +47,11 @@ public enum Desktops {
     }
 
     public static let systems = [
-        System(id: "ubuntu", name: "Ubuntu 26.04", detail: "GNOME", downloads: (929_000_000, 846_000_000), minimumDiskGiB: 20),
-        System(id: "fedora", name: "Fedora 45", detail: "GNOME", downloads: (596_705_280, 606_732_288), minimumDiskGiB: 20),
-        System(id: "cachyos", name: "CachyOS", detail: "KDE Plasma", downloads: (0, 569_732_096), minimumDiskGiB: 20, x86Only: true),
-        System(id: "omarchy", name: "Omarchy 4.6", detail: "Arch Linux with Hyprland", downloads: (5_991_102_464, 6_427_947_008), minimumDiskGiB: 30),
-        System(id: "windows", name: "Windows 11 Pro", detail: "for ARM", downloads: (4_527_171_158, 0), minimumDiskGiB: 64),
+        System(id: "ubuntu", name: "Ubuntu 26.04", detail: "GNOME", logo: "ubuntu", downloads: (929_000_000, 846_000_000), minimumDiskGiB: 20),
+        System(id: "fedora", name: "Fedora 45", detail: "GNOME", logo: "fedora", downloads: (596_705_280, 606_732_288), minimumDiskGiB: 20),
+        System(id: "cachyos", name: "CachyOS", detail: "KDE Plasma", logo: "ghcr.io/cachyos/cachyos", downloads: (0, 569_732_096), minimumDiskGiB: 20, x86Only: true),
+        System(id: "omarchy", name: "Omarchy 4.6", detail: "Arch Linux with Hyprland", logo: "ghcr.io/omacom/omarchy", downloads: (5_991_102_464, 6_427_947_008), minimumDiskGiB: 30),
+        System(id: "windows", name: "Windows 11 Pro", detail: "for ARM", logo: "ghcr.io/microsoft/windows", downloads: (4_527_171_158, 0), minimumDiskGiB: 64),
     ]
 
     public enum State: Sendable, Equatable {

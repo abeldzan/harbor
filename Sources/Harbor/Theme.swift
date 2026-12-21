@@ -88,9 +88,11 @@ struct ImageBadge: View {
     var dot: Color? = nil
     /// The symbol shown without a logo, in place of the image's category one (a pod shows the Pods cube).
     var symbol: String? = nil
+    /// One of Harbor's own systems (a machine's or a desktop's): its name is public, so its logo is looked up though no such image is here.
+    var isSystem = false
 
     var body: some View {
-        let logo = model.isPulled(image, imageID: imageID) ? LogoStore.shared.logo(for: image) : nil
+        let logo = isSystem || model.isPulled(image, imageID: imageID) ? LogoStore.shared.logo(for: image) : nil
         Group {
             if let logo {
                 LogoTile(logo: logo, size: size)
@@ -183,6 +185,8 @@ struct ItemRow<Icon: View, Actions: View>: View {
     var busy = false
     /// Runs x86_64 code through the VM's emulator: tagged after the title.
     var emulated = false
+    /// A machine with a screen: tagged after the title.
+    var desktop = false
     @ViewBuilder let icon: () -> Icon
     @ViewBuilder var actions: () -> Actions
     @State private var hover = false
@@ -193,6 +197,7 @@ struct ItemRow<Icon: View, Actions: View>: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(title).lineLimit(1).truncationMode(.middle)
+                    if desktop { DesktopTag() }
                     if emulated { EmulatedTag() }
                 }
                 if !subtitle.isEmpty {
@@ -227,13 +232,36 @@ extension ItemRow where Actions == EmptyView {
 struct EmulatedTag: View {
     var body: some View {
         Text("x86")
+            .modifier(RowTag())
+            .help("x86_64: runs through emulation, slower than native")
+            .accessibilityLabel("x86, emulated")
+    }
+}
+
+/// A screen and "Desktop" in a hairline capsule: the machine has a graphical desktop, not only a terminal.
+struct DesktopTag: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "display").imageScale(.small)
+            Text("Desktop")
+        }
+        .modifier(RowTag())
+        .help("Has a screen: a full desktop")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Desktop")
+    }
+}
+
+private struct RowTag: ViewModifier {
+    func body(content: Content) -> some View {
+        content
             .font(.caption2.weight(.semibold))
             .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize()
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
             .overlay(Capsule().strokeBorder(.secondary.opacity(0.6), lineWidth: 0.5))
-            .help("x86_64: runs through emulation, slower than native")
-            .accessibilityLabel("x86, emulated")
     }
 }
 

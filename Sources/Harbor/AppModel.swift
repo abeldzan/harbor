@@ -104,6 +104,8 @@ final class AppModel {
     private var desktopStates: [String: Desktops.State] = [:]
     /// What making a desktop is up to before its machine runs: "Downloading Ubuntu: 40%".
     var desktopProgress: [String: String] = [:]
+    /// The logos of machines and desktops being made, by name.
+    var pendingLogos: [String: String] = [:]
     /// The ones shown in windows of their own.
     var openDesktops: Set<String> = []
     var desktopTab: DetailTab = .screen
@@ -138,6 +140,7 @@ final class AppModel {
     /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
     func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, sharesFiles: Bool, x86: Bool) {
         desktopProgress[name] = "Preparing"
+        pendingLogos[name] = system.logo
         Task {
             // The installer says what it's doing in a file.
             let watch = Task {
@@ -325,6 +328,7 @@ final class AppModel {
 
     /// Creates a machine (pulling its image the first time), then selects it.
     func createMachine(_ name: String, _ distro: Machines.Distro, x86: Bool) {
+        pendingLogos[name] = distro.logo
         act("new-machine:\(name)") {
             try await Machines.create(name: name, distro: distro, x86: x86)
             await MainActor.run { self.pendingSelection = name }

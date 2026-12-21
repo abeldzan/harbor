@@ -231,6 +231,9 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(Logos.key("Redis") == "docker.io/library/redis")
     #expect(Logos.key("sha256:0123abcd") == nil)
     #expect(Logos.key("") == nil)
+    // Every machine and desktop has a logo to look up, under its own name.
+    let systems = Machines.distros.map(\.logo) + Desktops.systems.map(\.logo)
+    #expect(systems.allSatisfy { Logos.key($0)?.hasPrefix("docker.io/") == true || Logos.key($0)?.hasPrefix("ghcr.io/") == true })
 }
 
 @Test func imagePlatformsListStoredVariantsOnly() {

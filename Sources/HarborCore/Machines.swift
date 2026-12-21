@@ -11,18 +11,20 @@ public enum Machines {
         public let id: String
         public let name: String
         public let image: String
+        /// The image reference `Logos` finds its logo by: an official image, or its GitHub organisation.
+        public let logo: String
         /// Docker Hub's image has no arm64 build: it runs as x86-64 (through FEX).
         public let x86Only: Bool
     }
 
     public static let distros: [Distro] = [
-        Distro(id: "ubuntu", name: "Ubuntu 24.04", image: "ubuntu:24.04", x86Only: false),
-        Distro(id: "debian", name: "Debian 12", image: "debian:12", x86Only: false),
-        Distro(id: "fedora", name: "Fedora 42", image: "fedora:42", x86Only: false),
-        Distro(id: "alpine", name: "Alpine 3.22", image: "alpine:3.22", x86Only: false),
-        Distro(id: "rocky", name: "Rocky Linux 9", image: "rockylinux/rockylinux:9", x86Only: false),
-        Distro(id: "opensuse", name: "openSUSE Tumbleweed", image: "opensuse/tumbleweed", x86Only: false),
-        Distro(id: "arch", name: "Arch Linux", image: "archlinux:latest", x86Only: true),
+        Distro(id: "ubuntu", name: "Ubuntu 24.04", image: "ubuntu:24.04", logo: "ubuntu", x86Only: false),
+        Distro(id: "debian", name: "Debian 12", image: "debian:12", logo: "ghcr.io/debian/debian", x86Only: false),
+        Distro(id: "fedora", name: "Fedora 42", image: "fedora:42", logo: "fedora", x86Only: false),
+        Distro(id: "alpine", name: "Alpine 3.22", image: "alpine:3.22", logo: "alpine", x86Only: false),
+        Distro(id: "rocky", name: "Rocky Linux 9", image: "rockylinux/rockylinux:9", logo: "rockylinux/rockylinux", x86Only: false),
+        Distro(id: "opensuse", name: "openSUSE Tumbleweed", image: "opensuse/tumbleweed", logo: "ghcr.io/opensuse/tumbleweed", x86Only: false),
+        Distro(id: "arch", name: "Arch Linux", image: "archlinux:latest", logo: "ghcr.io/archlinux/archlinux", x86Only: true),
     ]
 
     /// A machine name: also its host name and its `name.harbor.local`.
