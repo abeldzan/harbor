@@ -128,5 +128,9 @@ public enum Skill {
         backspace, delete, space, up, down, left, right, home, end, pageup, pagedown, f1–f12, and single characters.
         `type` types what a US keyboard can (no `é`), about 30 characters a second; a click can hold keys
         (`keys: "shift"`) for range and multiple selection. The pointer isn't in the picture.
+
+        The person may be watching: Harbor shows your pointer gliding to each place before you act, and marks each
+        click. Give each action an `intent` (`hb screen DESKTOP --intent WORDS ...`), a few words on what the step is
+        for, as "Opening Settings" or "Searching for the invoice": it's shown under your pointer.
         """#
 }

@@ -20,6 +20,15 @@ enum {
     screen_nudge = 22,    // right, down, in points: how far the mouse went, for a program that holds the pointer
     // Both ways: one message of the SPICE agent's protocol, which is how the clipboard is shared.
     screen_agent = 32,
+    // From one app to the others (the VM passes it on): what an AI agent is about to do, for them to show. Action
+    // (screen_show_*), x, y from 0 to 32767 (or -1: where it was), and for a drag where it ends (x << 16 | y), for a
+    // scroll which way (0 up, 1 down, 2 left, 3 right). In UTF-8, what it's for, a line feed, and the detail: the keys,
+    // what it types, or the keys held with a click.
+    screen_show = 33,
+};
+enum {
+    screen_show_move, screen_show_click, screen_show_double, screen_show_right, screen_show_middle,
+    screen_show_drag, screen_show_scroll, screen_show_type, screen_show_key,
 };
 enum { screen_surface_count = 4, screen_payload_max = 65 << 20, screen_width_max = 4095 };
 

@@ -26,6 +26,7 @@ struct DesktopScreen: NSViewRepresentable {
 final class DesktopScreenView: NSView {
     private let desktop: Desktop
     private let picture = CALayer()
+    private let agent = AgentPointer()
     private var link: DesktopLink?
     private var clipboard: DesktopClipboard?
     /// Linux's pointer, or nil while it hides it. Omarchy's is part of its picture: Hyprland doesn't use a virtual machine's.
@@ -53,6 +54,7 @@ final class DesktopScreenView: NSView {
         picture.contentsGravity = .resize
         picture.isOpaque = true
         layer?.addSublayer(picture)
+        layer?.addSublayer(agent.layer)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel("\(desktop.name)'s screen")
@@ -99,6 +101,10 @@ final class DesktopScreenView: NSView {
             window?.invalidateCursorRects(for: self)
         }
         link.onAgent = { clipboard.received($0) }
+        link.onShow = { [weak self] m, words in
+            guard let self else { return }
+            agent.show(m, words, picture: pictureFrame, flipped: layer?.isGeometryFlipped ?? true)
+        }
         link.onSize = { [weak self, weak link] in
             guard let self, link != nil, link === self.link else { return }
             if let size = $0 { screen = size; place() } else { onGone() }
@@ -148,6 +154,7 @@ final class DesktopScreenView: NSView {
         CATransaction.setDisableActions(true)
         picture.frame = pictureFrame
         CATransaction.commit()
+        agent.place(in: bounds, scale: window?.backingScaleFactor ?? 2)
     }
 
     private var pictureFrame: CGRect {

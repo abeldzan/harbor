@@ -323,8 +323,15 @@ static void scroll_notches(int right, int up) {
     pthread_mutex_unlock(&keys_lock);
 }
 
-static void handle(struct screen_message m, void *payload) {
+static void handle(int from, struct screen_message m, void *payload) {
     switch (m.type) {
+    case screen_show:
+        if (m.size > 1024) break;
+        pthread_mutex_lock(&lock);
+        for (int k = 0; k < client_count; k++)
+            if (clients[k] != from && !screen_send(clients[k], m, payload, false)) shutdown(clients[k], SHUT_RDWR);
+        pthread_mutex_unlock(&lock);
+        break;
     case screen_key: press(m.v[0], m.v[1]); break;
     case screen_release: release_keys(); break;
     case screen_move: PUSH(&mouse, {ev_abs, 0, MAX(0, MIN(32767, m.v[0]))}, {ev_abs, 1, MAX(0, MIN(32767, m.v[1]))}); break;
@@ -364,7 +371,7 @@ static void serve_client(int fd) {
     if (!room) { close(fd); return; }
     struct screen_message m;
     void *payload;
-    while (screen_receive(fd, &m, &payload)) @autoreleasepool { handle(m, payload); free(payload); }
+    while (screen_receive(fd, &m, &payload)) @autoreleasepool { handle(fd, m, payload); free(payload); }
     release_keys();
     for (int k = 0; k < 5; k++) click(k, false);
     remove_client(fd);

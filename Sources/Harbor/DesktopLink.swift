@@ -17,6 +17,8 @@ final class DesktopLink: @unchecked Sendable {
     /// Linux's pointer, or nil while it hides it.
     var onPointer: @MainActor (NSCursor?) -> Void = { _ in }
     var onAgent: @MainActor (Data) -> Void = { _ in }
+    /// What an AI agent is about to do on the screen (screen_show).
+    var onShow: @MainActor (screen_message, Data?) -> Void = { _, _ in }
     /// The size of Linux's screen in pixels, or nil when the machine is gone.
     var onSize: @MainActor (CGSize?) -> Void = { _ in }
 
@@ -92,6 +94,9 @@ final class DesktopLink: @unchecked Sendable {
                 DispatchQueue.main.async { MainActor.assumeIsolated { self.onPointer(pointer) } }
             case screen_agent:
                 if let data { DispatchQueue.main.async { MainActor.assumeIsolated { self.onAgent(data) } } }
+            case screen_show:
+                let shown = m
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.onShow(shown, data) } }
             default: break
             }
         }

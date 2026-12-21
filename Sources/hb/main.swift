@@ -34,8 +34,10 @@ let usage = """
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
 
-      hb screen DESKTOP ACTION         see and use a desktop's screen, Windows' too. Places are pixels of
-                                       its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). ACTION:
+      hb screen DESKTOP [--intent WORDS] ACTION
+                                       see and use a desktop's screen, Windows' too. Places are pixels of
+                                       its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). Harbor shows the
+                                       agent's pointer going there first, and WORDS under it. ACTION:
                                          shot FILE.png              a picture of it
                                          click X Y [right|middle] [double] [KEYS]   KEYS held, like ctrl+shift
                                          move X Y | drag X Y X2 Y2
@@ -337,6 +339,9 @@ case "debug":
 case "screen":
     guard args.count >= 2 else { fail("hb screen DESKTOP ACTION: hb help shows them.") }
     guard let d = desktops.first(where: { $0.name == args[0] }) else { fail("no desktop is named \(args[0]). hb ls shows what there is.") }
+    // --intent WORDS, right after the desktop: shown under the agent's pointer in the app.
+    var intent: String?
+    if args[1] == "--intent", args.count >= 4 { intent = args[2]; args.removeSubrange(1...2) }
     let action = args[1], rest = Array(args.dropFirst(2))
     func place(_ k: Int) -> CGPoint {
         guard k + 1 < rest.count, let x = Double(rest[k]), let y = Double(rest[k + 1]) else { fail("hb screen \(d.name) \(action) X Y...") }
@@ -344,6 +349,7 @@ case "screen":
     }
     do {
         let screen = try DesktopControl(d)
+        screen.intent = intent
         switch action {
         case "shot":
             guard let path = rest.first else { fail("hb screen \(d.name) shot FILE.png") }

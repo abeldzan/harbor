@@ -49,11 +49,15 @@ public enum MCP {
         "name": ["type": "string", "description": "A desktop from list."],
         "x": ["type": "integer", "description": "Pixels from the left of desktop_screenshot's picture."],
         "y": ["type": "integer", "description": "Pixels from its top."],
+        "intent": ["type": "string", "description": "What this step is for, in a few words, as \"Opening Settings\": the person watching the desktop sees it under your pointer."],
     ]
     static func screen(_ tool: String, _ description: String, properties: [String: Any] = [:], required: [String] = [],
                        _ action: @escaping ([String: Any]) throws -> [String]) -> Tool {
         Tool(name: tool, description: description, properties: placeProperties.merging(properties) { $1 }, required: ["name"] + required,
-             annotations: ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]) { a in (["screen", try name(a)] + (try action(a)), 300) }
+             annotations: ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]) { a in
+            let intent = (a["intent"] as? String).flatMap { $0.isEmpty ? nil : ["--intent", $0] } ?? []
+            return (["screen", try name(a)] + intent + (try action(a)), 300)
+        }
     }
 
     static func power(_ verb: String, _ what: String) -> Tool {

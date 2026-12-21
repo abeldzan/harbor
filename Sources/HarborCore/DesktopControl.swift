@@ -114,19 +114,48 @@ public final class DesktopControl: @unchecked Sendable {
 
     var pace: UInt32 = 8000
 
+    /// What the actions are for, in a few words, shown under the agent's pointer in the app.
+    public var intent: String?
+
+    /// Tells the app what comes, then gives its pointer the time to get there, so that a person sees where it acts.
+    /// shortcut: waits even when no app shows the screen, have the VM say whether one does if agents need the speed
+    private func show(_ action: Int, at p: CGPoint? = nil, to end: CGPoint? = nil, way: Int32 = -1, detail: String = "") throws {
+        let f = size
+        func part(_ v: CGFloat, _ of: CGFloat) -> Int32 { Int32(min(max(v / of, 0), 1) * 32767) }
+        let text = Data((String((intent ?? "").prefix(200)) + "\n" + detail.prefix(200)).utf8)
+        let extra = end.map { part($0.x, f.width) << 16 | part($0.y, f.height) } ?? way
+        let m = screen_message(type: UInt32(screen_show), v: (Int32(action), p.map { part($0.x, f.width) } ?? -1, p.map { part($0.y, f.height) } ?? -1, extra),
+                               size: UInt32(text.count))
+        let sent = text.withUnsafeBytes { screen_send(fd, m, $0.baseAddress, true) }
+        guard sent else { throw VM.Failure("\(desktop.name)'s screen went away.") }
+        usleep(action == screen_show_type || action == screen_show_key ? 250_000 : 550_000)
+    }
+
     public func move(_ p: CGPoint) throws {
+        try check(p)
+        try show(screen_show_move, at: p)
+        try go(p)
+    }
+
+    private func check(_ p: CGPoint) throws {
         let f = size
         guard (0...f.width).contains(p.x), (0...f.height).contains(p.y) else {
             throw VM.Failure("\(Int(p.x)),\(Int(p.y)) is off the screen, which is \(Int(f.width))×\(Int(f.height)) in its picture.")
         }
-        try send(screen_move, Int(p.x / f.width * 32767), Int(p.y / f.height * 32767))
+    }
+
+    private func go(_ p: CGPoint) throws {
+        try send(screen_move, Int(p.x / size.width * 32767), Int(p.y / size.height * 32767))
         usleep(30_000)
     }
 
     /// Buttons: 0 left, 1 right, 2 middle. `holding` is keys held down meanwhile, as `ctrl+shift`.
     public func click(_ p: CGPoint, button: Int = 0, count: Int = 1, holding: String? = nil) throws {
         let held = try holding.map { try codes($0) } ?? []
-        try move(p)
+        try check(p)
+        let action = button == 1 ? screen_show_right : button == 2 ? screen_show_middle : count > 1 ? screen_show_double : screen_show_click
+        try show(action, at: p, detail: holding ?? "")
+        try go(p)
         for c in held { try send(screen_key, c, 1); usleep(pace) }
         for _ in 0..<count {
             try send(screen_button, button, 1)
@@ -137,24 +166,30 @@ public final class DesktopControl: @unchecked Sendable {
     }
 
     public func drag(from a: CGPoint, to b: CGPoint) throws {
-        try move(a)
+        try check(a)
+        try check(b)
+        try show(screen_show_drag, at: a, to: b)
+        try go(a)
         try send(screen_button, 0, 1)
         // In steps, as a hand moves: some programs only start a drag once the pointer moved a little.
         for k in 1...20 {
             let t = CGFloat(k) / 20
-            try move(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+            try go(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
         }
         try send(screen_button, 0, 0)
     }
 
     /// In notches of a wheel; down and right are positive.
     public func scroll(at p: CGPoint, right: Int, down: Int) throws {
-        try move(p)
+        try check(p)
+        try show(screen_show_scroll, at: p, way: down < 0 ? 0 : down > 0 ? 1 : right < 0 ? 2 : 3)
+        try go(p)
         try send(screen_scroll, right * 120, -down * 120)
     }
 
     public func type(_ text: String) throws {
         if let c = text.first(where: { LinuxKeys.typing($0) == nil }) { throw VM.Failure("can't type \(c.debugDescription): only what a US keyboard has.") }
+        try show(screen_show_type, detail: text)
         for c in text {
             let (code, shift) = LinuxKeys.typing(c)!
             try press(shift ? [42, code] : [code])
@@ -162,7 +197,11 @@ public final class DesktopControl: @unchecked Sendable {
     }
 
     /// Keys held together, as `ctrl+alt+t`.
-    public func keys(_ combo: String) throws { try press(codes(combo)) }
+    public func keys(_ combo: String) throws {
+        let codes = try codes(combo)
+        try show(screen_show_key, detail: combo)
+        try press(codes)
+    }
 
     private func codes(_ combo: String) throws -> [Int] {
         guard let codes = LinuxKeys.combo(combo) else { throw VM.Failure("don't know the keys \(combo). Like: ctrl+c, alt+tab, super, enter, f5.") }

@@ -59,6 +59,11 @@ hb screen win key enter            # keys together are joined by +: ctrl+alt+t
 | `type TEXT` | Type it, as a US keyboard does |
 | `key KEYS` | Press each, like `ctrl+c`, `alt+tab`, `super`, `enter`, `f5` |
 
+While Harbor shows the desktop, you see the agent at work: its own purple pointer glides to each place a moment before
+it acts, a ring marks each click (two for a double click, an orange square for a right click), and a label names the
+kind of action, the keys or what it types. `--intent WORDS` right after the desktop's name, or `intent` in the MCP
+tools, puts a caption under the pointer, as `hb screen win --intent "Opening Notepad" click 590 786`.
+
 ## AI agents
 
 `hb mcp` lets an AI agent (Claude Code, Cursor, Codex, Claude Desktop) use Harbor through

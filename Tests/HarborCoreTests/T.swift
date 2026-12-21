@@ -746,6 +746,12 @@ func fileBrowserUploads() async throws {
         return (0, "")
     }
     #expect(ran == ["screen", "win", "click", "1", "2", "left", "ctrl+shift"])
+    // What it's for goes before the action, for the app to show under the agent's pointer.
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_type","arguments":{"name":"win","text":"hi","intent":"Naming the file"}}}"#) { args, _ in
+        ran = args
+        return (0, "")
+    }
+    #expect(ran == ["screen", "win", "--intent", "Naming the file", "type", "hi"])
 }
 
 @Test func machineOptionsLiveInLabels() {
