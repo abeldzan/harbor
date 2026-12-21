@@ -836,3 +836,18 @@ func fileBrowserUploads() async throws {
     #expect(unit.contains("ip daddr 10.88.7.1 tcp dport != { 53, \(MacPorts.port) } redirect to :\(MacPorts.port + 1)"))
     #expect(unit.contains("exec /run/harbor-mac/harbor-mac \(MacPorts.port + 1) 10.88.7.1 \(MacPorts.port)"))
 }
+
+@Test func desktopsRenameTheirFolder() async throws {
+    // A shut-down desktop's folder and name move together; a running one, a taken name and a bad one are refused.
+    let old = "zz-rename-\(UInt32.random(in: 0...UInt32.max))", new = old + "-b"
+    let d = Desktop(name: old, system: "ubuntu", user: "me", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
+    try FileManager.default.createDirectory(at: Desktops.dir(old), withIntermediateDirectories: true)
+    defer { for n in [old, new] { try? FileManager.default.removeItem(at: Desktops.dir(n)) } }
+    try Desktops.save(d)
+    await #expect(throws: (any Error).self) { try await Desktops.rename(d, to: "Bad Name") }
+    try await Desktops.rename(d, to: new)
+    #expect(!FileManager.default.fileExists(atPath: Desktops.dir(old).path))
+    #expect(Desktops.list().contains { $0.name == new && $0.memoryMiB == 1024 } && !Desktops.list().contains { $0.name == old })
+    try FileManager.default.createDirectory(at: Desktops.dir(old), withIntermediateDirectories: true)
+    await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
+}

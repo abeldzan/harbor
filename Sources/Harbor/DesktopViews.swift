@@ -6,6 +6,7 @@ struct DesktopRow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
     let desktop: Desktop
+    let onRename: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -33,6 +34,7 @@ struct DesktopRow: View {
             Button("Copy Domain") { copy(d.domain) }
             Button("Copy IP Address") { copy(d.address) }
             Divider()
+            Button("Rename…", action: onRename).disabled(state != .stopped).help(state == .stopped ? "" : "Shut it down to rename it")
             Button("Delete…", role: .destructive, action: onDelete)
         }
     }

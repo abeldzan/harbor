@@ -101,6 +101,19 @@ public enum Machines {
         return tag
     }
 
+    /// Renames a machine, running or not, and its snapshots. Its name.harbor.local follows.
+    /// shortcut: its host name stays the one it was made with (Docker fixes it then); restoring a snapshot gives the new one.
+    public static func rename(_ name: String, to new: String) async throws {
+        guard isValidName(new) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
+        guard !Desktops.list().contains(where: { $0.name == new }) else { throw VM.Failure("There is already a machine named \(new).") }
+        let tags = try await snapshots(name).map(\.tag)
+        _ = try await docker(["rename", name, new])
+        for tag in tags {
+            _ = try await docker(["tag", snapshotImage(name, tag), snapshotImage(new, tag)])
+            _ = try await docker(["rmi", snapshotImage(name, tag)])
+        }
+    }
+
     /// A machine's snapshots, newest first, with when they were made and how large they are; every machine's without a name.
     public static func snapshots(_ name: String? = nil) async throws -> [(machine: String, tag: String, created: String, size: String)] {
         let out = try await docker(["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.CreatedSince}}\t{{.Size}}", "harbor-snapshot/\(name ?? "*")"])

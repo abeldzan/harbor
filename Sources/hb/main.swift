@@ -16,6 +16,7 @@ let usage = """
       hb open NAME                     open its web page in your browser
       hb start | stop | restart NAME
       hb rm NAME                       delete a machine or container (a machine's snapshots too)
+      hb rename NAME NEW               rename a machine (a desktop once shut down)
 
       hb snapshot NAME [SNAPSHOT]      keep what a machine has now (its own folders, not /Users), named
                                        SNAPSHOT or the time
@@ -207,6 +208,10 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         }
         do { try await Desktops.delete(d) } catch { fail("\(error)") }
         print("\(d.name): deleted")
+    case "rename":
+        guard let new = args.first else { fail("hb rename \(d.name) NEW") }
+        do { try await Desktops.rename(d, to: new) } catch { fail("\(error)") }
+        print("\(d.name): now \(new)")
     default:
         fail("\(d.name) is a desktop: open it in Harbor.")
     }
@@ -237,7 +242,7 @@ let command = args.isEmpty ? "help" : args.removeFirst()
 let verbs = ["ssh": "shell", "sh": "shell", "exec": "run", "log": "logs", "delete": "rm"]
 let desktops = Desktops.list()
 if let name = args.first(where: { !$0.hasPrefix("-") }), let d = desktops.first(where: { $0.name == name }),
-   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete"].contains(command) {
+   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete", "rename"].contains(command) {
     if command == "run" || command == "exec", args.count < 2 { fail("hb run NAME COMMAND...") }
     await desktop(d, verbs[command] ?? command, Array(args.drop { $0 != name }.dropFirst()) + args.prefix { $0 != name })
 } else if let d = desktops.first(where: { $0.name == command }) {
@@ -428,6 +433,13 @@ case "rm", "delete":
         guard dockerStatus(["rm", "-f", t.c.id]) == 0 else { fail("couldn't delete \(t.name).") }
     }
     print("\(t.name): deleted")
+
+case "rename":
+    guard args.count == 2 else { fail("hb rename NAME NEW") }
+    let t = find(args[0], in: await everything())
+    guard t.kind == .machine else { fail("\(t.name) isn't a machine: docker rename \(t.name) \(args[1]) renames a container.") }
+    do { try await Machines.rename(t.name, to: args[1]) } catch { fail("\(error)") }
+    print("\(t.name): now \(args[1])")
 
 case "snapshot":
     guard let name = args.first else { fail("hb snapshot NAME [SNAPSHOT]") }

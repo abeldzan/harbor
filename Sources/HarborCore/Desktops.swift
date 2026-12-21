@@ -3,7 +3,7 @@ import Foundation
 
 /// A machine with a desktop, Linux or Windows: a VM of its own with a disk, a screen, a GPU, sound and an address on the Mac's side.
 public struct Desktop: Codable, Sendable, Hashable, Identifiable {
-    public let name: String
+    public internal(set) var name: String
     /// A `Desktops.System`'s id.
     public let system: String
     public let user: String
@@ -205,6 +205,22 @@ public enum Desktops {
     }
 
     /// Its settings, which it takes when it next starts.
+    /// Renames a shut-down desktop: its folder, and the name in it. Its name.harbor.local follows.
+    /// shortcut: the system in it keeps the host name it was installed with; it's renamed in there by hand.
+    public static func rename(_ d: Desktop, to new: String) async throws {
+        guard isValidName(new) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
+        guard runningPID(d) == nil else { throw VM.Failure("Shut \(d.name) down to rename it.") }
+        let taken = (try? await Engine.shared.containers())?.contains { $0.name == new } == true
+        guard !taken, !FileManager.default.fileExists(atPath: dir(new).path) else { throw VM.Failure("There is already a machine or container named \(new).") }
+        try FileManager.default.moveItem(at: dir(d.name), to: dir(new))
+        var renamed = d
+        renamed.name = new
+        do { try save(renamed) } catch {
+            try? FileManager.default.moveItem(at: dir(new), to: dir(d.name))
+            throw error
+        }
+    }
+
     public static func save(_ d: Desktop) throws { try JSONEncoder().encode(d).write(to: file(d, "desktop.json"), options: .atomic) }
 
     static func freeNetwork(besides held: Set<Int> = []) throws -> Int {
@@ -411,7 +427,7 @@ public enum Desktops {
                 let entitlements = try find("harbor-vm.entitlements", [Bundle.main.resourceURL, source.appendingPathComponent("../../Resources").standardized].compactMap { $0 }, "the source tree")
                 Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.desktop", "--entitlements", entitlements.path, part.path])
             }
-            guard rename(part.path, to.path) == 0 else { throw VM.Failure("Could not write \(to.path)") }
+            guard Darwin.rename(part.path, to.path) == 0 else { throw VM.Failure("Could not write \(to.path)") }
         }
         let resources = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0 }
         try VM.copyIfChanged(find("kernel-desktop", resources, "just desktop"), to: root.appendingPathComponent("kernel"))

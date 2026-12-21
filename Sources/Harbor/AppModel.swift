@@ -342,6 +342,21 @@ final class AppModel {
         }
     }
 
+    /// A machine or a desktop, by name; a desktop has to be shut down.
+    func renameMachine(_ name: String, to new: String) {
+        guard new != name else { return }
+        guard !containers.contains(where: { $0.name == new }), !desktops.contains(where: { $0.name == new }) else {
+            error = "There is already a machine or container named \(new)."
+            return
+        }
+        if let d = desktops.first(where: { $0.name == name }) {
+            if selections[.machines]?.remove("desktop:\(name)") != nil { selections[.machines]?.insert("desktop:\(new)") }
+            act("desktop:\(name)") { try await Desktops.rename(d, to: new) }
+        } else if let m = machines.first(where: { $0.name == name }) {
+            act(m.id) { try await Machines.rename(name, to: new) }
+        }
+    }
+
     func removeMachine(_ m: ContainerView) {
         deselect(.machines, m.id)
         act(m.id) { [engine] in try await engine.remove(m.id, force: true) }

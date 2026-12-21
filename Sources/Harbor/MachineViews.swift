@@ -7,13 +7,15 @@ struct MachinesList: View {
     @State private var creating = false
     @State private var deleting: ContainerView?
     @State private var deletingDesktop: Desktop?
+    @State private var renaming: String?
+    @State private var newName = ""
 
     var body: some View {
         let machines = model.machines
         let pending = model.busy.filter { $0.hasPrefix("new-machine:") }.map { String($0.dropFirst(12)) }.sorted()
         List(selection: model.selection(.machines)) {
-            ForEach(machines) { m in MachineRow(machine: m) { deleting = m }.tag(m.id) }
-            ForEach(model.desktops) { d in DesktopRow(desktop: d) { deletingDesktop = d }.tag("desktop:\(d.name)") }
+            ForEach(machines) { m in MachineRow(machine: m, onRename: { rename(m.name) }) { deleting = m }.tag(m.id) }
+            ForEach(model.desktops) { d in DesktopRow(desktop: d, onRename: { rename(d.name) }) { deletingDesktop = d }.tag("desktop:\(d.name)") }
             ForEach(model.desktopProgress.sorted { $0.key < $1.key }, id: \.key) { name, line in
                 ItemRow(title: name, subtitle: line, busy: true, desktop: true) { PendingBadge(name: name) } actions: {}
                     .selectionDisabled()
@@ -43,6 +45,13 @@ struct MachinesList: View {
             }
         }
         .sheet(isPresented: $creating) { NewMachineSheet() }
+        .alert("Rename \(renaming ?? "")", isPresented: .init(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Rename") { if let old = renaming { model.renameMachine(old, to: newName.trimmingCharacters(in: .whitespaces)) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Lowercase letters, digits and dashes. Its address becomes NAME.\(Harbor.domain).")
+        }
         .confirmationDialog("Delete \(deleting?.name ?? "")?", isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { m in
             Button("Delete Machine", role: .destructive) { model.removeMachine(m) }
         } message: { _ in
@@ -53,6 +62,11 @@ struct MachinesList: View {
         } message: { _ in
             Text("Its disk, with everything on it, is deleted. Your Mac's files in /Users and /Volumes stay. This can't be undone.")
         }
+    }
+
+    func rename(_ name: String) {
+        newName = name
+        renaming = name
     }
 }
 
@@ -69,6 +83,7 @@ private struct PendingBadge: View {
 struct MachineRow: View {
     @Environment(AppModel.self) private var model
     let machine: ContainerView
+    let onRename: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -99,6 +114,7 @@ struct MachineRow: View {
             Button("Copy Domain") { copy(m.domain) }
             Button("Copy IP Address") { copy(m.ipAddress ?? "") }.disabled(m.ipAddress == nil)
             Divider()
+            Button("Rename…", action: onRename)
             Button("Delete…", role: .destructive, action: onDelete)
         }
     }
