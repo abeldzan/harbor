@@ -1609,6 +1609,33 @@ index a356ebf..54f20b0 100644
  void
  vkr_context_init_shader_module_dispatch(struct vkr_context *ctx);
  
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index e6b815e..94114a5 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -369,6 +369,22 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
++   /* MoltenVK writes each value of a VkTimelineSemaphoreSubmitInfo into its list of the
++    * submit's semaphores, and past its end when there are more values than semaphores,
++    * which is valid when none of them is a timeline semaphore. Values past the
++    * semaphores mean nothing, so the driver gets no more than there are semaphores.
++    */
++   for (uint32_t i = 0; i < args->submitCount; i++) {
++      VkTimelineSemaphoreSubmitInfo *timeline = vkr_find_struct(
++         args->pSubmits[i].pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
++      if (!timeline)
++         continue;
++      timeline->waitSemaphoreValueCount =
++         MIN2(timeline->waitSemaphoreValueCount, args->pSubmits[i].waitSemaphoreCount);
++      timeline->signalSemaphoreValueCount =
++         MIN2(timeline->signalSemaphoreValueCount, args->pSubmits[i].signalSemaphoreCount);
++   }
++
+    mtx_lock(&queue->vk_mutex);
+    args->ret =
+       vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
 diff --git a/src/venus/vkr_ring.c b/src/venus/vkr_ring.c
 index a3fce79..d24d8f9 100644
 --- a/src/venus/vkr_ring.c
