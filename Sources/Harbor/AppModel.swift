@@ -4,12 +4,14 @@ import Observation
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
+    case overview = "Overview"
     case containers = "Containers", volumes = "Volumes", images = "Images", builds = "Builds", networks = "Networks"
     case pods = "Pods", services = "Services"
     case machines = "Machines"
     var id: String { rawValue }
     var symbol: String {
         switch self {
+        case .overview: "square.grid.2x2"
         case .containers: "shippingbox"
         case .volumes: "externaldrive"
         case .images: "square.stack.3d.up"
@@ -45,7 +47,7 @@ final class AppModel {
     var services: [ServiceRow] = []
     var loaded = false
 
-    var section: SidebarItem? = .containers {
+    var section: SidebarItem? = .overview {
         didSet { if oldValue != section { Task { await refresh() } } }
     }
     /// Each list's selected rows: shift-, ⌘-click or drag over rows to select several.
@@ -277,13 +279,13 @@ final class AppModel {
         let web = Harbor.readWebPorts()
         let c = try? await engine.containers().filter { !$0.name.hasPrefix("buildx_buildkit_") && !$0.isKubernetes && $0.labels["dev.harbor.debug"] == nil }
             .map { c in var c = c; c.webPort = web[c.id]; return c }
-        let i = all || section == .images ? try? await engine.imageRows() : nil
-        let v = all || section == .volumes ? try? await engine.volumeRows().filter { !Self.isBuildKitCache($0.name) } : nil
+        let i = all || section == .images || section == .overview ? try? await engine.imageRows() : nil
+        let v = all || section == .volumes || section == .overview ? try? await engine.volumeRows().filter { !Self.isBuildKitCache($0.name) } : nil
         let n = all || section == .networks ? try? await engine.networkRows() : nil
         // Read with the CLI in the VM (a process per read), so only while it's on screen.
         let b = section == .builds ? await Builds.list() : nil
         // The Containers screen shows Kubernetes' containers too.
-        let showingKube = section == .pods || section == .services || section == .containers
+        let showingKube = section == .pods || section == .services || section == .containers || section == .overview
         let k = all || showingKube ? await Kubernetes.status() : kube
         let running = k?.isRunning == true && showingKube && !busy.contains("kubernetes")
         let p = running ? await Kubernetes.pods() : nil

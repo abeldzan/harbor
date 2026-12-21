@@ -59,45 +59,13 @@ struct RootView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        @Bindable var model = model
-        NavigationSplitView {
-            List(selection: $model.section) {
-                Section("Docker") {
-                    ForEach([SidebarItem.containers, .volumes, .images, .builds, .networks]) { i in
-                        Label(i.rawValue, systemImage: i.symbol).tag(i)
-                    }
-                }
-                Section("Kubernetes") {
-                    ForEach([SidebarItem.pods, .services]) { i in
-                        Label(i.rawValue, systemImage: i.symbol).tag(i)
-                    }
-                }
-                Section("Linux") {
-                    Label(SidebarItem.machines.rawValue, systemImage: SidebarItem.machines.symbol).tag(SidebarItem.machines)
-                }
+        Group {
+            // The overview is a page of its own: no list beside it.
+            if model.section == .overview {
+                NavigationSplitView { sidebar } detail: { OverviewView() }
+            } else {
+                NavigationSplitView { sidebar } content: { content } detail: { detailColumn }
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
-            .safeAreaInset(edge: .bottom, spacing: 0) { StatusFooter() }
-        } content: {
-            Group {
-                switch model.section ?? .containers {
-                case .containers: ContainersList()
-                case .volumes: VolumesList()
-                case .images: ImagesList()
-                case .builds: BuildsList()
-                case .networks: NetworksList()
-                case .pods: PodsList()
-                case .services: ServicesList()
-                case .machines: MachinesList()
-                }
-            }
-            .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 520)
-            // Esc clears the selection, as in Finder.
-            .onExitCommand { model.selections[model.section ?? .containers] = [] }
-        } detail: {
-            detail
-                // A detail column with no toolbar items of its own takes the list's (search, filter) to the window's trailing edge.
-                .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }.sharedBackgroundVisibility(.hidden) }
         }
         .task {
             if model.openSettingsOnLaunch { openSettings() }
@@ -112,6 +80,52 @@ struct RootView: View {
         } message: {
             Text(model.error ?? "")
         }
+    }
+
+    var sidebar: some View {
+        @Bindable var model = model
+        return List(selection: $model.section) {
+            Label(SidebarItem.overview.rawValue, systemImage: SidebarItem.overview.symbol).tag(SidebarItem.overview)
+            Section("Docker") {
+                ForEach([SidebarItem.containers, .volumes, .images, .builds, .networks]) { i in
+                    Label(i.rawValue, systemImage: i.symbol).tag(i)
+                }
+            }
+            Section("Kubernetes") {
+                ForEach([SidebarItem.pods, .services]) { i in
+                    Label(i.rawValue, systemImage: i.symbol).tag(i)
+                }
+            }
+            Section("Linux") {
+                Label(SidebarItem.machines.rawValue, systemImage: SidebarItem.machines.symbol).tag(SidebarItem.machines)
+            }
+        }
+        .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
+        .safeAreaInset(edge: .bottom, spacing: 0) { StatusFooter() }
+    }
+
+    var content: some View {
+        Group {
+            switch model.section ?? .containers {
+            case .overview, .containers: ContainersList()
+            case .volumes: VolumesList()
+            case .images: ImagesList()
+            case .builds: BuildsList()
+            case .networks: NetworksList()
+            case .pods: PodsList()
+            case .services: ServicesList()
+            case .machines: MachinesList()
+            }
+        }
+        .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 520)
+        // Esc clears the selection, as in Finder.
+        .onExitCommand { model.selections[model.section ?? .containers] = [] }
+    }
+
+    var detailColumn: some View {
+        detail
+            // A detail column with no toolbar items of its own takes the list's (search, filter) to the window's trailing edge.
+            .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }.sharedBackgroundVisibility(.hidden) }
     }
 
     @ViewBuilder var detail: some View {
@@ -129,7 +143,7 @@ struct RootView: View {
 
     @ViewBuilder func single(_ section: SidebarItem) -> some View {
         switch section {
-        case .containers:
+        case .overview, .containers:
             if let c = model.selected {
                 ContainerDetail(container: c).id(c.id)
             } else if let p = model.selectedKubePod {

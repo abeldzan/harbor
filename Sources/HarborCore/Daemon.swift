@@ -88,6 +88,8 @@ public enum Daemon {
     public static var cliInstalled: Bool { systemCLI.contains(where: FileManager.default.isExecutableFile(atPath:)) }
     /// Harbor's hb command is on the PATH.
     public static var hbInstalled: Bool { FileManager.default.isExecutableFile(atPath: "/usr/local/bin/hb") }
+    /// Where other programs (agents) should run hb from: the link when it's installed, else the app's own copy.
+    public static var hbPath: String { hbInstalled ? "/usr/local/bin/hb" : bundled("hb") ?? "/usr/local/bin/hb" }
 
     /// docker, docker-compose or docker-buildx as the app carries it (bundle.sh), else build/bin (`just cli`).
     static func bundled(_ name: String) -> String? {
