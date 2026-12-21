@@ -21,7 +21,7 @@ struct DebugTerminal: View {
     let name: String
 
     var body: some View {
-        ProcessTerminal(title: "\(name) (preparing debug tools the first time takes about 20 seconds)") { [containerID, name] in
+        ProcessTerminal(title: "\(name) (preparing debug tools the first time takes a few minutes)") { [containerID, name] in
             do {
                 try await DebugShell.prepare()
             } catch {

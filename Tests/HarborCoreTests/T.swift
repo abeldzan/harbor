@@ -663,8 +663,8 @@ func fileBrowserUploads() async throws {
     let files = DebugShell.dockerfile.split(separator: "\n").filter { $0.hasPrefix("RUN echo ") }.map { line in
         String(decoding: Data(base64Encoded: String(line.split(separator: " ")[2]))!, as: UTF8.self)
     }
-    #expect(files == [DebugShell.harborCommand, DebugShell.start, DebugShell.zshrc].map { $0 + "\n" })
-    for (shell, script) in [("/bin/sh", DebugShell.harborCommand), ("/bin/sh", DebugShell.start), ("/bin/zsh", DebugShell.zshrc)] {
+    #expect(files == [DebugShell.enter, DebugShell.nixConf, DebugShell.harborCommand, DebugShell.start, DebugShell.zshrc].map { $0 + "\n" })
+    for (shell, script) in [("/bin/bash", DebugShell.harborCommand), ("/bin/bash", DebugShell.start), ("/bin/zsh", DebugShell.zshrc)] {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: shell)
         p.arguments = ["-n", "-c", script]
@@ -675,5 +675,6 @@ func fileBrowserUploads() async throws {
     // Harbor's socket, or another host's through a docker context; every debug shell shares the volume.
     let here = DebugShell.command("abc", name: "web").args, there = DebugShell.command("abc", name: "web", context: "servy").args
     #expect(here.prefix(2) == ["-H", "unix://\(Harbor.socketPath)"] && there.prefix(2) == ["--context", "servy"])
-    #expect(here.contains("harbor-debug:/harbor") && here.last == "harbor-debug" && here.contains("HARBOR_CONTAINER=web"))
+    #expect(here.contains("harbor-debug:/harbor") && here.contains("harbor-debug-nix-2:/nix") && here.contains("--privileged"))
+    #expect(here.last == "/nix/harbor/bin/harbor-debug" && here.contains("HARBOR_CONTAINER=web"))
 }

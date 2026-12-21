@@ -272,7 +272,7 @@ case "debug":
         (id, shown) = (t.c.id, t.name)
     }
     do {
-        try await DebugShell.prepare(context: context) { FileHandle.standardError.write(Data("Preparing the debug tools, once (about 30 seconds)…\n".utf8)) }
+        try await DebugShell.prepare(context: context) { FileHandle.standardError.write(Data("Preparing the debug tools, once (a few minutes)…\n".utf8)) }
     } catch { fail("the debug tools didn't build: \(error)") }
     let (exe, debugArgs) = DebugShell.command(id, name: shown, context: context)
     var argv = ([exe] + debugArgs).map { strdup($0) } + [nil]

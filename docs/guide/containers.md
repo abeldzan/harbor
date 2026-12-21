@@ -20,7 +20,9 @@ Select a container to see its tabs:
 
 ## When there is no shell
 
-Some images carry no shell and no tools. Turn on **Debug Shell** in the Terminal tab and Harbor brings its own beside the container, with `curl`, `vim`, `strace`, `tcpdump` and more. It shares the container's processes and network, and finds its files at `/proc/1/root`. The first time takes about twenty seconds.
+Some images carry no shell and no tools. Turn on **Debug Shell** in the Terminal tab, or run `hb debug NAME`, and Harbor brings its own beside the container: zsh with `curl`, `vim`, `strace`, `tcpdump`, `dig` and more. It shares the container's processes and network, and shows its files at their own paths, starting in its folder with its environment. Nothing is added to the container.
+
+Type a command it doesn't have and it offers to install it; `harbor install NAME` does the same. What you install stays, in every debug shell. The tools come from Nix: the first time takes a few minutes and about 2 GB.
 
 ## A whole project at once
 
