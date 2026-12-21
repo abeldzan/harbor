@@ -67,6 +67,25 @@ static void raise_priority(void) {
     }
 }
 
+// Windows' balloon driver gives memory back only when asked, unlike Linux's, which says what it frees: so this asks
+// it for what it doesn't use, keeping some of that, and lets it have memory again as soon as it runs short of it.
+static void size_balloon(uint64_t ram) {
+    enum { memfree = 4 };  // VIRTIO_BALLOON_S_MEMFREE: Windows' available memory, its standby cache included
+    const int64_t page = 4096, keep = MAX(1ll << 30, (int64_t)ram / 8), most = (int64_t)ram - (2ll << 30), step = 512ll << 20;
+    int64_t target = 0;
+    for (;; sleep(1)) {
+        uint64_t stats[memfree + 1];
+        uint32_t pages;
+        if (!krun_balloon_stats(stats, memfree + 1, &pages) || stats[memfree] == UINT64_MAX) continue;
+        int64_t had = (int64_t)pages * page, want = had + (int64_t)stats[memfree] - keep;
+        want = MAX(0, MIN(MIN(want, most), had + step));  // a little at a time, so its cache goes gradually
+        if (want < had || llabs(want - target) >= 64ll << 20) {  // short of memory, or a change worth the work
+            target = want;
+            krun_balloon_set_target((uint32_t)(target / page));
+        }
+    }
+}
+
 // The guest's clock stands still while the Mac sleeps. Sets it after each sleep: the clock that counts sleep has then
 // gone further than the one that doesn't.
 static void keep_clock(NSString *dir) {
@@ -251,6 +270,7 @@ int main(int argc, char **argv) {
         [NSThread detachNewThreadWithBlock:^{
             for (;; sleep(1)) @autoreleasepool { raise_priority(); keep_clock(at); }
         }];
+        if (firmware) [NSThread detachNewThreadWithBlock:^{ size_balloon((uint64_t)memory << 20); }];
         krun_vmm_run_and_exit(vm, &err);  // only returns on failure
         check("start", err);
         return 1;

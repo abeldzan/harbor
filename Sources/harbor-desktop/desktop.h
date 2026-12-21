@@ -25,6 +25,10 @@ struct host_screen {
 };
 bool krun_gpu_set_host_screen(struct host_screen screen);  // before the VM starts
 bool krun_gpu_displays_changed(void);                      // Linux asks for display_info again
+// Windows' balloon: how many pages of 4 KiB the guest should give back, and what it says, by VIRTIO_BALLOON_S_* tag
+// (UINT64_MAX for none) with the pages it had given then. Both false until its driver starts.
+bool krun_balloon_set_target(uint32_t pages);
+bool krun_balloon_stats(uint64_t *stats, size_t count, uint32_t *pages);
 void *krun_snd_device_new(KrunError *err);
 // The same for a machine with UEFI firmware, which starts Windows: its flash, and the screen it draws on, which is
 // memory that lasts as long as the VM.

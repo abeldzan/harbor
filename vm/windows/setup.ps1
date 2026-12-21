@@ -11,6 +11,8 @@ Get-ChildItem "$control\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" -E
     ForEach-Object { Set-ItemProperty $_.PSPath HWCursor 1; "pointer: $($_.Name)" }
 # Gives the screen the size of Harbor's window.
 & "$env:ProgramFiles\Harbor\vgpusrv.exe" -i
+# Tells Harbor how much memory Windows isn't using, so that it can take that back.
+& "$env:ProgramFiles\Harbor\blnsvr.exe" -i
 powercfg /change monitor-timeout-ac 0
 powercfg /change standby-timeout-ac 0
 powercfg /hibernate off

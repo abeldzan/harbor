@@ -1594,6 +1594,634 @@ index 42018fd..3e424fb 100644
  #[cfg(target_arch = "x86_64")]
  pub use self::acpi_pm::AcpiPm;
  #[cfg(target_arch = "x86_64")]
+diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
+index 96a7ebf..fd3c7e7 100644
+--- a/src/devices/src/virtio/balloon/device.rs
++++ b/src/devices/src/virtio/balloon/device.rs
+@@ -1,9 +1,11 @@
+ use std::cmp;
+ use std::io::Write;
+ use std::mem::size_of;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex};
+ 
+ use utils::eventfd::EventFd;
+-use vm_memory::{ByteValued, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
++use vm_memory::{Address, ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+ 
+ use super::super::{
+     ActivateError, ActivateResult, BalloonError, DeviceQueue, DeviceState, QueueConfig,
+@@ -91,6 +93,91 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
+     ranges
+ }
+ 
++/// The guest's statistics, by tag (VIRTIO_BALLOON_S_*); Windows' driver sends 10 of them.
++pub const STATS: usize = 16;
++/// The guest's pages, in the inflate and deflate queues.
++const PFN_SHIFT: u32 = 12;
++/// What the host can take back of guest memory: its own pages, which are 16 KiB on macOS.
++const PIECE: u64 = 16 << 10;
++/// Marks the inflate requests among the reports being reclaimed; heads are below the queue size.
++pub(super) const INFLATED: u16 = 1 << 15;
++
++/// What the host shares with a running balloon: how much it asks the guest for, and what the
++/// guest says. Windows' driver only gives memory back when asked, unlike Linux's, which reports
++/// what it frees.
++#[derive(Default)]
++pub(super) struct Control {
++    /// Pages the host wants in the balloon.
++    target: AtomicU32,
++    /// Pages the guest has in it.
++    actual: AtomicU32,
++    /// The newest statistics, and the pages in the balloon when they came.
++    stats: Mutex<Option<([u64; STATS], u32)>>,
++}
++
++static RUNNING: Mutex<Option<(Arc<Control>, InterruptTransport, Arc<EventFd>)>> = Mutex::new(None);
++
++/// Asks the guest to have `pages` pages of 4 KiB in its balloon, which gives them to the host.
++/// False if the guest has no driver yet.
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_balloon_set_target(pages: u32) -> bool {
++    let Some((control, interrupt, _)) = RUNNING.lock().unwrap().clone() else {
++        return false;
++    };
++    if control.target.swap(pages, Ordering::SeqCst) != pages {
++        interrupt.signal_config_change();
++    }
++    true
++}
++
++/// Writes the guest's newest statistics to `stats`, by tag (u64::MAX for those it doesn't have),
++/// and the pages in its balloon when it made them to `pages`, then asks it for new ones. False if
++/// there are none yet.
++///
++/// # Safety
++/// `stats` must have room for `count` values, and `pages` for one.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn krun_balloon_stats(stats: *mut u64, count: usize, pages: *mut u32) -> bool {
++    let Some((control, _, refresh)) = RUNNING.lock().unwrap().clone() else {
++        return false;
++    };
++    let _ = refresh.write(1);
++    let Some((newest, actual)) = *control.stats.lock().unwrap() else {
++        return false;
++    };
++    // SAFETY: the caller says they have room.
++    unsafe {
++        std::ptr::copy_nonoverlapping(newest.as_ptr(), stats, count.min(STATS));
++        *pages = actual;
++    }
++    true
++}
++
++/// The whole pieces of guest memory in the pages `pfns`, which the guest has given up.
++pub(super) fn whole_pieces(mem: &GuestMemoryMmap, mut pfns: Vec<u32>) -> Vec<FreeRange> {
++    pfns.sort_unstable();
++    pfns.dedup();
++    let mut ranges = Vec::new();
++    let mut i = 0;
++    while i < pfns.len() {
++        // A run of adjacent pages.
++        let mut j = i + 1;
++        while j < pfns.len() && pfns[j] == pfns[j - 1] + 1 {
++            j += 1;
++        }
++        let start = (u64::from(pfns[i]) << PFN_SHIFT).next_multiple_of(PIECE);
++        let end = ((u64::from(pfns[j - 1]) + 1) << PFN_SHIFT) / PIECE * PIECE;
++        if end > start {
++            match FreeRange::new(mem, GuestAddress(start), (end - start) as usize) {
++                Some(range) => ranges.push(range),
++                None => warn!("balloon: ignoring inflated pages outside guest memory: {start:#x}..{end:#x}"),
++            }
++        }
++        i = j;
++    }
++    ranges
++}
++
+ pub struct Balloon {
+     pub(crate) queues: Option<Vec<DeviceQueue>>,
+     pub(crate) avail_features: u64,
+@@ -99,6 +186,11 @@ pub struct Balloon {
+     pub(crate) device_state: DeviceState,
+     config: VirtioBalloonConfig,
+     pub(super) reclaim: FreePageReclaim,
++    pub(super) control: Arc<Control>,
++    /// Written to have the guest send new statistics.
++    pub(crate) refresh_evt: Arc<EventFd>,
++    /// The guest's statistics buffer: giving it back asks for new ones.
++    stats_head: Option<u16>,
+ }
+ 
+ impl Balloon {
+@@ -112,6 +204,11 @@ impl Balloon {
+             device_state: DeviceState::Inactive,
+             config: VirtioBalloonConfig::default(),
+             reclaim: Default::default(),
++            control: Default::default(),
++            refresh_evt: Arc::new(
++                EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(BalloonError::EventFd)?,
++            ),
++            stats_head: None,
+         })
+     }
+ 
+@@ -119,6 +216,106 @@ impl Balloon {
+         defs::BALLOON_DEV_ID
+     }
+ 
++    /// Takes back the pages the guest put in its balloon. A request is used only once they are
++    /// replaced: Windows' driver reuses the pages it takes out of the balloon before it says so,
++    /// so they mustn't be in a request still being reclaimed.
++    pub fn process_ifq(&mut self) -> bool {
++        let DeviceState::Activated(ref mem, _) = self.device_state else {
++            unreachable!()
++        };
++        let queues = self.queues.as_mut().expect("queues should exist when activated");
++        let mut have_used = false;
++        while self.reclaim.can_take_report() {
++            let Some(head) = queues[IFQ_INDEX].queue.pop(mem) else {
++                break;
++            };
++            let index = head.index;
++            let mut pfns = Vec::new();
++            for desc in head.into_iter().filter(|desc| !desc.is_write_only()) {
++                for k in 0..u64::from(desc.len) / 4 {
++                    match desc.addr.checked_add(k * 4).map(|at| mem.read_obj::<u32>(at)) {
++                        Some(Ok(pfn)) => pfns.push(u32::from_le(pfn)),
++                        _ => break,
++                    }
++                }
++            }
++            if self.reclaim.release(mem, index | INFLATED, whole_pieces(mem, pfns)) {
++                continue;
++            }
++            have_used = true;
++            if let Err(e) = queues[IFQ_INDEX].queue.add_used(mem, index, 0) {
++                error!("failed to add used elements to the queue: {e:?}");
++            }
++        }
++        have_used
++    }
++
++    /// The guest took pages out of its balloon: they are mapped already.
++    pub fn process_dfq(&mut self) -> bool {
++        let DeviceState::Activated(ref mem, _) = self.device_state else {
++            unreachable!()
++        };
++        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[DFQ_INDEX].queue;
++        let mut have_used = false;
++        while let Some(head) = queue.pop(mem) {
++            have_used = true;
++            if let Err(e) = queue.add_used(mem, head.index, 0) {
++                error!("failed to add used elements to the queue: {e:?}");
++            }
++        }
++        have_used
++    }
++
++    /// Keeps the statistics the guest sent, and its buffer, until the host asks for new ones.
++    pub fn process_stq(&mut self) -> bool {
++        let DeviceState::Activated(ref mem, _) = self.device_state else {
++            unreachable!()
++        };
++        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[STQ_INDEX].queue;
++        let mut have_used = false;
++        while let Some(head) = queue.pop(mem) {
++            let index = head.index;
++            let mut stats = [u64::MAX; STATS];
++            for desc in head.into_iter().filter(|desc| !desc.is_write_only()) {
++                // Each is a tag of 16 bits and a value of 64, packed.
++                let mut entry = [0u8; 10];
++                for k in 0..u64::from(desc.len) / 10 {
++                    let Some(Ok(())) = desc.addr.checked_add(k * 10).map(|at| mem.read_slice(&mut entry, at)) else {
++                        break;
++                    };
++                    let tag = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
++                    if tag < STATS {
++                        stats[tag] = u64::from_le_bytes(entry[2..].try_into().unwrap());
++                    }
++                }
++            }
++            *self.control.stats.lock().unwrap() = Some((stats, self.control.actual.load(Ordering::SeqCst)));
++            // A guest only has one; an older one goes back.
++            if let Some(old) = self.stats_head.replace(index) {
++                have_used = true;
++                if let Err(e) = queue.add_used(mem, old, 0) {
++                    error!("failed to add used elements to the queue: {e:?}");
++                }
++            }
++        }
++        have_used
++    }
++
++    /// Gives the guest its statistics buffer back, which has it send new ones.
++    pub fn refresh_stats(&mut self) -> bool {
++        let DeviceState::Activated(ref mem, _) = self.device_state else {
++            unreachable!()
++        };
++        let Some(head) = self.stats_head.take() else {
++            return false;
++        };
++        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[STQ_INDEX].queue;
++        if let Err(e) = queue.add_used(mem, head, 0) {
++            error!("failed to add used elements to the queue: {e:?}");
++        }
++        true
++    }
++
+     pub fn process_frq(&mut self) -> bool {
+         debug!("balloon: process_frq()");
+         let mem = match self.device_state {
+@@ -205,7 +402,12 @@ impl VirtioDevice for Balloon {
+     }
+ 
+     fn read_config(&self, offset: u64, mut data: &mut [u8]) {
+-        let config_slice = self.config.as_slice();
++        let config = VirtioBalloonConfig {
++            num_pages: self.control.target.load(Ordering::SeqCst).to_le(),
++            actual: self.control.actual.load(Ordering::SeqCst).to_le(),
++            ..self.config
++        };
++        let config_slice = config.as_slice();
+         let config_len = config_slice.len() as u64;
+         if offset >= config_len {
+             error!("Failed to read config space");
+@@ -219,6 +421,11 @@ impl VirtioDevice for Balloon {
+     }
+ 
+     fn write_config(&mut self, offset: u64, data: &[u8]) {
++        // The guest only writes how many pages its balloon has.
++        if let (4, Ok(actual)) = (offset, <[u8; 4]>::try_from(data)) {
++            self.control.actual.store(u32::from_le_bytes(actual), Ordering::SeqCst);
++            return;
++        }
+         warn!(
+             "balloon: guest driver attempted to write device config (offset={:x}, len={:x})",
+             offset,
+@@ -247,6 +454,7 @@ impl VirtioDevice for Balloon {
+         }
+ 
+         self.queues = Some(queues);
++        *RUNNING.lock().unwrap() = Some((self.control.clone(), interrupt.clone(), self.refresh_evt.clone()));
+         self.device_state = DeviceState::Activated(mem, interrupt);
+ 
+         Ok(())
+@@ -266,6 +474,10 @@ impl VirtioDevice for Balloon {
+             }
+         }
+         while self.activate_evt.read().is_ok() {}
++        // A new driver starts with an empty balloon.
++        *RUNNING.lock().unwrap() = None;
++        self.control = Default::default();
++        self.stats_head = None;
+         self.acked_features = 0;
+         self.device_state = DeviceState::Inactive;
+         true
+@@ -477,6 +689,69 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn test_whole_pieces_of_inflated_pages() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
++        // One piece, three pages short of one, two adjacent pieces, unsorted and repeated, and
++        // a run that starts and ends in the middle of pieces.
++        let pfns = vec![0x407, 0x404, 0x405, 0x406, 0x409, 0x40a, 0x40b, 0x417, 0x410, 0x411, 0x412, 0x413, 0x414, 0x415, 0x416, 0x411, 0x422, 0x423, 0x424, 0x425, 0x426, 0x427, 0x428, 0x429];
++        let pieces: Vec<_> = whole_pieces(&mem, pfns)
++            .iter()
++            .map(|range| (range.guest_addr.0, range.len))
++            .collect();
++        assert_eq!(pieces, [(0x40_4000, 0x4000), (0x41_0000, 0x8000), (0x42_4000, 0x4000)]);
++        // Outside guest memory.
++        assert!(whole_pieces(&mem, vec![0x1_0000, 0x1_0001, 0x1_0002, 0x1_0003]).is_empty());
++    }
++
++    #[test]
++    fn test_inflate_without_whole_pieces_is_used_right_away() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
++        let mut dev = TestDevice::new(&mem);
++        dev.inflate(0x8000, &[0x401, 0x403, 0x405]);
++        assert!(dev.balloon.process_ifq());
++        assert_eq!(dev.ifq.used.idx.get(), 1);
++        assert_eq!(dev.used(), 0);
++    }
++
++    #[test]
++    fn test_deflate_is_used_right_away() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
++        let mut dev = TestDevice::new(&mem);
++        dev.deflate(0x8000, &[0x400, 0x401]);
++        dev.deflate(0x9000, &[0x402]);
++        assert!(dev.balloon.process_dfq());
++        assert_eq!(dev.dfq.used.idx.get(), 2);
++    }
++
++    #[test]
++    fn test_stats_are_kept_until_the_host_asks_again() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
++        let mut dev = TestDevice::new(&mem);
++        dev.balloon.write_config(4, &77u32.to_le_bytes());
++        // Free and total memory, and a tag past the ones kept.
++        dev.send_stats(0x8000, &[(4, 1000), (5, 8000), (99, 1)]);
++        assert!(!dev.balloon.process_stq());
++        let (stats, actual) = dev.balloon.control.stats.lock().unwrap().unwrap();
++        assert_eq!((stats[4], stats[5], stats[6], actual), (1000, 8000, u64::MAX, 77));
++        assert_eq!(dev.stq.used.idx.get(), 0);
++
++        assert!(dev.balloon.refresh_stats());
++        assert_eq!(dev.stq.used.idx.get(), 1);
++        // Until the guest sends new ones, there's nothing to give back.
++        assert!(!dev.balloon.refresh_stats());
++    }
++
++    #[test]
++    fn test_config_has_the_target_and_what_the_guest_says() {
++        let mut balloon = Balloon::new().unwrap();
++        balloon.control.target.store(5, Ordering::SeqCst);
++        balloon.write_config(4, &77u32.to_le_bytes());
++        let mut config = [0u8; 8];
++        balloon.read_config(0, &mut config);
++        assert_eq!(config, [5, 0, 0, 0, 77, 0, 0, 0]);
++    }
++
+     #[test]
+     fn test_coalesce_adjacent_ranges() {
+         assert_coalesced(
+diff --git a/src/devices/src/virtio/balloon/event_handler.rs b/src/devices/src/virtio/balloon/event_handler.rs
+index b7a3b17..9d3099b 100644
+--- a/src/devices/src/virtio/balloon/event_handler.rs
++++ b/src/devices/src/virtio/balloon/event_handler.rs
+@@ -15,7 +15,7 @@ impl Balloon {
+     }
+ 
+     pub(crate) fn handle_ifq_event(&mut self, event: &EpollEvent) {
+-        error!("balloon: unsupported inflate queue event");
++        debug!("balloon: inflate queue event");
+ 
+         let event_set = event.event_set();
+         if event_set != EventSet::IN {
+@@ -25,11 +25,13 @@ impl Balloon {
+ 
+         if let Err(e) = self.queue_event(IFQ_INDEX).read() {
+             error!("Failed to read balloon inflate queue event: {e:?}");
++        } else if self.process_ifq() {
++            self.device_state.signal_used_queue();
+         }
+     }
+ 
+     pub(crate) fn handle_dfq_event(&mut self, event: &EpollEvent) {
+-        error!("balloon: unsupported deflate queue event");
++        debug!("balloon: deflate queue event");
+ 
+         let event_set = event.event_set();
+         if event_set != EventSet::IN {
+@@ -38,12 +40,14 @@ impl Balloon {
+         }
+ 
+         if let Err(e) = self.queue_event(DFQ_INDEX).read() {
+-            error!("Failed to read balloon inflate queue event: {e:?}");
++            error!("Failed to read balloon deflate queue event: {e:?}");
++        } else if self.process_dfq() {
++            self.device_state.signal_used_queue();
+         }
+     }
+ 
+     pub(crate) fn handle_stq_event(&mut self, event: &EpollEvent) {
+-        debug!("balloon: stats queue event (ignored)");
++        debug!("balloon: stats queue event");
+ 
+         let event_set = event.event_set();
+         if event_set != EventSet::IN {
+@@ -53,6 +57,15 @@ impl Balloon {
+ 
+         if let Err(e) = self.queue_event(STQ_INDEX).read() {
+             error!("Failed to read balloon stats queue event: {e:?}");
++        } else if self.process_stq() {
++            self.device_state.signal_used_queue();
++        }
++    }
++
++    pub(crate) fn handle_refresh_event(&mut self) {
++        while self.refresh_evt.read().is_ok() {}
++        if self.refresh_stats() {
++            self.device_state.signal_used_queue();
+         }
+     }
+ 
+@@ -148,6 +161,16 @@ impl Balloon {
+                 error!("Failed to register balloon frq with event manager: {e:?}");
+             });
+ 
++        event_manager
++            .register(
++                self.refresh_evt.as_raw_fd(),
++                EpollEvent::new(EventSet::IN, self.refresh_evt.as_raw_fd() as u64),
++                self_subscriber.clone(),
++            )
++            .unwrap_or_else(|e| {
++                error!("Failed to register balloon refresh with event manager: {e:?}");
++            });
++
+         #[cfg(target_os = "macos")]
+         if let Some(fd) = self.reclaim.done_fd() {
+             event_manager
+@@ -173,6 +196,7 @@ impl Subscriber for Balloon {
+     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
+         let source = event.fd();
+         let activate_evt = self.activate_evt.as_raw_fd();
++        let refresh = self.refresh_evt.as_raw_fd();
+         #[cfg(target_os = "macos")]
+         let reclaim_done = self.reclaim.done_fd();
+ 
+@@ -189,6 +213,7 @@ impl Subscriber for Balloon {
+                 _ if source == stq => self.handle_stq_event(event),
+                 _ if source == phq => self.handle_phq_event(event),
+                 _ if source == frq => self.handle_frq_event(event),
++                _ if source == refresh => self.handle_refresh_event(),
+                 #[cfg(target_os = "macos")]
+                 _ if Some(source) == reclaim_done => self.handle_reclaim_done_event(event),
+                 _ if source == activate_evt => {
+diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
+index ee404f7..5c8c9ac 100644
+--- a/src/devices/src/virtio/balloon/macos.rs
++++ b/src/devices/src/virtio/balloon/macos.rs
+@@ -10,7 +10,7 @@ use utils::worker_message::WorkerMessage;
+ use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
+ use super::defs::QUEUE_SIZE;
+-use super::device::{Balloon, FRQ_INDEX, FreeRange, coalesce};
++use super::device::{Balloon, FRQ_INDEX, FreeRange, IFQ_INDEX, INFLATED, coalesce};
+ use super::{BalloonError, FreePageReportingMode, Result};
+ use crate::virtio::DeviceState;
+ 
+@@ -236,21 +236,22 @@ impl Balloon {
+         let DeviceState::Activated(ref mem, _) = self.device_state else {
+             unreachable!()
+         };
+-        let queue = &mut self
+-            .queues
+-            .as_mut()
+-            .expect("queues should exist when activated")[FRQ_INDEX]
+-            .queue;
++        let queues = self.queues.as_mut().expect("queues should exist when activated");
+         let mut have_used = false;
+         while let Some(head) = self.reclaim.take_done() {
+             have_used = true;
+-            if let Err(e) = queue.add_used(mem, head, 0) {
++            let (queue, head) = match head & INFLATED {
++                0 => (FRQ_INDEX, head),
++                _ => (IFQ_INDEX, head & !INFLATED),
++            };
++            if let Err(e) = queues[queue].queue.add_used(mem, head, 0) {
+                 error!("failed to add used elements to the queue: {e:?}");
+             }
+         }
+         // Reports may have been left in the queue while too many were in flight, and the guest
+         // won't notify the device about them again.
+         have_used |= self.process_frq();
++        have_used |= self.process_ifq();
+         if have_used {
+             self.device_state.signal_used_queue();
+         }
+@@ -489,6 +490,39 @@ mod tests {
+         assert_eq!(dev.in_flight(), 0);
+     }
+ 
++    #[test]
++    fn test_inflate_used_once_vmm_reclaimed_its_pieces() {
++        let mem = guest_memory();
++        let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
++        // Two pieces, and a page that is only part of one.
++        dev.inflate(0x8000, &[0x400, 0x401, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407, 0x409]);
++        assert!(!dev.balloon.process_ifq());
++
++        let WorkerMessage::ReclaimMemory(reply_sender, guest_addr, len) =
++            dev.worker.recv_timeout(TIMEOUT).unwrap()
++        else {
++            panic!("unexpected worker message");
++        };
++        assert_eq!((guest_addr, len), (0x40_0000, 0x8000));
++
++        // Windows' driver reuses pages it takes out of the balloon without waiting, so it
++        // mustn't hear of these before they are replaced.
++        dev.handle_reclaim_done();
++        assert_eq!(dev.ifq.used.idx.get(), 0);
++
++        reply_sender.send(true).unwrap();
++        let deadline = Instant::now() + TIMEOUT;
++        while dev.ifq.used.idx.get() == 0 {
++            assert!(Instant::now() < deadline, "inflate not used");
++            sleep(Duration::from_millis(1));
++            dev.handle_reclaim_done();
++        }
++        assert_eq!(dev.ifq.used.ring[0].get().id, 0);
++        assert_eq!(dev.used(), 0);
++        assert!(dev.signaled());
++        assert_eq!(dev.in_flight(), 0);
++    }
++
+     #[test]
+     fn test_reset_waits_for_reclaim_and_allows_reactivation() {
+         let mem = guest_memory();
+diff --git a/src/devices/src/virtio/balloon/test_util.rs b/src/devices/src/virtio/balloon/test_util.rs
+index 20a47a1..09bc278 100644
+--- a/src/devices/src/virtio/balloon/test_util.rs
++++ b/src/devices/src/virtio/balloon/test_util.rs
+@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use utils::epoll::{EpollEvent, EventSet};
+ use utils::eventfd::{EFD_NONBLOCK, EventFd};
+-use vm_memory::{GuestAddress, GuestMemoryMmap};
++use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+ 
+ use super::defs::NUM_QUEUES;
+-use super::device::{Balloon, FRQ_INDEX};
++use super::device::{Balloon, DFQ_INDEX, FRQ_INDEX, IFQ_INDEX, STQ_INDEX};
+ use crate::virtio::device::{InterruptHandler, InterruptType};
+ use crate::virtio::queue::tests::VirtQueue;
+ use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+@@ -30,6 +30,10 @@ impl InterruptHandler for UsedQueueSignal {
+ pub(super) struct TestDevice<'a> {
+     pub(super) balloon: Balloon,
+     pub(super) frq: VirtQueue<'a>,
++    pub(super) ifq: VirtQueue<'a>,
++    pub(super) dfq: VirtQueue<'a>,
++    pub(super) stq: VirtQueue<'a>,
++    mem: &'a GuestMemoryMmap,
+     used_queue_signal: Arc<UsedQueueSignal>,
+ }
+ 
+@@ -41,12 +45,18 @@ impl<'a> TestDevice<'a> {
+ 
+     pub(super) fn with_balloon(mem: &'a GuestMemoryMmap, mut balloon: Balloon) -> Self {
+         let frq = VirtQueue::new(GuestAddress(0), mem, 16);
++        // The other queues the tests fill, each in a page of its own after it.
++        let ifq = VirtQueue::new(GuestAddress(0x1000), mem, 16);
++        let dfq = VirtQueue::new(GuestAddress(0x2000), mem, 16);
++        let stq = VirtQueue::new(GuestAddress(0x3000), mem, 16);
+         let queues = (0..NUM_QUEUES)
+             .map(|i| {
+-                let queue = if i == FRQ_INDEX {
+-                    frq.create_queue()
+-                } else {
+-                    Queue::new(16)
++                let queue = match i {
++                    FRQ_INDEX => frq.create_queue(),
++                    IFQ_INDEX => ifq.create_queue(),
++                    DFQ_INDEX => dfq.create_queue(),
++                    STQ_INDEX => stq.create_queue(),
++                    _ => Queue::new(16),
+                 };
+                 DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()))
+             })
+@@ -58,10 +68,45 @@ impl<'a> TestDevice<'a> {
+         Self {
+             balloon,
+             frq,
++            ifq,
++            dfq,
++            stq,
++            mem,
+             used_queue_signal,
+         }
+     }
+ 
++    /// Puts `bytes`, which the guest wrote at `addr`, in one buffer of `queue`, as the guest does.
++    fn offer(&self, queue: &VirtQueue, addr: u64, bytes: &[u8]) {
++        self.mem.write_slice(bytes, GuestAddress(addr)).unwrap();
++        let idx = queue.avail.idx.get();
++        let head = idx % queue.dtable.len() as u16;
++        queue.dtable[usize::from(head)].set(addr, bytes.len() as u32, 0, 0);
++        queue.avail.ring[usize::from(head)].set(head);
++        queue.avail.idx.set(idx + 1);
++    }
++
++    /// Puts the pages `pfns` in the balloon, with their numbers at `addr`, as Windows' driver does.
++    pub(super) fn inflate(&self, addr: u64, pfns: &[u32]) {
++        let bytes: Vec<u8> = pfns.iter().flat_map(|pfn| pfn.to_le_bytes()).collect();
++        self.offer(&self.ifq, addr, &bytes);
++    }
++
++    /// Takes the pages `pfns` out of the balloon.
++    pub(super) fn deflate(&self, addr: u64, pfns: &[u32]) {
++        let bytes: Vec<u8> = pfns.iter().flat_map(|pfn| pfn.to_le_bytes()).collect();
++        self.offer(&self.dfq, addr, &bytes);
++    }
++
++    /// Sends statistics, by tag, written at `addr`.
++    pub(super) fn send_stats(&self, addr: u64, stats: &[(u16, u64)]) {
++        let bytes: Vec<u8> = stats
++            .iter()
++            .flat_map(|&(tag, value)| tag.to_le_bytes().into_iter().chain(value.to_le_bytes()))
++            .collect();
++        self.offer(&self.stq, addr, &bytes);
++    }
++
+     /// Puts a report of free pages in the queue, as the guest does.
+     pub(super) fn report(&self, ranges: &[(u64, u32)]) {
+         for (i, &(addr, len)) in ranges.iter().enumerate() {
 diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
 index cd4f4b2..3e84c0a 100644
 --- a/src/devices/src/virtio/block/device.rs
