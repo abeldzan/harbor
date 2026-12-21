@@ -68,6 +68,15 @@ Harbor shows the desktop; otherwise actions go at full speed.
 `--shot FILE.png` right after the desktop's name saves a picture once the screen stops changing after the action, so
 one command acts and shows the result, or says the screen didn't change. The MCP tools do this by themselves.
 
+`--wait SECONDS` before `shot` waits, at most that long, for the screen to change and settle first: for an app that's
+still opening or a page still loading, it answers as soon as it's there, rather than after a fixed sleep. If the screen
+already changed since the last picture, it answers at once.
+
+```sh
+hb screen win key enter                     # opens the app found in the Start menu
+hb screen win --wait 10 shot screen.png     # its window, once drawn
+```
+
 ## AI agents
 
 `hb mcp` lets an AI agent (Claude Code, Cursor, Codex, Claude Desktop) use Harbor through
@@ -91,6 +100,19 @@ Elsewhere, add this to the agent's MCP settings:
 ```json
 { "mcpServers": { "harbor": { "command": "/usr/local/bin/hb", "args": ["mcp"] } } }
 ```
+
+In OpenCode, in `~/.config/opencode/opencode.jsonc`, and its skill in OpenCode's skills folder:
+
+```json
+{ "mcp": { "servers": { "harbor": { "type": "local", "command": ["/usr/local/bin/hb", "mcp"] } } } }
+```
+
+```sh
+hb skill install ~/.config/opencode/skills
+```
+
+An agent keeps the `hb mcp` it started with: after updating Harbor, restart the agent (for OpenCode, its server too)
+to get the new tools.
 
 A machine has your Mac's `/Users`, so a command an agent runs there can change your files. Agents ask you before they
 run a tool unless you've told them not to; Harbor marks `run` and `delete` as ones that can destroy something.
