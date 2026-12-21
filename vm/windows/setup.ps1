@@ -1,8 +1,10 @@
 # Harbor's settings for Windows. Runs once, while Windows sets itself up.
 Start-Transcript C:\Windows\Panther\harbor.log
 $control = 'HKLM:\SYSTEM\CurrentControlSet'
-# Otherwise Windows takes the boot screen for a second monitor. Counts from the next start on.
+# Otherwise Windows takes the boot screen for a second monitor, which Settings and vgpusrv then size instead. Counts from
+# the next start on; Windows Update turns it back on, so each start turns it off again.
 Set-ItemProperty "$control\Services\BasicDisplay" Start 4
+schtasks /create /tn "Harbor display" /sc onstart /ru SYSTEM /f /tr "reg add HKLM\SYSTEM\CurrentControlSet\Services\BasicDisplay /v Start /t REG_DWORD /d 4 /f"
 # The Mac draws the pointer.
 Get-ChildItem "$control\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" -ErrorAction SilentlyContinue |
     Where-Object { $_.GetValue('MatchingDeviceId') -like 'PCI\VEN_1AF4*' } |
