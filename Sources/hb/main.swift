@@ -9,6 +9,8 @@ let usage = """
       hb MACHINE [COMMAND...]          open a shell in a Linux machine, or run a command in it
       hb ls [-a]                       list machines, containers and pods (-a: Kubernetes' own too)
       hb shell NAME                    open a shell in a machine, container or pod
+      hb debug NAME [-c CONTEXT]       a shell with tools beside a container, even one without a shell;
+                                       harbor install NAME in it adds more. -c: a docker context's host
       hb run NAME COMMAND...           run a command in it
       hb logs NAME                     follow its logs
       hb open NAME                     open its web page in your browser
@@ -103,7 +105,7 @@ func shell(_ t: Target) -> Never {
         docker(Machines.shell(t.c.name))
     }
     guard t.c.isRunning else { fail("\(t.name) isn't running: hb start \(t.name)") }
-    // shortcut: an image with no sh (distroless) can't open a shell; `harbord debug NAME` brings one along.
+    // An image with no sh (distroless) can't open a shell; `hb debug NAME` brings one along.
     docker(["exec", "-it", "-e", "TERM=xterm-256color", t.c.id, "sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"])
 }
 
@@ -248,6 +250,34 @@ case "shell", "ssh", "sh":
         t = Target(c: machines[0], kind: .machine)
     }
     shell(t)
+
+case "debug":
+    var context: String?
+    if let k = args.firstIndex(where: { $0 == "-c" || $0 == "--context" }), k + 1 < args.count {
+        context = args[k + 1]
+        args.removeSubrange(k...k + 1)
+    }
+    guard let name = args.first else { fail("hb debug NAME [-c CONTEXT]") }
+    let id: String, shown: String
+    if let context {
+        // Another Docker host: its containers aren't Harbor's.
+        let found = DebugShell.cli(context, ["inspect", "-f", "{{.Id}} {{.State.Running}}", name])
+        let words = found.out.split(separator: " ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard found.status == 0, words.count == 2 else { fail(found.out.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard words[1] == "true" else { fail("\(name) isn't running on \(context).") }
+        (id, shown) = (words[0], name)
+    } else {
+        let t = find(name, in: await everything())
+        guard t.c.isRunning else { fail("\(t.name) isn't running: hb start \(t.name)") }
+        (id, shown) = (t.c.id, t.name)
+    }
+    do {
+        try await DebugShell.prepare(context: context) { FileHandle.standardError.write(Data("Preparing the debug tools, once (about 30 seconds)…\n".utf8)) }
+    } catch { fail("the debug tools didn't build: \(error)") }
+    let (exe, debugArgs) = DebugShell.command(id, name: shown, context: context)
+    var argv = ([exe] + debugArgs).map { strdup($0) } + [nil]
+    execv(exe, &argv)
+    fail("can't run \(exe): \(String(cString: strerror(errno)))")
 
 case "run", "exec":
     guard args.count >= 2 else { fail("hb run NAME COMMAND...") }
