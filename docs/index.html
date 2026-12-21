@@ -1,0 +1,104 @@
+---
+layout: base
+body: home
+---
+<main id="main">
+<section class="hero">
+  <div>
+    <h1><span class="swipe">One tiny</span> <span class="swipe">Linux</span> holds all of it.</h1>
+    <p class="lede">Harbor runs the real Docker Engine in one lightweight Linux VM, then shows you everything inside it from a native Mac app.</p>
+    {% include brew.html id="brew-top" %}
+    <p class="needs">For Macs with Apple silicon on macOS 26.</p>
+  </div>
+  <div class="hold" data-ink role="img" aria-label="A drawing: one teal blob, labelled one VM, your containers, with boxes named web, api, db, cache, worker and k8s in it.">
+    <svg class="blob ink" viewBox="0 0 430 330"><path pathLength="1" fill="#2DD4BF" d="M22 40Q200-26 408 22 462 150 414 300 220 346 14 304-34 160 22 40z"/></svg>
+    <p class="hold-label">one VM, your containers</p>
+    <div class="boxes">{% assign names = "web,api,db,cache,worker,k8s" | split: "," %}{% for n in names %}<span class="box" style="--i:{{ forloop.index0 }}">{{ n }}</span>{% endfor %}</div>
+  </div>
+  <svg class="ink arrow-in" data-ink viewBox="0 0 350 110" aria-hidden="true"><path pathLength="1" d="M6 92C70 20 120 10 138 40 152 66 112 78 112 50 112 10 250 6 340 66"/><path class="tip-of" pathLength="1" d="M314 68 342 68 334 41"/></svg>
+  <svg class="ink arrow-down" data-ink style="--after:.8s" viewBox="0 0 120 170" aria-hidden="true"><path pathLength="1" d="M8 10Q112 30 94 152"/><path class="tip-of" pathLength="1" d="M74 132 93 156 112 136"/></svg>
+  {% include clip.html name="up" class="film" eager=true label="A compose project starting in Harbor: five containers come up, then the web container's details, the api's logs and its CPU graph" %}
+</section>
+
+<section class="stock yellow">
+  <h2>Type the command you already know.</h2>
+  <div class="strip">
+    <div class="panel">
+      <p class="say">You do this every morning.</p>
+      <pre tabindex="0"><b>$ docker compose up -d</b>
+<i>✓</i> Network shop_default    Created
+<i>✓</i> Container shop-cache-1  Started
+<i>✓</i> Container shop-db-1     Healthy
+<i>✓</i> Container shop-worker-1 Started
+<i>✓</i> Container shop-api-1    Started
+<i>✓</i> Container shop-web-1    Started</pre>
+    </div>
+    <div class="panel">
+      <p class="say">Now it has a name. No ports to remember.</p>
+      <p class="address">web.shop.harbor.local</p>
+      <img src="{{ '/assets/media/browser.webp' | relative_url }}" width="1600" height="1014" loading="lazy" alt="The shop's web page, opened in a browser by its name">
+    </div>
+    <div class="panel">
+      <div class="say">Something odd in there? Open a shell and look.{% include boat.html mood="wow" %}</div>
+      {% include clip.html name="shell" label="Opening the web container's terminal in Harbor, reading its nginx configuration and calling the api container by name" %}
+    </div>
+  </div>
+</section>
+
+<section class="stock teal">
+  <h2>Linux, with a screen.</h2>
+  <p class="lede">Harbor installs a full Linux desktop and puts it in a window. Each one is a VM of its own, and your Mac's GPU draws it. Sound, the clipboard and your files come along, and the screen follows the window when you resize it.</p>
+  {% include clip.html name="desktop" height=1040 label="Fedora's GNOME desktop in a Mac window: a text editor and a calculator are opened, dragged around and shown in the overview" %}
+  <ul class="systems">
+    <li>Ubuntu 26.04<span>GNOME</span></li>
+    <li>Fedora 45<span>GNOME</span></li>
+    <li>CachyOS<span>KDE Plasma, Intel only</span></li>
+    <li>Omarchy 4.6<span>Hyprland</span></li>
+  </ul>
+  <div class="pair after">
+    <div>
+      <h3>Only need a shell?</h3>
+      <p>Make a Linux machine instead: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch (Intel only), with your user name, sudo, and your Mac's files where you expect them.</p>
+      <p class="more"><a href="{{ '/guide/machines/' | relative_url }}">Make a Linux machine</a></p>
+    </div>
+    {% include clip.html name="machine" label="An Ubuntu machine's terminal in Harbor: checking the release, the user name, then installing a package" %}
+  </div>
+</section>
+
+<section class="stock">
+  <div class="pair">
+    <div>
+      <h2>Kubernetes is one switch.</h2>
+      <p>Turn it on in Settings. Pods run the images you just built, with nothing to push or load, and your Mac reaches each service by name.</p>
+      <p><code>web.store.svc.harbor.local</code></p>
+      <p class="more"><a href="{{ '/guide/kubernetes/' | relative_url }}">Run a cluster</a></p>
+    </div>
+    {% include clip.html name="kube" label="Harbor's Pods and Services lists: a redis pod's details, then the web service and the three pods behind it" %}
+  </div>
+</section>
+
+<section class="stock pink">
+  <div class="pair">
+    <div>
+      <h2>It gives the memory back.</h2>
+      <p class="lede">Containers stop, and what they used returns to your Mac within seconds. The limit you set is a ceiling, not a slice Harbor keeps for itself.</p>
+      <p class="scribble">Go on, press a box.</p>
+    </div>
+    <div class="vm-live" role="group" aria-label="A toy VM. Press a container to stop or start it.">
+      <div class="vm-body">
+      <svg class="blob ink" viewBox="0 0 430 330" aria-hidden="true"><path pathLength="1" fill="#2DD4BF" d="M22 40Q200-26 408 22 462 150 414 300 220 346 14 304-34 160 22 40z"/></svg>
+      <div class="boxes">{% for n in names %}<button type="button" class="box" aria-pressed="true">{{ n }}</button>{% endfor %}</div>
+      </div>
+      <div class="face b-sleepy">{% include boat.html mood="sleepy" %}</div><div class="face b-happy">{% include boat.html mood="happy" %}</div><div class="face b-wink">{% include boat.html mood="wink" %}</div>
+      <output>All aboard.</output>
+    </div>
+  </div>
+</section>
+
+<section class="stock end yellow">
+  {% include boat.html mood="wink" %}
+  <h2>Bring your containers.</h2>
+  {% include brew.html id="brew-end" %}
+  <p class="next">Then <a href="{{ '/guide/' | relative_url }}">start your first container</a>, or <a href="{{ '/guide/docker-desktop/' | relative_url }}">move from Docker Desktop</a>.</p>
+</section>
+</main>

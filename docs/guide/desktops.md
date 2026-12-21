@@ -1,0 +1,49 @@
+---
+title: Desktops
+description: Install Ubuntu, Fedora, CachyOS or Omarchy with a full desktop, in a window on your Mac.
+---
+A desktop is a Linux machine with a screen. Each one is a full VM with its own disk, its own systemd, sound and a network, and your Mac's GPU draws it.
+
+{% include clip.html name="desktop" height=1040 label="Fedora's GNOME desktop in a Mac window: a text editor and a calculator are opened, dragged around and shown in the overview" %}
+
+## Make one
+
+1. Open **Machines**, press **+** and choose **Desktop**.
+2. Choose a system, and a password for your user in Linux.
+3. Press **Create**. Harbor downloads the system, installs it and starts it. You answer no more questions.
+
+{% include shot.html name="sheet-desktop" alt="The New Machine sheet with Desktop chosen: name, system, processor, password, memory and disk" %}
+
+| System | Desktop | Processor | Download |
+|---|---|---|---|
+| Ubuntu 26.04 | GNOME | ARM or Intel | 0.9 GB |
+| Fedora 45 | GNOME | ARM or Intel | 0.6 GB |
+| CachyOS | KDE Plasma | Intel | 0.6 GB |
+| Omarchy 4.6 | Hyprland | ARM or Intel | 6 to 6.4 GB |
+
+The download is kept, so a second one of the same system skips it. Installing also fetches packages, so keep your Mac online until it is done.
+
+From the terminal:
+
+```sh
+hb new work fedora --desktop
+```
+
+## ARM or Intel
+
+Choose ARM. It runs at your Mac's own speed. Choose Intel only for a program that has no ARM version: everything in an Intel desktop is translated, which is slower, and debuggers and AppArmor don't work there. CachyOS exists only for Intel.
+
+## Use it
+
+- It opens inside Harbor. **Open in Window** gives it a window of its own, which can go full screen.
+- The Linux screen follows the size of the window.
+- Copy on one side and paste on the other.
+- Your Mac's files are at `/Users`, unless you turn off **Share the Mac's files** when you make it.
+- The command button sends every shortcut to Linux, even the ones macOS would take.
+- Closing the window doesn't stop it. **Shut Down** does.
+
+{% include shot.html name="desktop-in-app" alt="A Fedora desktop shown inside Harbor's main window, next to the list of machines" %}
+
+## Memory and disk
+
+Memory is a limit: Linux takes what it uses, and the rest stays with your Mac. The disk file also grows only as Linux writes to it. Deleting a desktop deletes its disk, but never your files in `/Users` and `/Volumes`.

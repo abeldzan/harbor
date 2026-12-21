@@ -1,0 +1,62 @@
+---
+title: When something breaks
+description: Common problems with Harbor and what to do about them.
+---
+Start with what you see.
+
+## docker can't connect
+
+`Cannot connect to the Docker daemon` means Harbor isn't open, or Docker is pointed somewhere else. Open Harbor, then:
+
+```sh
+docker context use harbor
+```
+
+If it still fails, look for a `DOCKER_HOST` variable in your shell. It wins over the context.
+
+## A name doesn't open
+
+1. Check that names are enabled in **Settings → Domains**.
+2. Ask macOS what it knows:
+
+   ```sh
+   dscacheutil -q host -a name web.shop.harbor.local
+   ```
+
+   An IP address means the name works, and the program behind it may still be starting. No answer means something else on your Mac is answering name lookups. A VPN is the usual reason.
+
+Use `http://` the first time. Some browsers search for a bare name instead of opening it.
+
+## The browser warns about a certificate
+
+Press **Trust…** in **Settings → Domains**, then restart the browser.
+
+## A port is already in use
+
+Another program has it, often a second Docker app. Find it:
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN
+```
+
+You can also use [the container's name]({{ '/guide/names/' | relative_url }}), which needs no published port.
+
+## A container is killed with code 137
+
+It ran out of memory. Raise the limit in **Settings → Linux VM**, or the container's own.
+
+## A desktop's installation was interrupted
+
+It can't be resumed. Delete it and make it again. What was downloaded is kept.
+
+## Everything is stuck
+
+Choose **Restart Linux VM…** from the menu bar icon. Running containers stop, and those with a restart policy start again.
+
+**Settings → Linux VM** also has the VM's log. Include it if you [open an issue]({{ site.repo }}/issues), after checking that it holds nothing private.
+
+## Known limits
+
+- Machines have no systemd. [Desktops]({{ '/guide/desktops/' | relative_url }}) do.
+- Intel Macs aren't supported.
+- Debuggers can't follow translated Intel programs.

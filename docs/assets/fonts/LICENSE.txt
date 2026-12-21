@@ -1,0 +1,6 @@
+Boogaloo: Copyright (c) 2011, John Vargas Beltran (www.johnvargasbeltran.com|john.vargasbeltran@gmail.com), with Reserved Font Name "Boogaloo".
+Mansalva: Copyright 2019 The Mansalva Project Authors (https://github.com/carolinashort/mansalva)
+Rubik: Copyright 2015 The Rubik Project Authors (https://github.com/googlefonts/rubik)
+
+Each is licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org
+The files here are subsets (Latin) in WOFF2 format.

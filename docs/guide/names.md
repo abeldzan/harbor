@@ -1,0 +1,52 @@
+---
+title: Names and HTTPS
+description: Reach containers by name from your Mac, with or without HTTPS.
+---
+Every container gets a name under `harbor.local`. It works in the browser, in `curl` and in any other program on your Mac, without publishing a port.
+
+Turn it on once, in **Settings → Domains**. Harbor adds one file, `/etc/resolver/harbor.local`, which tells macOS to ask Harbor about these names and nothing else.
+
+{% include shot.html name="browser" height="1014" address="web.shop.harbor.local" alt="A web page opened as web.shop.harbor.local" %}
+
+## How names are made
+
+| What | Name |
+|---|---|
+| A container | `name.harbor.local` |
+| A Compose service | `service.project.harbor.local` |
+| A Linux machine or desktop | `name.harbor.local` |
+| A Kubernetes service | `name.namespace.svc.harbor.local` |
+
+## Which port
+
+For web pages, none. If `api` serves pages on port 3000, `http://api.shop.harbor.local` opens it.
+
+Everything else uses the port the program listens on, published or not:
+
+```sh
+psql -h db.shop.harbor.local -p 5432 -U postgres
+```
+
+## Names of your own
+
+Add a label with one or more names. Put `@port` after a name to choose where it leads:
+
+```yaml
+services:
+  app:
+    image: my-app
+    labels:
+      dev.harbor.domains: "shop.harbor.local, admin.harbor.local@9000"
+```
+
+## HTTPS
+
+Names that serve web pages also answer on `https://`. The certificate comes from an authority Harbor makes on your Mac, so browsers warn until you trust it.
+
+Press **Trust…** in **Settings → Domains** to do that once. The authority can only vouch for `harbor.local` names, and its key never leaves Harbor's VM.
+
+{% include shot.html name="set-domains" height="1272" alt="The Domains settings, with names enabled and the HTTPS certificate" %}
+
+## From inside a container
+
+Compose service names work as usual, and `host.docker.internal` is your Mac.

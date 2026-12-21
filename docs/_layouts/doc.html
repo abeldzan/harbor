@@ -1,0 +1,24 @@
+---
+layout: base
+body: docs
+---
+{% assign pages = "" | split: "" %}{% for s in site.data.nav %}{% for p in s.pages %}{% assign pages = pages | push: p %}{% endfor %}{% endfor %}
+<div class="book">
+  <nav class="shelf" aria-label="Docs">
+    <button type="button" class="shelf-open" popovertarget="shelf">All pages</button>
+    <div id="shelf" popover>
+      {% for s in site.data.nav %}<h2>{{ s.title }}</h2>
+      <ul>{% for p in s.pages %}<li><a href="{{ p.url | relative_url }}"{% if p.url == page.url %} aria-current="page"{% endif %}>{{ p.title }}</a></li>{% endfor %}</ul>
+      {% endfor %}
+    </div>
+  </nav>
+  <main id="main" class="page">
+    <h1>{{ page.title }}</h1>
+    {{ content }}
+    {% for p in pages %}{% if p.url == page.url %}{% assign at = forloop.index0 %}{% endif %}{% endfor %}
+    <nav class="turn" aria-label="Next and previous page">
+      {% if at > 0 %}{% assign i = at | minus: 1 %}<a rel="prev" href="{{ pages[i].url | relative_url }}"><span>Back</span>{{ pages[i].title }}</a>{% endif %}
+      {% assign i = at | plus: 1 %}{% if i < pages.size %}<a rel="next" href="{{ pages[i].url | relative_url }}"><span>Next</span>{{ pages[i].title }}</a>{% endif %}
+    </nav>
+  </main>
+</div>
