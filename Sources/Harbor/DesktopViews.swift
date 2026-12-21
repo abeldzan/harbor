@@ -106,6 +106,11 @@ struct DesktopDetail: View {
                 if state.isOn {
                     Button { openWindow(id: "desktop", value: d.name) } label: { Label("Open in Window", systemImage: "macwindow.on.rectangle") }
                         .help("Show \(d.name)'s screen in a window of its own")
+                    Button {
+                        model.fullScreenDesktop = d.name
+                        openWindow(id: "desktop", value: d.name)
+                    } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        .help("Show \(d.name)'s screen on all of the Mac's screen (⌃⌘F leaves it)")
                 }
             }
         }
@@ -121,7 +126,11 @@ struct DesktopPane: View {
     var body: some View {
         let state = model.desktopState(desktop)
         if state.isOn {
-            DesktopScreen(desktop: desktop, allShortcuts: allShortcuts) { model.scheduleRefresh() }
+            DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, onGone: { model.scheduleRefresh() }) { window in
+                guard model.fullScreenDesktop == desktop.name else { return }
+                model.fullScreenDesktop = nil
+                if !window.styleMask.contains(.fullScreen) { DispatchQueue.main.async { window.toggleFullScreen(nil) } }
+            }
                 .id(desktop.name)
                 .overlay(alignment: .bottom) {
                     if case .installing(let stage) = state {
@@ -225,6 +234,7 @@ struct DesktopWindow: View {
             }
         }
         .navigationTitle(name)
+        .windowToolbarFullScreenVisibility(.onHover)  // full screen is all screen; the toolbar comes with the menu bar
         .onAppear { model.openDesktops.insert(name) }
         .onDisappear { model.openDesktops.remove(name) }
     }

@@ -11,11 +11,14 @@ struct DesktopScreen: NSViewRepresentable {
     /// Keyboard shortcuts macOS would take, such as ⌘Space and ⌘Tab, go to Linux too.
     var allShortcuts = false
     var onGone: () -> Void = {}
+    /// When the screen is put in a window.
+    var onWindow: (NSWindow) -> Void = { _ in }
 
     func makeNSView(context: Context) -> DesktopScreenView { DesktopScreenView(desktop) }
     func updateNSView(_ view: DesktopScreenView, context: Context) {
         view.allShortcuts = allShortcuts
         view.onGone = onGone
+        view.onWindow = onWindow
     }
     static func dismantleNSView(_ view: DesktopScreenView, coordinator: ()) { view.disconnect() }
 }
@@ -37,6 +40,7 @@ final class DesktopScreenView: NSView {
     private var scrolled = CGPoint.zero
     private var hotKeys: UnsafeMutableRawPointer?
     var onGone: () -> Void = {}
+    var onWindow: (NSWindow) -> Void = { _ in }
     var allShortcuts = false { didSet { takeShortcuts() } }
 
     init(_ desktop: Desktop) {
@@ -71,6 +75,7 @@ final class DesktopScreenView: NSView {
         }
         window.makeFirstResponder(self)
         windowChanged()
+        onWindow(window)
     }
 
     /// Nothing is copied for a window that can't be seen.

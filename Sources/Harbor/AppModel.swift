@@ -108,6 +108,8 @@ final class AppModel {
     var pendingLogos: [String: String] = [:]
     /// The ones shown in windows of their own.
     var openDesktops: Set<String> = []
+    /// The one whose window goes full screen when it opens.
+    var fullScreenDesktop: String?
     var desktopTab: DetailTab = .screen
 
     func desktopState(_ d: Desktop) -> Desktops.State { desktopStates[d.name] ?? .stopped }
