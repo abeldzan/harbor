@@ -1,7 +1,7 @@
 import AppKit
 
-/// Shares the clipboard with a Linux desktop, both ways, as text and pictures: the Mac's side of the SPICE agent's
-/// protocol, whose other side runs in Linux (spice-vdagent, or on Omarchy harbor-clipboard). Each side says what it has,
+/// Shares the clipboard with a desktop, both ways, as text and pictures: the Mac's side of the SPICE agent's protocol,
+/// whose other side runs in Linux (spice-vdagent, or on Omarchy harbor-clipboard) or Windows (vm/windows/smooth.ps1). Each side says what it has,
 /// and the other one asks for it. Only while the desktop has the keyboard, so Linux can't watch the Mac's clipboard.
 @MainActor
 final class DesktopClipboard {

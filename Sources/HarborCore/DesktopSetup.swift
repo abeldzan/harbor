@@ -72,12 +72,29 @@ enum DesktopSetup {
 
         """
 
-    /// The Mac's folders, mounted where they are on the Mac, and a link to the user's own in their home. A missing share
-    /// doesn't hold up the boot.
+    /// Each folder the Mac shares in /media/<user>/<its tag> (Desktops.shareTags), where Files shows it as a drive. Older
+    /// desktops have all of the Mac's, where they are on the Mac, and a link to the user's own in their home. A missing
+    /// share doesn't hold up the boot.
     static func mounts(_ d: Desktop, _ root: String = "") -> String {
-        guard d.sharesFiles else { return "" }
         let at = root.isEmpty ? "" : "/\(root)"
-        return """
+        let shares = """
+            cat > \(at)/usr/local/bin/harbor-shares <<'E'
+            #!/bin/sh
+            for f in /sys/fs/virtiofs/*/tag; do
+                tag=$(cat "$f")
+                case $tag in harbor|Users|Volumes) continue ;; esac
+                mkdir -p "/media/\(d.user)/$tag"
+                mountpoint -q "/media/\(d.user)/$tag" || mount -t virtiofs "$tag" "/media/\(d.user)/$tag"
+            done
+            E
+            chmod 755 \(at)/usr/local/bin/harbor-shares
+            printf '[Unit]\\nDescription=Mount the folders the Mac shares\\nAfter=local-fs.target\\n[Service]\\nType=oneshot\\nExecStart=/usr/local/bin/harbor-shares\\n[Install]\\nWantedBy=multi-user.target\\n' > \(at)/etc/systemd/system/harbor-shares.service
+            mkdir -p \(at)/etc/systemd/system/multi-user.target.wants
+            ln -sf /etc/systemd/system/harbor-shares.service \(at)/etc/systemd/system/multi-user.target.wants/
+
+            """
+        guard d.sharesFiles else { return shares }
+        return shares + """
             mkdir -p \(at)/Users \(at)/Volumes
             printf 'Users /Users virtiofs nofail 0 0\\nVolumes /Volumes virtiofs nofail 0 0\\n' >> \(at)/etc/fstab
             ln -sfn \(VM.quote(NSHomeDirectory())) \(at)/home/\(d.user)/Mac

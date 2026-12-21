@@ -611,6 +611,14 @@ func fileBrowserUploads() async throws {
     #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
 }
 
+@Test func sharedFoldersGetNamesOfTheirOwn() {
+    var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
+    d.shares = ["/Users/ada/Code", "/Volumes/Code", "/Users/ada/harbor", "/Users/ada/a:b", "/Users/ada/" + String(repeating: "é", count: 20), "/"]
+    #expect(Desktops.shareTags(d).map(\.tag) == ["Code", "Code 2", "harbor 2", "ab", String(repeating: "é", count: 16), "Mac"])
+    #expect(Desktops.shareTags(d).map(\.path) == d.shares)
+    #expect(DesktopSetup.mounts(d).contains("/media/ada/$tag") && !DesktopSetup.mounts(d).contains("/Users virtiofs"))
+}
+
 @Test func windowsGetsItsAnswers() throws {
     func machine(_ name: String, user: String = "ada") -> Desktop { Desktop(name: name, system: "windows", user: user, cpus: 4, memoryMiB: 8192, net: 3, sharesFiles: false) }
     let answers = WindowsSetup.answers(machine("my-windows-desktop"), password: "a<b>&\"c", scale: 200, locale: Locale(identifier: "de_AT"), timeZone: TimeZone(identifier: "Europe/London")!)

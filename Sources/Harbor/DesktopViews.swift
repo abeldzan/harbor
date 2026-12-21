@@ -68,7 +68,7 @@ struct DesktopDetail: View {
         let d = desktop, state = model.desktopState(d)
         Group {
             switch model.desktopTab {
-            case .info: DesktopInfo(desktop: d, state: state)
+            case .info, .settings: DesktopSettings(desktop: d, state: state)
             case .terminal where !d.isWindows:
                 if state == .running {
                     ProcessTerminal(title: d.name) { await Desktops.waitUntilUp(d) ? Desktops.shell(d) : nil }
@@ -92,7 +92,7 @@ struct DesktopDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.desktopTab, tabs: d.isWindows ? [.screen, .info] : [.screen, .info, .terminal])
+                SegmentedTabs(selection: $model.desktopTab, tabs: d.isWindows ? [.screen, .settings] : [.screen, .settings, .terminal])
             }
             ToolbarItemGroup {
                 if model.isBusy(d) {
@@ -173,9 +173,12 @@ struct DesktopStopped: View {
     }
 }
 
-struct DesktopInfo: View {
+/// A desktop's settings, which it takes when it next starts, and what it is.
+struct DesktopSettings: View {
+    @Environment(AppModel.self) private var model
     let desktop: Desktop
     let state: Desktops.State
+    @State private var changed = false
 
     var body: some View {
         let d = desktop
@@ -184,24 +187,87 @@ struct DesktopInfo: View {
                 DetailHeader(title: d.name, subtitle: d.systemName) { DesktopBadge(desktop: d, state: state, size: Metrics.headerIcon) }
             }
             Section {
+                Picker("Processors", selection: setting(\.cpus)) {
+                    ForEach(1...ProcessInfo.processInfo.activeProcessorCount, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Picker("Memory", selection: setting(\.memoryMiB)) {
+                    ForEach(Set(Desktops.memorySizes + [d.memoryMiB / 1024]).sorted(), id: \.self) { Text("Up to \($0) GB").tag($0 * 1024) }
+                }
+            } header: {
+                Text("Resources")
+            } footer: {
+                if state != .stopped { restartNote }
+            }
+            if !d.isWindows {
+                Section {
+                    ForEach(Desktops.shareTags(d), id: \.path) { share in
+                        HStack {
+                            Image(systemName: "folder").foregroundStyle(.secondary)
+                            VStack(alignment: .leading) {
+                                Text(share.path).lineLimit(1).truncationMode(.middle)
+                                Text("/media/\(d.user)/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }
+                                .buttonStyle(.borderless)
+                                .help("Stop sharing \(share.path)")
+                                .accessibilityLabel("Stop sharing \(share.path)")
+                        }
+                    }
+                    Button("Share a Folder…") { addFolders() }
+                } header: {
+                    Text("Shared Folders")
+                } footer: {
+                    Text("Only the folders here are shared. Files in Linux shows each as a drive.")
+                }
+            }
+            Section {
                 LabeledContent("Status", value: status)
                 LabeledContent("Domain") { Text(d.domain).textSelection(.enabled) }
                 LabeledContent("IP") { Text(d.address).monospacedDigit().textSelection(.enabled) }
                 LabeledContent("User") { Text(d.user).textSelection(.enabled) }
-            }
-            Section {
                 LabeledContent("Architecture", value: d.isX86 ? "x86-64, emulated (slower than native)" : "arm64")
-                LabeledContent("Processors", value: "\(d.cpus)")
-                LabeledContent("Memory", value: "Up to \(d.memoryMiB / 1024) GB")
                 LabeledContent("Disk") {
                     if let disk = Desktops.diskUse(d) {
                         Text("\(ByteCountFormatter.string(fromByteCount: disk.used, countStyle: .file)) used of \(ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .binary))")
                     }
                 }
-                LabeledContent("Mac's files", value: d.sharesFiles ? "/Users and /Volumes" : "Not shared")
+                if d.sharesFiles { LabeledContent("Mac's files", value: "/Users and /Volumes") }
             }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder var restartNote: some View {
+        HStack {
+            Text("\(desktop.name) takes changes when it restarts.")
+            if changed, state == .running {
+                Button("Restart Now") { model.restart(desktop); changed = false }.buttonStyle(.link)
+            }
+        }
+    }
+
+    private func setting<T>(_ key: WritableKeyPath<Desktop, T>) -> Binding<T> {
+        Binding(get: { desktop[keyPath: key] }, set: {
+            var d = desktop
+            d[keyPath: key] = $0
+            model.save(d)
+            changed = true
+        })
+    }
+
+    private func setShares(_ paths: [String]) { setting(\.shares).wrappedValue = paths.isEmpty ? nil : paths }
+
+    private func addFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Share"
+        panel.message = "Folders to share with \(desktop.name)"
+        guard panel.runModal() == .OK else { return }
+        let had = desktop.shares ?? []
+        setShares(had + panel.urls.map(\.path).filter { !had.contains($0) })
     }
 
     var status: String {

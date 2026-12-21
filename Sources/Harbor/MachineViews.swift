@@ -120,7 +120,6 @@ struct NewMachineSheet: View {
     @State private var password = ""
     @State private var memoryGiB = Desktops.defaultMemoryGiB
     @State private var diskGiB = Desktops.defaultDiskGiB
-    @State private var sharesFiles = true
 
     var body: some View {
         Form {
@@ -159,7 +158,6 @@ struct NewMachineSheet: View {
                     Picker("Disk", selection: $diskGiB) {
                         ForEach([32, 64, 128, 256, 512], id: \.self) { Text("Up to \($0) GB").tag($0) }
                     }
-                    if !system.isWindows { Toggle("Share the Mac's files", isOn: $sharesFiles) }
                 } footer: {
                     footer
                 }
@@ -172,7 +170,7 @@ struct NewMachineSheet: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     if hasDesktop {
-                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: isX86)
+                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86)
                     } else {
                         model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
                     }
@@ -194,7 +192,7 @@ struct NewMachineSheet: View {
                 if hasDesktop, system.isWindows {
                     Text("The password is for your user \(Desktops.defaultUser) in Windows. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: false), countStyle: .file)) from Microsoft the first time, then installs, which takes several minutes. It needs about 30 GB on your Mac and a Windows 11 Pro license of your own. Programs made for Intel run too; Windows translates them.")
                 } else if hasDesktop {
-                    Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: isX86), countStyle: .file)) the first time, then installs, which takes \(isX86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them\(sharesFiles ? ", and your Mac's files are at /Users" : "").")
+                    Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: isX86), countStyle: .file)) the first time, then installs, which takes \(isX86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them. Share your Mac's folders with it in its Settings.")
                 } else {
                     Text("Your user \(NSUserName()) with sudo, your Mac's files at /Users, and the name \(effectiveName).\(Harbor.domain). Intel machines run through translation, slower than Apple silicon ones.")
                 }
@@ -208,10 +206,7 @@ struct NewMachineSheet: View {
     var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 ? "intel" : "desktop")" : distro.id }
     var effectiveName: String { name.isEmpty ? defaultName : name }
     /// Up to three quarters of the Mac's memory.
-    var memorySizes: [Int] {
-        let most = Int(ProcessInfo.processInfo.physicalMemory >> 30) * 3 / 4
-        return Set([4, 6, 8, 12, 16, 24, 32, 64].filter { $0 <= most } + [Desktops.defaultMemoryGiB]).sorted()
-    }
+    var memorySizes: [Int] { Desktops.memorySizes }
     func isValid(_ name: String) -> Bool { hasDesktop ? Desktops.isValidName(name) : Machines.isValidName(name) }
     func isTaken(_ name: String) -> Bool {
         model.containers.contains { $0.name == name } || model.desktops.contains { $0.name == name } || model.desktopProgress[name] != nil

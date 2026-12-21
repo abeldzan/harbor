@@ -54,7 +54,7 @@ struct ContainerDetail: View {
                 } else {
                     stoppedState("Terminal", "Start \(container.name) to open a shell in it.")
                 }
-            case .screen: EmptyView()
+            case .screen, .settings: EmptyView()
             }
         }
         .toolbar {

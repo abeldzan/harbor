@@ -190,7 +190,7 @@ func newDesktop(_ name: String, _ id: String, x86: Bool) async {
     defer { password = "" }
     do {
         try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: Desktops.defaultMemoryGiB,
-                                  diskGiB: Desktops.defaultDiskGiB, sharesFiles: true, x86: x86) { line in
+                                  diskGiB: Desktops.defaultDiskGiB, x86: x86) { line in
             if isatty(1) == 1 { print("\r\u{1B}[K\(line)", terminator: ""); fflush(stdout) } else { print(line) }
         }
     } catch { fail("\(error)") }

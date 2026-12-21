@@ -90,7 +90,7 @@ struct PodDetail: View {
         @Bindable var model = model
         Group {
             switch model.tab {
-            case .info, .stats, .files, .screen: PodInfo(pod: pod)
+            case .info, .stats, .files, .screen, .settings: PodInfo(pod: pod)
             case .logs: LogsView(pod: pod)
             case .terminal:
                 if pod.status == "Running" {

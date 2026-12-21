@@ -23,7 +23,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
 }
 
 enum DetailTab: String, CaseIterable, Identifiable {
-    case info = "Info", stats = "Stats", logs = "Logs", terminal = "Terminal", files = "Files", screen = "Screen"
+    case info = "Info", stats = "Stats", logs = "Logs", terminal = "Terminal", files = "Files", screen = "Screen", settings = "Settings"
     var id: String { rawValue }
     /// A container's tabs: only a desktop has a screen.
     static let container: [DetailTab] = [.info, .stats, .logs, .terminal, .files]
@@ -127,6 +127,11 @@ final class AppModel {
     }
 
     func start(_ d: Desktop) { act("desktop:\(d.name)") { try await Desktops.start(d) } }
+    /// Saves its settings, which it takes when it next starts.
+    func save(_ d: Desktop) {
+        do { try Desktops.save(d) } catch { self.error = String(describing: error); return }
+        if let k = desktops.firstIndex(where: { $0.name == d.name }) { desktops[k] = d }
+    }
     func stop(_ d: Desktop) { act("desktop:\(d.name)") { await Desktops.stop(d) } }
     func restart(_ d: Desktop) {
         act("desktop:\(d.name)") {
@@ -140,7 +145,7 @@ final class AppModel {
     }
 
     /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
-    func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, sharesFiles: Bool, x86: Bool) {
+    func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool) {
         desktopProgress[name] = "Preparing"
         pendingLogos[name] = system.logo
         Task {
@@ -158,7 +163,7 @@ final class AppModel {
                 }
             }
             do {
-                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, sharesFiles: sharesFiles, x86: x86) { line in
+                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: x86) { line in
                     Task { @MainActor in if self.desktopProgress[name] != nil { self.desktopProgress[name] = line } }
                 }
             } catch { self.error = String(describing: error) }

@@ -12,8 +12,10 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     /// Its network is 10.88.<net>.0/24: the Mac is .1, the machine .2. It changes when macOS doesn't give that
     /// network back (see `launch`); the domain stays.
     public var net: Int
-    /// The Mac's /Users and /Volumes, at the same paths.
+    /// The Mac's /Users and /Volumes, at the same paths. Only in Linux desktops made before `shares`.
     public let sharesFiles: Bool
+    /// The Mac's folders it was given in Settings, which Linux has in /media/<user>/<tag> (`Desktops.shareTags`).
+    public var shares: [String]? = nil
     /// Its programs are x86-64 and run through FEX, on the same arm64 kernel. Missing in those made before there was a choice.
     public var x86: Bool? = nil
 
@@ -139,10 +141,34 @@ public enum Desktops {
     /// Half the Mac's memory at most, and no more than 8 GiB: Linux only takes what it uses.
     public static var defaultMemoryGiB: Int { max(4, min(8, Int(ProcessInfo.processInfo.physicalMemory >> 30) / 3)) }
     static var defaultCPUs: Int { max(2, min(8, ProcessInfo.processInfo.activeProcessorCount / 2)) }
+    /// What a desktop can be given, in GiB: up to three quarters of the Mac's memory.
+    public static var memorySizes: [Int] {
+        let most = Int(ProcessInfo.processInfo.physicalMemory >> 30) * 3 / 4
+        return Set([4, 6, 8, 12, 16, 24, 32, 64].filter { $0 <= most } + [defaultMemoryGiB]).sorted()
+    }
+
+    /// Each folder it shares, with the tag Linux mounts it by: the folder's name, unique, in the 36 bytes a tag can have,
+    /// and without the colon that ends it in harbor-desktop's --share.
+    public static func shareTags(_ d: Desktop) -> [(tag: String, path: String)] {
+        var used: Set<String> = ["harbor", "Users", "Volumes"], tags: [(tag: String, path: String)] = []
+        for path in d.shares ?? [] {
+            var base = ""
+            for c in URL(fileURLWithPath: path).lastPathComponent.precomposedStringWithCanonicalMapping where c != ":" && !c.isNewline {  // Linux composes accents
+                guard base.utf8.count + String(c).utf8.count <= 32 else { break }
+                base.append(c)
+            }
+            if base.isEmpty || base == "/" { base = "Mac" }
+            var tag = base, k = 2
+            while used.contains(tag) { tag = "\(base) \(k)"; k += 1 }
+            used.insert(tag)
+            tags.append((tag, path))
+        }
+        return tags
+    }
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
-    public static func create(name: String, system: System, user: String, password: String, memoryGiB: Int, diskGiB: Int, sharesFiles: Bool, x86: Bool = false,
+    public static func create(name: String, system: System, user: String, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool = false,
                               progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         guard isValidUser(user) else { throw VM.Failure("A user name is lowercase letters, digits, dashes and underscores, starting with a letter.") }
@@ -156,7 +182,7 @@ public enum Desktops {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
         let net = try freeNetwork()
-        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: sharesFiles && !system.isWindows, x86: x86)
+        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: false, x86: x86)
         do {
             // Only this user can read it: the installer's answers hold the password until it's done.
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
@@ -178,7 +204,8 @@ public enum Desktops {
         try await start(list().first { $0.name == name } ?? d)
     }
 
-    static func save(_ d: Desktop) throws { try JSONEncoder().encode(d).write(to: file(d, "desktop.json"), options: .atomic) }
+    /// Its settings, which it takes when it next starts.
+    public static func save(_ d: Desktop) throws { try JSONEncoder().encode(d).write(to: file(d, "desktop.json"), options: .atomic) }
 
     static func freeNetwork(besides held: Set<Int> = []) throws -> Int {
         let used = Set(list().map(\.net)).union(held)
@@ -340,6 +367,7 @@ public enum Desktops {
         args += boot.installer.flatMap { ["--readonly-disk", $0.path] }
         if let scratch = boot.scratch { args += ["--disk", scratch.path] }
         if d.sharesFiles { args += ["--share", "Users:/Users", "--share", "Volumes:/Volumes"] }
+        for (tag, path) in shareTags(d) where FileManager.default.fileExists(atPath: path) { args += ["--share", "\(tag):\(path)"] }
         return args
     }
 
