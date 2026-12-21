@@ -16,7 +16,7 @@ public enum MCP {
         let command: ([String: Any]) throws -> (args: [String], timeout: Double)
     }
 
-    static let versions = ["2025-06-18", "2025-03-26", "2024-11-05"]
+    static let versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
     static let nameProperty: [String: Any] = ["type": "string", "description": "A name from list. A pod can be namespace/name."]
     static let readOnly: [String: Any] = ["readOnlyHint": true, "openWorldHint": false]
     static let changes: [String: Any] = ["readOnlyHint": false, "destructiveHint": false, "openWorldHint": false]
@@ -32,6 +32,7 @@ public enum MCP {
         A desktop (in list with "desktop": Linux or Windows, with a screen) is used as a person would: desktop_screenshot \
         shows its screen, and places for desktop_click and the others are pixels of that picture. Take one after acting \
         to see what happened. In a Linux desktop, run is quicker than clicking for anything a command does.
+        guide returns the whole guide to Harbor: read it before working with desktops, sandboxes, or addresses and ports.
         """
 
     /// A name an hb command takes: not empty, and not taken for a flag.
@@ -60,6 +61,8 @@ public enum MCP {
     }
 
     static let tools: [Tool] = [
+        Tool(name: "guide", description: "How Harbor works and how to use these tools well: machines, sandboxes and snapshots, addresses and ports (the Mac's included), and desktops' screens.",
+             properties: [:], required: [], annotations: readOnly) { _ in (["skill"], 10) },
         Tool(name: "list", description: "List machines (Linux machines and desktops), containers and pods, as JSON: name, state, domain and more.",
              properties: ["all": ["type": "boolean", "description": "Include Kubernetes' own pods (kube-system)."]], required: [],
              annotations: readOnly) { a in (["ls", "--json"] + (a["all"] as? Bool == true ? ["-a"] : []), 60) },
@@ -153,6 +156,18 @@ public enum MCP {
         },
     ]
 
+    static let capabilities: [String: Any] = ["tools": [String: Any](), "resources": [String: Any](),
+                                              "extensions": ["io.modelcontextprotocol/skills": [String: Any]()]]
+
+    /// The revision without a handshake: each request names it in _meta, and server/discover replaces initialize.
+    /// Claude Code takes skills from servers only through it.
+    static let stateless = "2026-07-28"
+
+    /// Results it asks to say how long a client may keep them.
+    static let cachedMethods: Set = ["server/discover", "tools/list", "resources/list", "resources/read", "skills/list", "skills/get"]
+
+    static let serverInfo = ["name": "harbor", "version": "1"]
+
     static func encode(_ object: [String: Any]) -> String { String(decoding: JSON.encode(object), as: UTF8.self) }
 
     /// The answer to one message, or nil when it wants none (a notification). `run` runs hb with arguments and a timeout.
@@ -162,13 +177,37 @@ public enum MCP {
         }
         guard let id = message["id"], let method = message["method"] as? String else { return nil }
         let params = message["params"] as? [String: Any] ?? [:]
-        func result(_ r: [String: Any]) -> String { encode(["jsonrpc": "2.0", "id": id, "result": r]) }
+        func result(_ r: [String: Any]) -> String {
+            var r = r  // what the stateless revision asks of every result, which older clients pass over
+            r["resultType"] = "complete"
+            r["_meta"] = ["io.modelcontextprotocol/serverInfo": serverInfo]
+            if cachedMethods.contains(method) { r["ttlMs"] = 300_000; r["cacheScope"] = "public" }
+            return encode(["jsonrpc": "2.0", "id": id, "result": r])
+        }
         func error(_ code: Int, _ text: String) -> String { encode(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": text]]) }
+        if let asked = (params["_meta"] as? [String: Any])?["io.modelcontextprotocol/protocolVersion"] as? String, asked != stateless {
+            return encode(["jsonrpc": "2.0", "id": id, "error": ["code": -32022, "message": "Unsupported protocol version",
+                                                                  "data": ["supported": [stateless] + versions, "requested": asked]]])
+        }
         switch method {
+        case "server/discover":
+            return result(["supportedVersions": [stateless], "capabilities": capabilities, "instructions": instructions])
         case "initialize":
             let asked = params["protocolVersion"] as? String ?? ""
-            return result(["protocolVersion": versions.contains(asked) ? asked : versions[0], "capabilities": ["tools": [String: Any]()],
-                           "serverInfo": ["name": "harbor", "version": "1"], "instructions": instructions])
+            return result(["protocolVersion": versions.contains(asked) ? asked : versions[0], "capabilities": capabilities,
+                           "serverInfo": serverInfo, "instructions": instructions])
+        // The guide as a skill (MCP's Skills extension, io.modelcontextprotocol/skills): clients that take skills
+        // from servers load it by themselves. Others have the guide tool, and `hb skill install`.
+        case "skills/list":
+            return result(["skills": [Skill.entry]])
+        case "skills/get":
+            guard params["uri"] as? String == Skill.uri else { return error(-32602, "no such skill") }
+            return result(["skill": Skill.entry])
+        case "resources/list":
+            return result(["resources": [["uri": Skill.uri, "name": "harbor", "description": Skill.frontmatter["description"] ?? "", "mimeType": "text/markdown"]]])
+        case "resources/read":
+            guard params["uri"] as? String == Skill.uri else { return error(-32602, "no such resource") }
+            return result(["contents": [["uri": Skill.uri, "mimeType": "text/markdown", "text": Skill.text]]])
         case "ping":
             return result([:])
         case "tools/list":

@@ -43,6 +43,8 @@ let usage = """
                                          type TEXT                  as a US keyboard types it
                                          key KEYS...                each one pressed, like ctrl+alt+t enter
       hb mcp                           serve Harbor to AI agents (MCP, on stdin and stdout)
+      hb skill [install [FOLDER]]      the guide for AI agents; install puts it in a skills folder, Claude Code's
+                                       (~/.claude/skills) if left out, for harnesses that don't take it from hb mcp
 
     NAME is a name from hb ls; a pod can also be namespace/name.
     With one machine, hb shell alone opens it. hb ssh is hb shell.
@@ -366,6 +368,18 @@ case "screen":
         default: fail("no screen action \(action): hb help shows them.")
         }
     } catch { fail("\(error)") }
+
+case "skill":
+    guard args.first == "install" else { print(Skill.text); break }
+    let file = args.count > 1
+        ? URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath).appendingPathComponent("harbor/SKILL.md")
+        : Skill.claudeCode
+    do {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Skill.text.write(to: file, atomically: true, encoding: .utf8)
+    } catch { fail("can't write \(file.path): \(error)") }
+    print("Installed: \(file.path). Sessions started from now on have it.")
+    if args.count == 1 { print("Claude Code 2.1.331 and later also take it from hb mcp, as harbor:harbor: with both, it shows up twice.") }
 
 case "mcp":
     guard let hb = Bundle.main.executablePath else { fail("can't find hb itself.") }

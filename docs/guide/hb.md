@@ -29,6 +29,7 @@ This opens a shell in the machine `dev`.
 | `hb new NAME SYSTEM --desktop` | Make a [desktop]({{ '/guide/desktops/' | relative_url }}) |
 | `hb screen DESKTOP ACTION` | See and use a desktop's screen ([below](#a-desktops-screen)) |
 | `hb mcp` | Serve Harbor to AI agents ([below](#ai-agents)) |
+| `hb skill` | The guide for AI agents. `hb skill install [FOLDER]` puts it in a skills folder |
 
 Add `--intel` to either `hb new` for an x86-64 one.
 
@@ -70,6 +71,11 @@ In Claude Code:
 ```sh
 claude mcp add harbor -- /usr/local/bin/hb mcp
 ```
+
+`hb mcp` also serves a skill on Harbor: how machines, sandboxes, addresses and desktops work, and the `hb` command
+for each tool. Agents that take skills from MCP servers, such as Claude Code 2.1.331 and later, load it by
+themselves, as `harbor:harbor`. For others, `hb skill install` puts it in `~/.claude/skills`, and
+`hb skill install FOLDER` in another agent's skills folder. `hb skill` prints it, and the MCP tool `guide` returns it.
 
 Elsewhere, add this to the agent's MCP settings:
 

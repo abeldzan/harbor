@@ -837,6 +837,51 @@ func fileBrowserUploads() async throws {
     #expect(unit.contains("exec /run/harbor-mac/harbor-mac \(MacPorts.port + 1) 10.88.7.1 \(MacPorts.port)"))
 }
 
+@Test func theGuideIsASkillAndEveryToolIsInIt() {
+    #expect(Skill.text.hasPrefix("---\nname: harbor\ndescription: "))
+    let body = Skill.text.split(separator: "---", maxSplits: 2).last!
+    for tool in MCP.tools.map(\.name) where tool != "guide" {
+        #expect(body.contains(tool.replacingOccurrences(of: "desktop_", with: "")), "the guide doesn't name \(tool)")
+    }
+}
+
+@Test func mcpServesTheGuideAsASkill() throws {
+    func send(_ line: String) -> [String: Any] { JSON.decode(Data(MCP.reply(to: line) { _, _ in (0, "") }!.utf8))! }
+    let meta = #""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+    let hello = send(#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{\#(meta)}}"#).dict("result")
+    #expect(hello["supportedVersions"] as? [String] == ["2026-07-28"] && hello.string("resultType") == "complete")
+    #expect(send(#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}"#).dict("error").int("code") == -32022)
+    #expect(hello.dict("capabilities").dict("extensions")["io.modelcontextprotocol/skills"] != nil)
+    #expect(hello.dict("capabilities")["resources"] != nil)
+
+    let list = send(#"{"jsonrpc":"2.0","id":2,"method":"skills/list","params":{}}"#).dict("result")
+    #expect(list.string("resultType") == "complete" && list.int("ttlMs") == 300_000)
+    let skill = (list["skills"] as! [[String: Any]])[0]
+    #expect(skill.string("uri") == "skill://harbor/SKILL.md")
+    #expect(skill.dict("frontmatter").string("name") == "harbor" && skill.dict("frontmatter").string("description")?.hasPrefix("Harbor runs") == true)
+
+    // The file a client reads is the one the digest and size describe.
+    let read = send(#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"skill://harbor/SKILL.md"}}"#).dict("result")
+    let text = (read["contents"] as! [[String: Any]])[0].string("text")!
+    let manifest = (skill["resources"] as! [[String: Any]])[0]
+    #expect(manifest.int("size") == Data(text.utf8).count)
+    let shasum = Process()
+    shasum.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+    shasum.arguments = ["-a", "256"]
+    let input = Pipe(), output = Pipe()
+    shasum.standardInput = input
+    shasum.standardOutput = output
+    try shasum.run()
+    input.fileHandleForWriting.write(Data(text.utf8))
+    try input.fileHandleForWriting.close()
+    shasum.waitUntilExit()
+    let hex = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).prefix(64)
+    #expect(manifest.string("digest") == "sha256:\(hex)")
+
+    #expect(send(#"{"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":"skill://harbor/SKILL.md"}}"#).dict("result").dict("skill").string("uri") == "skill://harbor/SKILL.md")
+    #expect(send(#"{"jsonrpc":"2.0","id":5,"method":"skills/get","params":{"uri":"skill://nope/SKILL.md"}}"#).dict("error").int("code") == -32602)
+}
+
 @Test func desktopsRenameTheirFolder() async throws {
     // A shut-down desktop's folder and name move together; a running one, a taken name and a bad one are refused.
     let old = "zz-rename-\(UInt32.random(in: 0...UInt32.max))", new = old + "-b"
