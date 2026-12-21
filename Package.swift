@@ -23,7 +23,7 @@ let package = Package(
     targets: [
         .target(
             name: "HarborCore",
-            dependencies: [.product(name: "Yams", package: "Yams")],
+            dependencies: ["HarborScreen", .product(name: "Yams", package: "Yams")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(name: "harbord", dependencies: ["HarborCore"]),

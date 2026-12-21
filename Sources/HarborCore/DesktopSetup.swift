@@ -23,7 +23,7 @@ enum DesktopSetup {
         // AppArmor's rules for a program would stop FEX, which runs as that program, from reading what it needs itself.
         let consoles = consoles + (d.isX86 ? " rdinit=/harbor-init systemd.mask=systemd-binfmt.service systemd.mask=proc-sys-fs-binfmt_misc.automount systemd.mask=dracut-shutdown.service apparmor=0" : "")
         // Memory the machine frees goes back to the Mac within a second.
-        let common = "rw page_reporting.page_reporting_delay_ms=250 \(consoles)"
+        let common = "rw page_reporting.page_reporting_delay_ms=250 \(macNames(d)) \(consoles)"
         let initrd = d.isX86 ? x86Initrd : nil
         guard d.system == "omarchy" else {
             // A cloud image, whose own boot loader and kernel aren't used.
@@ -52,6 +52,28 @@ enum DesktopSetup {
             + (d.isX86 ? "systemd.setenv=FEX_NEEDSSECCOMP=1 " : "")  // as `translator` does for the installed system
             + "systemd.wants=harbor.service systemd.set_credential_binary=systemd.extra-unit.harbor.service:\(Data(omarchyUnit.utf8).base64EncodedString()) \(consoles)"
         return boot
+    }
+
+    /// A unit that names the Mac in /etc/hosts at each start, as containers know it: host.docker.internal and
+    /// host.harbor.local. Not through DNS: macOS's DNS proxy answers desktops, and Linux asks .local names only of mDNS.
+    /// Then its TCP ports go through harbor-mac, from the folder Harbor shares (vm/guest/harbor-mac.c), so the Mac's
+    /// loopback answers too; without nft, only what listens on every address does. The address comes along each time,
+    /// as the machine's network can change between starts.
+    static func macNames(_ d: Desktop) -> String {
+        let mac = "10.88.\(d.net).1", relay = MacPorts.port + 1
+        let line = "\(mac) host.docker.internal host.\(Harbor.domain) # harbor"
+        let unit = """
+            [Unit]
+            Description=The Mac as host.docker.internal and host.\(Harbor.domain), with its ports
+            [Service]
+            ExecStartPre=/bin/sh -c "sed -i '/ # harbor$$/d' /etc/hosts && echo '\(line)' >> /etc/hosts"
+            ExecStartPre=-/bin/sh -c "nft delete table ip harbor-mac 2>/dev/null; nft add table ip harbor-mac && nft add chain ip harbor-mac out '{ type nat hook output priority -100; }' && nft add rule ip harbor-mac out ip daddr \(mac) tcp dport != { 53, \(MacPorts.port) } redirect to :\(relay)"
+            ExecStart=/bin/sh -c "mkdir -p /run/harbor-mac && { mountpoint -q /run/harbor-mac || mount -t virtiofs -o ro harbor /run/harbor-mac; } && exec /run/harbor-mac/harbor-mac \(relay) \(mac) \(MacPorts.port)"
+            Restart=on-failure
+            RestartSec=5
+
+            """
+        return "systemd.wants=harbor-mac.service systemd.set_credential_binary=systemd.extra-unit.harbor-mac.service:\(Data(unit.utf8).base64EncodedString())"
     }
 
     /// What Mesa needs to draw with the Mac's GPU: its OpenGL on top of its Vulkan (Venus), which the VM passes on. The

@@ -35,7 +35,7 @@ on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubern
   programs, not a whole system. No sound, 3D, shared clipboard or shared files yet.
 - **hb command**: `hb MACHINE` opens a shell in a Linux machine (`hb MACHINE CMD` runs one command), `hb shell NAME`
   in a container or pod too; `hb ls`, `hb run`, `hb logs`,
-  `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest. `hb` alone explains each. Settings → General installs it.
+  `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest, and `hb mcp` serves all that to AI agents (MCP). `hb` alone explains each. Settings → General installs it.
 - **Memory**: the VM takes memory only as containers use it and gives back what they free within seconds.
   The memory setting is a ceiling, not a reservation.
 - **App**: containers grouped by compose project, with Info / Stats / Logs / Terminal tabs, plus images, volumes,

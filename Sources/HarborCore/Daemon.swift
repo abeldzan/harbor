@@ -21,6 +21,10 @@ public enum Daemon {
         let web = WebPorts()
         let https = HTTPSSync()
         let files = FileEvents()
+        let macPorts = MacPorts()
+        do { _ = try macPorts.start() } catch {
+            FileHandle.standardError.write(Data("harbord: host.harbor.local reaches only what listens on every address: port \(MacPorts.port) is taken (\(error))\n".utf8))
+        }
         Task { await VM.keepClock() }
         var published: [String: Int]?
         print("harbord \(Harbor.version): docker API on unix://\(Harbor.socketPath), DNS *.\(Harbor.domain)")
@@ -58,6 +62,7 @@ public enum Daemon {
             let pods = kubeUp && k8s.contains { $0.clusterIP == nil } ? await Kubernetes.pods() ?? [] : []
             dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods).merging(Desktops.dnsRecords()) { own, _ in own }, networks: network)
             ports.sync(all, services: k8s)
+            macPorts.sandboxes = Set(all.filter { !Machines.Options(labels: $0.labels).files }.flatMap { $0.networks.map(\.ip) })
             files.watch(FileEvents.sources(all))
             await https.trust(all)  // last: it copies files, and names and ports matter first
         }

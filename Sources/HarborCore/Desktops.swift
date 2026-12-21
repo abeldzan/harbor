@@ -347,6 +347,12 @@ public enum Desktops {
             if image != nil { args += ["--disk", file(d, "installer.img").path] }
         } else {
             args += try linuxArguments(d, installing: image)
+            // host.harbor.local's ports (DesktopSetup.macNames); without it, only what listens on every address answers.
+            if let relay = try? installedHarborMac() {
+                let to = file(d, "setup").appendingPathComponent("harbor-mac")
+                try? VM.copyIfChanged(relay, to: to)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
+            }
         }
         let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
@@ -411,6 +417,16 @@ public enum Desktops {
         try VM.copyIfChanged(find("kernel-desktop", resources, "just desktop"), to: root.appendingPathComponent("kernel"))
         try VM.copyIfChanged(find("initrd-x86", resources, "just desktop"), to: root.appendingPathComponent("initrd-x86"))
         return bin
+    }
+
+    /// harbor-mac (vm/guest/harbor-mac.c), built with the VM's root by `just rootfs`.
+    static func installedHarborMac() throws -> URL {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let places = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0 }
+        guard let found = places.map({ $0.appendingPathComponent("harbor-mac") }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw VM.Failure("harbor-mac is missing: run `just rootfs`")
+        }
+        return found
     }
 
     // MARK: Inside it

@@ -678,3 +678,161 @@ func fileBrowserUploads() async throws {
     #expect(here.contains("harbor-debug:/harbor") && here.contains("harbor-debug-nix-2:/nix") && here.contains("--privileged"))
     #expect(here.last == "/nix/harbor/bin/harbor-debug" && here.contains("HARBOR_CONTAINER=web"))
 }
+
+@Test func mcpTurnsToolCallsIntoHbCommands() {
+    var ran: [[String]] = []
+    func send(_ line: String, status: Int32 = 0) -> [String: Any]? {
+        MCP.reply(to: line) { args, _ in ran.append(args); return (status, "out") }.flatMap { JSON.decode(Data($0.utf8)) }
+    }
+    let hello = send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#)!
+    #expect(hello.dict("result").string("protocolVersion") == "2025-03-26")
+    #expect(send(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
+    let tools = send(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)!.dict("result")["tools"] as! [[String: Any]]
+    #expect(tools.map { $0["name"] as! String }.contains("run"))
+
+    let call = send(#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"run","arguments":{"name":"dev","command":"ls -l"}}}"#)!
+    #expect(call["id"] as? String == "a")
+    #expect(ran.last == ["run", "dev", "sh", "-c", "ls -l"])
+    #expect(call.dict("result")["isError"] as? Bool == false)
+    #expect(send(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"logs","arguments":{"name":"web","lines":5}}}"#, status: 1)!
+        .dict("result")["isError"] as? Bool == true)
+    #expect(ran.last == ["logs", "web", "-n", "5"])
+    _ = send(#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_machine","arguments":{"name":"box","distro":"alpine","temporary":true,"files":false,"network":false}}}"#)
+    #expect(ran.last == ["new", "box", "alpine", "--temp", "--no-files", "--offline"])
+    _ = send(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rollback","arguments":{"name":"box"}}}"#)
+    #expect(ran.last == ["rollback", "box"])
+
+    // A name that looks like a flag never reaches hb.
+    let flag = send(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete","arguments":{"name":"-f"}}}"#)!
+    #expect(flag.dict("result")["isError"] as? Bool == true && ran.count == 4)
+    #expect(send(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope"}}"#)!.dict("error").int("code") == -32602)
+    #expect(send("not json")!.dict("error").int("code") == -32700)
+}
+
+@Test func desktopKeysAndPictureSize() {
+    #expect(LinuxKeys.combo("ctrl+alt+t") == [29, 56, 20])
+    #expect(LinuxKeys.combo("Super") == [125])
+    #expect(LinuxKeys.combo("f12") == [88])
+    #expect(LinuxKeys.combo("ctrl+nope") == nil)
+    #expect(LinuxKeys.typing("A")! == (30, true))
+    #expect(LinuxKeys.typing("/")! == (53, false))
+    #expect(LinuxKeys.typing("?")! == (53, true))
+    #expect(LinuxKeys.typing("é") == nil)
+    #expect(DesktopControl.fit(CGSize(width: 2560, height: 1600)) == CGSize(width: 1280, height: 800))
+    #expect(DesktopControl.fit(CGSize(width: 3840, height: 1080)) == CGSize(width: 1280, height: 360))
+    #expect(DesktopControl.fit(CGSize(width: 1024, height: 768)) == CGSize(width: 1024, height: 768))  // never larger
+}
+
+@Test func mcpDesktopToolsAnswerWithPictures() throws {
+    var ran: [String] = []
+    let call = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_screenshot","arguments":{"name":"win"}}}"#
+    let reply = MCP.reply(to: call) { args, _ in
+        ran = args
+        try? Data([0x89, 0x50, 0x4E, 0x47]).write(to: URL(fileURLWithPath: args.last!))
+        return (0, "")
+    }!
+    #expect(Array(ran.prefix(3)) == ["screen", "win", "shot"])
+    #expect(!FileManager.default.fileExists(atPath: ran.last!))  // the picture's file is gone once it's sent
+    let content = JSON.decode(Data(reply.utf8))!.dict("result")["content"] as! [[String: Any]]
+    #expect(content.last?["type"] as? String == "image" && content.last?["data"] as? String == "iVBORw==")
+
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":10,"y":20,"button":"right","double":true}}}"#) { args, _ in
+        ran = args
+        return (0, "")
+    }
+    #expect(ran == ["screen", "win", "click", "10", "20", "right", "double"])
+    _ = MCP.reply(to: #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_click","arguments":{"name":"win","x":1,"y":2,"keys":"ctrl+shift"}}}"#) { args, _ in
+        ran = args
+        return (0, "")
+    }
+    #expect(ran == ["screen", "win", "click", "1", "2", "left", "ctrl+shift"])
+}
+
+@Test func machineOptionsLiveInLabels() {
+    let sandbox = Machines.Options(temporary: true, files: false, network: false)
+    let args = Machines.run("box", distro: "alpine", platform: "linux/arm64", options: sandbox, image: "harbor-snapshot/box:v1", setUp: true)
+    var labels: [String: String] = [:]
+    for (k, a) in args.enumerated() where a == "--label" {
+        let kv = args[k + 1].split(separator: "=", maxSplits: 1).map(String.init)
+        labels[kv[0]] = kv[1]
+    }
+    #expect(Machines.Options(labels: labels) == sandbox)
+    #expect(args.contains("--rm") && !args.contains("--restart") && !args.contains("/Users:/Users"))
+    #expect(args.contains("none"))  // a set-up offline machine starts without a network
+    let plain = Machines.run("box", distro: "alpine", platform: "linux/arm64", options: .init(), image: "alpine:3.22")
+    #expect(plain.contains("/Users:/Users") && plain.contains("unless-stopped") && !plain.contains("none"))
+    #expect(Machines.Options(labels: [:]) == .init())  // machines made before these options
+    #expect(Machines.isValidSnapshotName("before-upgrade_2.1") && !Machines.isValidSnapshotName("-x") && !Machines.isValidSnapshotName("a b"))
+}
+
+@Test func desktopsNameTheMac() throws {
+    let d = Desktop(name: "box", system: "ubuntu", user: "me", cpus: 2, memoryMiB: 4096, net: 7, sharesFiles: false)
+    let arg = DesktopSetup.macNames(d)
+    let unit = String(decoding: Data(base64Encoded: String(arg.split(separator: ":").last!))!, as: UTF8.self)
+    #expect(arg.hasPrefix("systemd.wants=harbor-mac.service systemd.set_credential_binary=systemd.extra-unit.harbor-mac.service:"))
+    #expect(unit.contains("10.88.7.1 host.docker.internal host.harbor.local # harbor"))
+    #expect(unit.contains("'/ # harbor$$/d'"))  // $$ is systemd's way to write $
+}
+
+@Test func macPortsDecideWhereARequestGoes() {
+    let vm = VM.guestIP
+    func target(_ line: String, peer: String = VM.guestIP, loopback: Bool = true, harbor: Set<UInt16> = [2375]) -> MacPorts.Target? {
+        MacPorts.target(line, peer: peer, local: "10.87.0.1", loopback: loopback, sandboxes: ["10.87.1.9"], harbor: { harbor })
+    }
+    #expect(target("5173 10.87.1.5") == .loopback(5173))                       // a machine: the Mac's loopback
+    #expect(target("5173 10.87.1.9") == .address("10.87.0.1", 5173))          // a sandbox: only every address
+    #expect(target("5173 10.87.1.5", loopback: false) == .address("10.87.0.1", 5173))  // Settings' switch off
+    #expect(target("2375 10.87.1.5") == nil)                                   // Harbor's own (the Docker API)
+    #expect(target("\(MacPorts.port) 10.87.1.5") == nil)
+    #expect(target("0 10.87.1.5") == nil && target("70000 10.87.1.5") == nil && target("junk") == nil)
+    // A desktop has no sandboxes: what it says about who connected doesn't matter.
+    #expect(target("5173 10.87.1.9", peer: "10.88.3.2") == .loopback(5173))
+    #expect(MacPorts.isHarbor(vm) && MacPorts.isHarbor("10.88.3.2"))
+    #expect(!MacPorts.isHarbor("10.87.1.5") && !MacPorts.isHarbor("192.168.1.20") && !MacPorts.isHarbor("10.88.3.7"))
+}
+
+@Test func macPortsRelayToTheMacsLoopback() throws {
+    // A server only on this Mac's loopback, which says hello and echoes a line.
+    let server = socket(AF_INET, SOCK_STREAM, 0)
+    var a = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET), sin_port: 0,
+                        sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+    var n = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(server, $0, n) } }
+    listen(server, 4)
+    _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(server, $0, &n) } }
+    let serverPort = UInt16(bigEndian: a.sin_port)
+    Thread {
+        let c = accept(server, nil, nil)
+        var buf = [UInt8](repeating: 0, count: 64)
+        let got = read(c, &buf, 64)
+        let reply = Array("hello ".utf8) + buf.prefix(max(got, 0))
+        _ = write(c, reply, reply.count)
+        close(c)
+    }.start()
+
+    let relay = MacPorts(peers: { $0 == "127.0.0.1" }, harborPorts: { [] })
+    let port = try relay.start(on: "127.0.0.1", port: 0)
+    func ask(_ line: String) -> [UInt8] {
+        let c = socket(AF_INET, SOCK_STREAM, 0)
+        var to = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET), sin_port: port.bigEndian,
+                             sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+        _ = withUnsafeMutablePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        let out = Array((line + "\n").utf8) + Array("mac".utf8)
+        _ = write(c, out, out.count)
+        shutdown(c, SHUT_WR)
+        var all: [UInt8] = [], buf = [UInt8](repeating: 0, count: 64)
+        while case let got = read(c, &buf, 64), got > 0 { all += buf.prefix(got) }
+        close(c)
+        return all
+    }
+    #expect(ask("\(serverPort) 10.87.1.5") == [1] + Array("hello mac".utf8))
+    #expect(ask("\(MacPorts.port) 10.87.1.5").isEmpty)  // refused: closed without the 1
+}
+
+@Test func desktopsRelayTheMacsPorts() {
+    let d = Desktop(name: "box", system: "ubuntu", user: "me", cpus: 2, memoryMiB: 4096, net: 7, sharesFiles: false)
+    let arg = DesktopSetup.macNames(d)
+    let unit = String(decoding: Data(base64Encoded: String(arg.split(separator: ":").last!))!, as: UTF8.self)
+    #expect(unit.contains("ip daddr 10.88.7.1 tcp dport != { 53, \(MacPorts.port) } redirect to :\(MacPorts.port + 1)"))
+    #expect(unit.contains("exec /run/harbor-mac/harbor-mac \(MacPorts.port + 1) 10.88.7.1 \(MacPorts.port)"))
+}

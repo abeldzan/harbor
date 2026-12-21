@@ -39,6 +39,36 @@ Add `--intel` to make an x86-64 one. It runs [through translation]({{ '/guide/in
 
 A web server in a machine called `dev` is at `dev.harbor.local`, on the port it listens on.
 
+## Sandboxes
+
+For code you don't trust, from a download or an AI agent, a machine can be kept apart from your Mac:
+
+```sh
+hb new try alpine --temp --no-files --offline
+```
+
+| Option | What it does |
+|---|---|
+| `--temp` | It's deleted when it stops |
+| `--no-files` | Your Mac's `/Users` and `/Volumes` aren't in it, and its servers that listen only on `127.0.0.1` don't answer it |
+| `--offline` | Once it's set up, it has no network: it reaches nothing, and nothing reaches it. Install what it needs before, in a machine without this |
+
+`hb ls` shows which a machine has.
+
+## Snapshots
+
+A snapshot keeps what a machine has, to go back to it later:
+
+```sh
+hb snapshot dev before-upgrade
+hb rollback dev before-upgrade     # the newest one, without a name
+```
+
+Rolling back makes the machine again as it was: what runs in it stops, and everything since is gone. It works even
+once a `--temp` machine is gone. A snapshot holds the machine's own folders, not `/Users` or `/Volumes`, which are your
+Mac's and don't go back. `hb snapshots` lists them with their sizes; `hb rm dev --snapshot before-upgrade` deletes one,
+and deleting the machine deletes them all.
+
 ## What it is not
 
 Machines are containers underneath, so they have no systemd. When you need services or a screen, make [a desktop]({{ '/guide/desktops/' | relative_url }}), which is a VM of its own.

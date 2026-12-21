@@ -49,4 +49,6 @@ Press **Trust…** in **Settings → Domains** to do that once. The authority ca
 
 ## From inside a container
 
-Compose service names work as usual, and `host.docker.internal` is your Mac.
+Compose service names work as usual, and `host.docker.internal` (or `host.harbor.local`) is your Mac. In a Linux [desktop]({{ '/guide/desktops/' | relative_url }}) too.
+
+`host.harbor.local:5173` reaches a server on your Mac at port 5173, even one that only listens on `127.0.0.1` or `::1`, as dev servers do. `localhost` stays the machine's own. Two kinds of server don't answer there: Harbor's own, such as the Docker API, and, from a [sandbox]({{ '/guide/machines/#sandboxes' | relative_url }}) made with `--no-files`, any that listens only on `127.0.0.1` or `::1`. **Settings → General → Machines reach this Mac's private servers** turns this off: then only servers that listen on every address answer.

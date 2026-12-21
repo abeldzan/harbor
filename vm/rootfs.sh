@@ -20,6 +20,10 @@ apk add -q -U --root $R --initdb --cache-dir $CACHE \
 mkdir -p $R/usr/local/sbin
 gcc -static -O2 -Wall -Werror -o $R/usr/local/sbin/harbor-relay /src/guest/harbor-relay.c
 strip $R/usr/local/sbin/harbor-relay
+# host.harbor.local's ports (see the file). Linux desktops get the same file from the app.
+gcc -static -O2 -Wall -Werror -o /out/harbor-mac /src/guest/harbor-mac.c
+strip /out/harbor-mac
+install -m 755 /out/harbor-mac $R/usr/local/sbin/harbor-mac
 install -m 755 /src/guest/harbor-init /src/guest/harbor-k3s $R/usr/local/sbin/
 install -D -m 755 /src/guest/runc $R/usr/local/bin/runc  # adds the Mac's proxy to containers (see the file)
 # The x86-64 translator harbor-init registers: built by `just fex` (scripts/build-fex.sh) into the same folder.

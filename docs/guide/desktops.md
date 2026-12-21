@@ -39,6 +39,7 @@ Choose ARM. It runs at your Mac's own speed. Choose Intel only for a program tha
 - The Linux screen follows the size of the window.
 - Copy on one side and paste on the other.
 - Your Mac's files are at `/Users`, unless you turn off **Share the Mac's files** when you make it.
+- In Linux, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
 - The command button sends every shortcut to Linux, even the ones macOS would take.
 - Closing the window doesn't stop it. **Shut Down** does.
 

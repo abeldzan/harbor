@@ -32,19 +32,112 @@ public enum Machines {
         name.range(of: #"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"#, options: .regularExpression) != nil
     }
 
-    /// Creates and starts a machine. The setup (user, sudo, bash) runs in it at its first start.
-    public static func create(name: String, distro: Distro, x86: Bool) async throws {
+    /// What sets a machine apart from another of the same distribution, kept in its labels (and its snapshots').
+    public struct Options: Sendable, Equatable {
+        /// Deleted when it stops.
+        public var temporary = false
+        /// The Mac's /Users and /Volumes at the same paths.
+        public var files = true
+        /// Its network, after its first start (which installs packages). Off, it has none at all, and no address.
+        public var network = true
+        public init(temporary: Bool = false, files: Bool = true, network: Bool = true) {
+            (self.temporary, self.files, self.network) = (temporary, files, network)
+        }
+        public init(labels: [String: String]) {
+            self.init(temporary: labels[Self.temporaryLabel] == "1", files: labels[Self.filesLabel] != "off", network: labels[Self.networkLabel] != "off")
+        }
+        static let temporaryLabel = "\(label).temporary", filesLabel = "\(label).files", networkLabel = "\(label).network"
+    }
+
+    /// Creates and starts a machine. The setup (user, sudo, bash) runs in it at its first start; `ready`, after it,
+    /// takes an offline one off its network.
+    public static func create(name: String, distro: Distro, x86: Bool, options: Options = .init()) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
-        let platform = x86 || distro.x86Only ? "linux/amd64" : "linux/arm64"
-        let args = [
-            "docker", "run", "-d", "--name", name, "--hostname", name, "--platform", platform, "--init", "--restart", "unless-stopped",
-            "--label", "\(label)=\(distro.id)", "-v", "/Users:/Users", "-v", "/Volumes:/Volumes",
-            "-e", "HARBOR_USER=\(NSUserName())", "-e", "HARBOR_UID=\(getuid())",
-            distro.image, "sh", "-c", setup,
-        ].map(VM.quote).joined(separator: " ")
-        let out = try await VM.run("\(args) 2>&1; echo \"exit:$?\"", timeout: 600)
+        _ = try await docker(run(name, distro: distro.id, platform: x86 || distro.x86Only ? "linux/amd64" : "linux/arm64", options: options, image: distro.image),
+                             timeout: 600)
+    }
+
+    /// `docker run` for a machine. From a snapshot, which is set up already, an offline one starts without a network.
+    static func run(_ name: String, distro: String, platform: String, options: Options, image: String, setUp: Bool = false) -> [String] {
+        var args = ["run", "-d", "--name", name, "--hostname", name, "--platform", platform, "--init",
+                    "--label", "\(label)=\(distro)", "-e", "HARBOR_USER=\(NSUserName())", "-e", "HARBOR_UID=\(getuid())"]
+        args += options.temporary ? ["--rm", "--label", "\(Options.temporaryLabel)=1"] : ["--restart", "unless-stopped"]
+        args += options.files ? ["-v", "/Users:/Users", "-v", "/Volumes:/Volumes"] : ["--label", "\(Options.filesLabel)=off"]
+        if !options.network { args += ["--label", "\(Options.networkLabel)=off"] + (setUp ? ["--network", "none"] : []) }
+        return args + [image, "sh", "-c", setup]
+    }
+
+    /// Docker in the VM, for its output; its last lines are the error when it fails.
+    static func docker(_ args: [String], timeout: TimeInterval = 120) async throws -> String {
+        let out = try await VM.run("docker \(args.map(VM.quote).joined(separator: " ")) 2>&1; echo \"exit:$?\"", timeout: timeout)
         guard out.hasSuffix("exit:0\n") else {
             throw VM.Failure(out.components(separatedBy: "\n").filter { !$0.isEmpty && !$0.hasPrefix("exit:") }.suffix(3).joined(separator: "\n"))
+        }
+        return String(out.dropLast("exit:0\n".count))
+    }
+
+    /// Takes a machine off every network it's on: once set up, an offline machine reaches nothing, and nothing it.
+    public static func disconnect(_ name: String) async throws {
+        let networks = try await docker(["inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", name])
+        for n in networks.split(whereSeparator: \.isWhitespace).map(String.init) where n != "none" {
+            _ = try await docker(["network", "disconnect", "-f", n, name])
+        }
+    }
+
+    // MARK: Snapshots
+
+    /// A machine's snapshots are images of its disk, its own folders (not /Users or /Volumes), with its options.
+    static func snapshotImage(_ name: String, _ tag: String) -> String { "harbor-snapshot/\(name):\(tag)" }
+
+    public static func isValidSnapshotName(_ s: String) -> Bool { s.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"#, options: .regularExpression) != nil }
+
+    /// Keeps what the machine has now, as `tag` (the time, without one). It pauses while it's copied.
+    public static func snapshot(_ name: String, tag: String? = nil) async throws -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let tag = tag ?? f.string(from: Date())
+        guard isValidSnapshotName(tag) else { throw VM.Failure("A snapshot name is letters, digits, dots, dashes and underscores.") }
+        _ = try await docker(["commit", name, snapshotImage(name, tag)], timeout: 1800)
+        return tag
+    }
+
+    /// A machine's snapshots, newest first, with when they were made and how large they are; every machine's without a name.
+    public static func snapshots(_ name: String? = nil) async throws -> [(machine: String, tag: String, created: String, size: String)] {
+        let out = try await docker(["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.CreatedSince}}\t{{.Size}}", "harbor-snapshot/\(name ?? "*")"])
+        return out.split(separator: "\n").compactMap { line in
+            let f = line.split(separator: "\t").map(String.init)
+            return f.count == 4 ? (String(f[0].dropFirst("harbor-snapshot/".count)), f[1], f[2], f[3]) : nil
+        }
+    }
+
+    /// Makes the machine again from a snapshot (the newest without a tag), as it was then, even once it's gone. What
+    /// runs in it stops, and what it has that's newer is lost; /Users and /Volumes are the Mac's, and don't go back.
+    public static func rollback(_ name: String, to tag: String? = nil) async throws -> String {
+        let newest = tag == nil ? try await snapshots(name).first?.tag : nil
+        guard let tag = tag ?? newest else { throw VM.Failure("\(name) has no snapshots: hb snapshot \(name) makes one.") }
+        let image = snapshotImage(name, tag)
+        let found = try? await docker(["image", "inspect", "-f", "{{.Os}}/{{.Architecture}}\t{{json .Config.Labels}}", image])
+        let parts = found?.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t", maxSplits: 1).map(String.init) ?? []
+        guard parts.count == 2, let labels = (try? JSONSerialization.jsonObject(with: Data(parts[1].utf8))) as? [String: String],
+              let distro = labels[label] else { throw VM.Failure("\(name) has no snapshot \(tag).") }
+        try? await remove(name)
+        _ = try await docker(run(name, distro: distro, platform: parts[0], options: Options(labels: labels), image: image, setUp: true))
+        return tag
+    }
+
+    /// Deletes a machine's snapshots (one, with a tag). The one it runs from goes once it's deleted or rolled back.
+    public static func deleteSnapshots(_ name: String, tag: String? = nil) async throws {
+        let tags = if let tag { [tag] } else { try await snapshots(name).map(\.tag) }
+        if !tags.isEmpty { _ = try await docker(["rmi", "-f"] + tags.map { snapshotImage(name, $0) }) }
+    }
+
+    /// Deletes a machine, and the image it ran from when that was a snapshot that's been deleted: an image with no
+    /// name left. One with a name, as a distribution's, stays.
+    public static func remove(_ name: String) async throws {
+        let image = try? await docker(["inspect", "-f", "{{.Image}}", name]).trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try await docker(["rm", "-f", name])
+        if let image, (try? await docker(["image", "inspect", "-f", "{{len .RepoTags}}", image]))?.hasPrefix("0") == true {
+            _ = try? await docker(["rmi", image])
         }
     }
 

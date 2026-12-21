@@ -191,6 +191,14 @@ private struct GeneralSettings: View {
                      : "Published ports answer only this Mac; other devices on your network are turned away.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                Toggle("Machines reach this Mac's private servers", isOn: $macLoopback)
+            } footer: {
+                Text(macLoopback
+                     ? "host.harbor.local:PORT in machines, containers and Linux desktops also reaches servers that listen only on this Mac (127.0.0.1 or ::1). Not in sandbox machines, nor Harbor's own."
+                     : "host.harbor.local:PORT reaches only servers that listen on every address of this Mac.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .task { dockerDesktop = await Task.detached { DockerDesktop.isRunning }.value }
         .onAppear {
@@ -207,6 +215,7 @@ private struct GeneralSettings: View {
     @State private var imported = ""
     @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
     @AppStorage("ports.exposeToNetwork") private var exposeToNetwork = true
+    @AppStorage("ports.macLoopback") private var macLoopback = true
 
     func importFromDockerDesktop() {
         importing = "Starting…"

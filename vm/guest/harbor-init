@@ -122,6 +122,16 @@ JSON
     # nat-unprotected above; the default bridge ignores that option, so accept here (dockerd keeps DOCKER-USER).
     iptables -N DOCKER-USER 2>/dev/null
     iptables -C DOCKER-USER -i eth0 -o docker0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i eth0 -o docker0 -j ACCEPT
+    # host.harbor.local (the Mac) is the gateway: its TCP ports, from containers, pods and the VM itself, go through
+    # harbor-mac, which reaches the Mac's loopback too (see harbor-mac.c). Not DNS, nor Harbor's own port for this.
+    iptables -t nat -N HARBOR-MAC 2>/dev/null
+    iptables -t nat -F HARBOR-MAC
+    iptables -t nat -A HARBOR-MAC -p tcp --dport 53 -j RETURN
+    iptables -t nat -A HARBOR-MAC -p tcp --dport 47321 -j RETURN
+    iptables -t nat -A HARBOR-MAC -p tcp -j REDIRECT --to-ports 47322
+    for chain in PREROUTING OUTPUT; do
+        iptables -t nat -C $chain -d "$HARBOR_GATEWAY" -j HARBOR-MAC 2>/dev/null || iptables -t nat -I $chain -d "$HARBOR_GATEWAY" -j HARBOR-MAC
+    done
 fi
 sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 fstrim /data >/dev/null 2>&1
@@ -142,6 +152,7 @@ respawn dockerd >>/var/log/dockerd.log 2>&1 &
 # The Mac reaches the VM over vsock only (macOS keeps apps off the VM's IPs without Local Network access):
 # harbor-relay connects it to dockerd, ports and shell commands (see harbor-relay.c).
 respawn /usr/local/sbin/harbor-relay 2377 >>/var/log/bridge.log 2>&1 &
+[ -n "$HARBOR_IP" ] && respawn /usr/local/sbin/harbor-mac 47322 "$HARBOR_GATEWAY" 47321 >>/var/log/harbor-mac.log 2>&1 &
 # The Mac's SSH agent, where Docker Desktop puts it: `-v /run/host-services/ssh-auth.sock:/agent.sock
 # -e SSH_AUTH_SOCK=/agent.sock`. Each connection goes to vsock port 2378 on the host, which harbor-vm connects to
 # the agent's socket (harbor-vm --vsock-connect).

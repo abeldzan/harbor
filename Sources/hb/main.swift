@@ -7,22 +7,41 @@ let usage = """
     hb: Harbor in your terminal
 
       hb MACHINE [COMMAND...]          open a shell in a Linux machine, or run a command in it
-      hb ls [-a]                       list machines, containers and pods (-a: Kubernetes' own too)
+      hb ls [-a] [--json]              list machines, containers and pods (-a: Kubernetes' own too)
       hb shell NAME                    open a shell in a machine, container or pod
       hb debug NAME [-c CONTEXT]       a shell with tools beside a container, even one without a shell;
                                        harbor install NAME in it adds more. -c: a docker context's host
       hb run NAME COMMAND...           run a command in it
-      hb logs NAME                     follow its logs
+      hb logs NAME [-n LINES]          follow its logs; -n: print the last LINES and stop
       hb open NAME                     open its web page in your browser
       hb start | stop | restart NAME
-      hb rm NAME                       delete a machine or container
+      hb rm NAME                       delete a machine or container (a machine's snapshots too)
+
+      hb snapshot NAME [SNAPSHOT]      keep what a machine has now (its own folders, not /Users), named
+                                       SNAPSHOT or the time
+      hb rollback NAME [SNAPSHOT]      make it again as it was then (the newest without SNAPSHOT), even once
+                                       it's gone
+      hb snapshots [NAME]              list them; hb rm NAME --snapshot SNAPSHOT deletes one
 
       hb new NAME [DISTRO] [--intel]   make a Linux machine: your user, sudo, and your Mac's files at /Users
                                        DISTRO: \(Machines.distros.map(\.id).joined(separator: ", ")) (ubuntu if left out)
                                        --intel runs it as x86-64
+             [--temp] [--no-files] [--offline]
+                                       a sandbox: deleted when it stops, without the Mac's files, without a
+                                       network once it's set up
       hb new NAME SYSTEM --desktop [--intel]
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
+
+      hb screen DESKTOP ACTION         see and use a desktop's screen, Windows' too. Places are pixels of
+                                       its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). ACTION:
+                                         shot FILE.png              a picture of it
+                                         click X Y [right|middle] [double] [KEYS]   KEYS held, like ctrl+shift
+                                         move X Y | drag X Y X2 Y2
+                                         scroll X Y up|down|left|right [NOTCHES]
+                                         type TEXT                  as a US keyboard types it
+                                         key KEYS...                each one pressed, like ctrl+alt+t enter
+      hb mcp                           serve Harbor to AI agents (MCP, on stdin and stdout)
 
     NAME is a name from hb ls; a pod can also be namespace/name.
     With one machine, hb shell alone opens it. hb ssh is hb shell.
@@ -121,6 +140,17 @@ func run(_ t: Target, _ command: [String]) -> Never {
     docker(exec + [t.c.id] + command)
 }
 
+/// `-n LINES` in args: logs print the last LINES and stop instead of following.
+func lines(_ args: [String]) -> Int? {
+    guard let k = args.firstIndex(of: "-n"), k + 1 < args.count, let n = Int(args[k + 1]), n > 0 else { return nil }
+    return n
+}
+
+/// A machine's options in words: temporary, no files, offline.
+func describe(_ o: Machines.Options) -> [String] {
+    (o.temporary ? ["temporary"] : []) + (o.files ? [] : ["no files"]) + (o.network ? [] : ["offline"])
+}
+
 func notForPods(_ t: Target, _ what: String) {
     if t.kind == .pod { fail("Kubernetes runs \(t.name): \(what) it with kubectl.") }
 }
@@ -158,7 +188,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         await ready()
         become(Desktops.shell(d, command: args, terminal: isatty(0) == 1 && isatty(1) == 1))
     case "logs":
-        become(("/usr/bin/tail", ["-n", "200", "-F", Desktops.log(d).path]))
+        become(("/usr/bin/tail", (lines(args).map { ["-n", "\($0)"] } ?? ["-n", "200", "-F"]) + [Desktops.log(d).path]))
     case "start":
         await start()
         print("\(d.name): started")
@@ -227,8 +257,26 @@ case "ls", "list", "ps":
         if c.labels["io.kubernetes.pod.namespace"] == "kube-system", !args.contains("-a") { hidden.insert(podPath(c)); continue }
         pods[podPath(c), default: []].append(c)
     }
+    if args.contains("--json") {
+        let rows: [[String: String?]] = machines.map {
+            let o = describe(Machines.Options(labels: $0.labels))
+            return ["name": $0.name, "state": $0.state, "distro": $0.machine, "domain": $0.domain, "sandbox": o.isEmpty ? nil : o.joined(separator: ", ")]
+        }
+            + desktops.map { ["name": $0.name, "state": Desktops.runningPID($0) == nil ? "exited" : "running", "desktop": $0.system, "domain": $0.domain] }
+        print(String(decoding: JSON.encode([
+            "machines": rows.map { $0.compactMapValues { $0 } }.sorted { $0["name"]! < $1["name"]! },
+            "containers": containers.map { c in
+                ["name": c.name, "id": c.shortID, "state": c.state, "status": c.statusText, "image": c.image.components(separatedBy: "@")[0],
+                 "domain": c.domain, "project": c.project, "service": c.service].compactMapValues { $0 }
+            },
+            "pods": pods.keys.sorted().map { path in ["name": path, "state": pods[path]!.contains(where: \.isRunning) ? "running" : pods[path]![0].state] },
+        ]), as: UTF8.self))
+        break
+    }
     if machines.isEmpty, desktops.isEmpty, containers.isEmpty, pods.isEmpty { print("Nothing yet. hb new NAME makes a Linux machine."); break }
-    table("MACHINES", (machines.map { [$0.name, $0.state, $0.machine ?? "", $0.domain] } + desktops.map {
+    table("MACHINES", (machines.map {
+        [$0.name, $0.state, ([$0.machine ?? ""] + describe(Machines.Options(labels: $0.labels))).joined(separator: ", "), $0.domain]
+    } + desktops.map {
         [$0.name, Desktops.runningPID($0) == nil ? "exited" : "running", "\($0.system) desktop", $0.domain]
     }).sorted { $0[0] < $1[0] })
     if !machines.isEmpty || !desktops.isEmpty, !containers.isEmpty || !pods.isEmpty { print() }
@@ -279,13 +327,53 @@ case "debug":
     execv(exe, &argv)
     fail("can't run \(exe): \(String(cString: strerror(errno)))")
 
+case "screen":
+    guard args.count >= 2 else { fail("hb screen DESKTOP ACTION: hb help shows them.") }
+    guard let d = desktops.first(where: { $0.name == args[0] }) else { fail("no desktop is named \(args[0]). hb ls shows what there is.") }
+    let action = args[1], rest = Array(args.dropFirst(2))
+    func place(_ k: Int) -> CGPoint {
+        guard k + 1 < rest.count, let x = Double(rest[k]), let y = Double(rest[k + 1]) else { fail("hb screen \(d.name) \(action) X Y...") }
+        return CGPoint(x: x, y: y)
+    }
+    do {
+        let screen = try DesktopControl(d)
+        switch action {
+        case "shot":
+            guard let path = rest.first else { fail("hb screen \(d.name) shot FILE.png") }
+            let image = try screen.picture()
+            try DesktopControl.png(image, to: URL(fileURLWithPath: path))
+            print("\(path): \(image.width)×\(image.height)")
+        case "click":
+            let button = rest.contains("right") ? 1 : rest.contains("middle") ? 2 : 0
+            let held = rest.dropFirst(2).filter { !["left", "right", "middle", "double"].contains($0) }
+            try screen.click(place(0), button: button, count: rest.contains("double") ? 2 : 1, holding: held.isEmpty ? nil : held.joined(separator: "+"))
+        case "move": try screen.move(place(0))
+        case "drag": try screen.drag(from: place(0), to: place(2))
+        case "scroll":
+            let way = ["up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)][rest.count > 2 ? rest[2] : ""]
+            guard let way else { fail("hb screen \(d.name) scroll X Y up|down|left|right [NOTCHES]") }
+            let n = rest.count > 3 ? Int(rest[3]) ?? 3 : 3
+            try screen.scroll(at: place(0), right: way.0 * n, down: way.1 * n)
+        case "type": try screen.type(rest.joined(separator: " "))
+        case "key":
+            guard !rest.isEmpty else { fail("hb screen \(d.name) key KEYS...") }
+            for k in rest { try screen.keys(k) }
+        default: fail("no screen action \(action): hb help shows them.")
+        }
+    } catch { fail("\(error)") }
+
+case "mcp":
+    guard let hb = Bundle.main.executablePath else { fail("can't find hb itself.") }
+    MCP.serve(hb: hb)
+
 case "run", "exec":
     guard args.count >= 2 else { fail("hb run NAME COMMAND...") }
     run(find(args[0], in: await everything()), Array(args.dropFirst()))
 
 case "logs", "log":
     guard let name = args.first else { fail("hb logs NAME") }
-    docker(["logs", "-f", "--tail", "200", find(name, in: await everything()).c.id])
+    let id = find(name, in: await everything()).c.id
+    docker(lines(args).map { ["logs", "--tail", "\($0)", id] } ?? ["logs", "-f", "--tail", "200", id])
 
 case "open":
     guard let name = args.first else { fail("hb open NAME") }
@@ -301,23 +389,66 @@ case "start", "stop", "restart":
     guard let name = args.first else { fail("hb \(command) NAME") }
     let t = find(name, in: await everything())
     if command != "restart" { notForPods(t, "\(command)") }
-    guard dockerStatus([command, t.c.id]) == 0 else { fail("\(t.name) didn't \(command): hb logs \(t.name) shows why.") }
-    print("\(t.name): \(command == "stop" ? "stopped" : command == "start" ? "started" : "restarted")")
+    let temporary = command == "stop" && t.kind == .machine && Machines.Options(labels: t.c.labels).temporary
+    if temporary {
+        // Docker would delete it too, but not the image of a deleted snapshot it ran from.
+        // shortcut: one stopped another way (docker stop, the VM's) leaves that image; clean up in remove's way if that shows up.
+        do { try await Machines.remove(t.name) } catch { fail("\(t.name) didn't stop: \(error)") }
+    } else {
+        guard dockerStatus([command, t.c.id]) == 0 else { fail("\(t.name) didn't \(command): hb logs \(t.name) shows why.") }
+    }
+    print("\(t.name): \(temporary ? "stopped and deleted, as it was temporary" : command == "stop" ? "stopped" : command == "start" ? "started" : "restarted")")
 
 case "rm", "delete":
+    if let k = args.firstIndex(of: "--snapshot") {
+        guard k > 0, k + 1 < args.count else { fail("hb rm NAME --snapshot SNAPSHOT") }
+        do { try await Machines.deleteSnapshots(args[0], tag: args[k + 1]) } catch { fail("\(error)") }
+        print("\(args[0]): snapshot \(args[k + 1]) deleted")
+        break
+    }
     guard let name = args.first(where: { !$0.hasPrefix("-") }) else { fail("hb rm NAME") }
-    let t = find(name, in: await everything())
+    let all = await everything()
+    // A temporary machine is gone once it stops; its snapshots stay until this.
+    if !all.contains(where: { $0.name == name }), let s = try? await Machines.snapshots(name), !s.isEmpty {
+        do { try await Machines.deleteSnapshots(name) } catch { fail("\(error)") }
+        print("\(name): its \(s.count) snapshot\(s.count == 1 ? "" : "s") deleted")
+        break
+    }
+    let t = find(name, in: all)
     notForPods(t, "delete")
     if t.kind == .machine, !args.contains("-f"), !args.contains("--force") {
         guard isatty(0) == 1 else { fail("deleting a machine asks first; hb rm -f \(t.name) doesn't.") }
         print("Delete the machine \(t.name)? Everything in it outside /Users and /Volumes is deleted. [y/N] ", terminator: "")
         guard readLine()?.lowercased().hasPrefix("y") == true else { exit(1) }
     }
-    guard dockerStatus(["rm", "-f", t.c.id]) == 0 else { fail("couldn't delete \(t.name).") }
+    if t.kind == .machine {
+        do { try await Machines.remove(t.name) } catch { fail("couldn't delete \(t.name): \(error)") }
+        do { try await Machines.deleteSnapshots(t.name) } catch { fail("\(t.name) is deleted, but not its snapshots: \(error)") }
+    } else {
+        guard dockerStatus(["rm", "-f", t.c.id]) == 0 else { fail("couldn't delete \(t.name).") }
+    }
     print("\(t.name): deleted")
 
+case "snapshot":
+    guard let name = args.first else { fail("hb snapshot NAME [SNAPSHOT]") }
+    let t = find(name, in: await everything())
+    guard t.kind == .machine else { fail("\(t.name) isn't a machine: only machines have snapshots.") }
+    do { print("\(t.name): snapshot \(try await Machines.snapshot(t.name, tag: args.dropFirst().first)) made") } catch { fail("\(error)") }
+
+case "snapshots":
+    let s: [(machine: String, tag: String, created: String, size: String)]
+    do { s = try await Machines.snapshots(args.first) } catch { fail("\(error)") }
+    if s.isEmpty { print(args.first.map { "\($0) has no snapshots: hb snapshot \($0) makes one." } ?? "No snapshots: hb snapshot NAME makes one."); break }
+    table("SNAPSHOTS", s.map { [$0.machine, $0.tag, $0.created, $0.size] })
+
+case "rollback":
+    guard let name = args.first else { fail("hb rollback NAME [SNAPSHOT]") }
+    if let c = await everything().first(where: { $0.name == name }), c.machine == nil { fail("\(name) isn't a machine: only machines have snapshots.") }
+    do { print("\(name): back to snapshot \(try await Machines.rollback(name, to: args.dropFirst().first))") } catch { fail("\(error)") }
+    ready(find(name, in: await everything()))
+
 case "new", "create":
-    guard let name = args.first, !name.hasPrefix("-") else { fail("hb new NAME [DISTRO] [--intel]") }
+    guard let name = args.first, !name.hasPrefix("-") else { fail("hb new NAME [DISTRO] [--intel] [--temp] [--no-files] [--offline]") }
     guard Machines.isValidName(name) else { fail("a machine name is lowercase letters, digits and dashes, like my-box.") }
     if desktops.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
     let id = args.dropFirst().first { !$0.hasPrefix("-") } ?? "ubuntu"
@@ -328,10 +459,13 @@ case "new", "create":
     let intel = args.contains("--intel")
     let all = await everything()
     if all.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
-    print("Making \(name), \(distro.name)\(intel || distro.x86Only ? " (Intel)" : "")…")
-    do { try await Machines.create(name: name, distro: distro, x86: intel) } catch { fail("\(error)") }
+    let options = Machines.Options(temporary: args.contains("--temp"), files: !args.contains("--no-files"), network: !args.contains("--offline"))
+    let what = ((intel || distro.x86Only ? ["Intel"] : []) + describe(options)).joined(separator: ", ")
+    print("Making \(name), \(distro.name)\(what.isEmpty ? "" : " (\(what))")…")
+    do { try await Machines.create(name: name, distro: distro, x86: intel, options: options) } catch { fail("\(error)") }
     ready(find(name, in: await everything()))
-    print("Ready. hb shell \(name) opens it; it's also \(name).\(Harbor.domain).")
+    if !options.network { do { try await Machines.disconnect(name) } catch { fail("\(name) is still on its network: \(error)") } }
+    print("Ready. hb shell \(name) opens it\(options.network ? "; it's also \(name).\(Harbor.domain)" : "")\(options.temporary ? ". hb stop \(name) deletes it" : "").")
 
 default:
     // hb MACHINE [COMMAND...]: a machine's name works as a command of its own.
