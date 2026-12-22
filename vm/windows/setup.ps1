@@ -13,7 +13,7 @@ Get-ChildItem "$control\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}" -E
 & "$env:ProgramFiles\Harbor\vgpusrv.exe" -i
 # Tells Harbor how much memory Windows isn't using, so that it can take that back.
 & "$env:ProgramFiles\Harbor\blnsvr.exe" -i
-# The folders the Mac shares, at each start.
+# The folders the Mac shares, from each start on.
 Register-ScheduledTask 'Harbor shares' -Force -User SYSTEM -RunLevel Highest -Trigger (New-ScheduledTaskTrigger -AtStartup) `
     -Action (New-ScheduledTaskAction powershell '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\Program Files\Harbor\shares.ps1"') `
     -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0)

@@ -913,14 +913,17 @@ func fileBrowserUploads() async throws {
     await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
 }
 
-@Test func desktopsListTheFoldersTheyShare() throws {
-    // Windows reads the tags from the list; a folder that's gone is in neither.
-    let here = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: here.appendingPathComponent("My Code"), withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: here) }
+@Test func desktopsLinkTheFoldersTheyShare() throws {
+    let fm = FileManager.default, here = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: here) }
     var d = Desktop(name: "box", system: "windows", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
-    d.shares = [here.path + "/My Code", here.path + "/gone"]
-    let list = here.appendingPathComponent("shares.txt")
-    #expect(try Desktops.shareArguments(d, list: list) == ["--share", "My Code:\(here.path)/My Code"])
-    #expect(try String(contentsOf: list, encoding: .utf8) == "My Code\n")
+    d.shares = ["/Users/ada/My Code", "/Users/ada/Music"]
+    try Desktops.linkShares(d, in: here)
+    #expect(try fm.destinationOfSymbolicLink(atPath: here.path + "/My Code") == "/Users/ada/My Code")
+    // One goes, one now leads elsewhere under the same name, and what isn't Harbor's goes too.
+    d.shares = ["/Volumes/Music"]
+    try "".write(to: here.appendingPathComponent("stray"), atomically: true, encoding: .utf8)
+    try Desktops.linkShares(d, in: here)
+    #expect(try fm.contentsOfDirectory(atPath: here.path) == ["Music"])
+    #expect(try fm.destinationOfSymbolicLink(atPath: here.path + "/Music") == "/Volumes/Music")
 }

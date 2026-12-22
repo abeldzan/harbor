@@ -2,7 +2,7 @@
 // process becomes the VM, starts again when Linux restarts, and exits when it powers off; the app can come and go meanwhile (see screen.m).
 //
 //   harbor-desktop --name NAME --dir DIR --cpus N --memory MiB --kernel IMAGE --cmdline TEXT --disk PATH
-//                  [--initrd FILE] [--disk PATH]... [--readonly-disk PATH]... [--install-disk PATH]... [--share TAG:PATH]...
+//                  [--initrd FILE] [--disk PATH]... [--readonly-disk PATH]... [--install-disk PATH]... [--share TAG:PATH]... [--links DIR]
 //                  [--network HOST_IP/PREFIX] [--mac MAC] [--size WIDTHxHEIGHT] [--dpi N] [--refresh HZ]
 //
 // For Windows, --firmware FILE --firmware-vars FILE take the place of --kernel: UEFI firmware, and its own copy of the
@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
         int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1;
         const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
-        const char *disk[8], *share[24];
+        const char *disk[8], *share[24], *links = NULL;
         bool readonly[8], install[8];
         int disks = 0, shares = 0;
         for (int i = 1; i < argc; i += 2) {
@@ -132,6 +132,7 @@ int main(int argc, char **argv) {
             else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk") || !strcmp(flag, "--install-disk")) && disks < 8)
                 readonly[disks] = flag[2] == 'r', install[disks] = flag[2] == 'i', disk[disks++] = value;
             else if (!strcmp(flag, "--share") && shares < 24) share[shares++] = value;
+            else if (!strcmp(flag, "--links")) links = value;
             else if (!strcmp(flag, "--network")) network = value;
             else if (!strcmp(flag, "--mac")) { struct ether_addr *m = ether_aton(value); if (!m) return fail(flag, -1); mac = *m; }
             else if (!strcmp(flag, "--size")) { if (sscanf(value, "%dx%d", &width, &height) != 2) return fail(flag, -1); }
@@ -225,6 +226,15 @@ int main(int argc, char **argv) {
             // Simplified: each Linux user sees the Mac's files as their own, since the two don't have the same user ids.
             krun_fs_device_set_permission_semantics(fs, KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED, &err);
             check("share", err);
+            krun_device_manager_add(devices, fs);
+        }
+        if (links) {  // The folders the Mac shares, each a link in DIR, which Harbor makes and removes while this runs.
+            KrunFsDevice fs = krun_fs_device_new(KRUN_STR("Mac"), KRUN_PATH(links), &err);
+            check("links", err);
+            krun_fs_device_set_permission_semantics(fs, KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED, &err);
+            check("links", err);
+            krun_fs_device_set_root_links(fs, true, &err);
+            check("links", err);
             krun_device_manager_add(devices, fs);
         }
         unlink(file(@"ssh.sock"));

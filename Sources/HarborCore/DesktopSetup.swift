@@ -94,7 +94,8 @@ enum DesktopSetup {
 
         """
 
-    /// Each folder the Mac shares in /media/<user>/<its tag> (Desktops.shareTags), where Files shows it as a drive. Older
+    /// What the Mac shares in /media/<user>/<its tag>, where Files shows it as a drive: "Mac", which has the folders of
+    /// the desktop's settings in it (Desktops.linkShares), and in older desktops each of those by its own tag. Older
     /// desktops have all of the Mac's, where they are on the Mac, and a link to the user's own in their home. A missing
     /// share doesn't hold up the boot.
     static func mounts(_ d: Desktop, _ root: String = "") -> String {

@@ -216,7 +216,7 @@ struct DesktopSettings: View {
                         Image(systemName: "folder").foregroundStyle(.secondary)
                         VStack(alignment: .leading) {
                             Text(share.path).lineLimit(1).truncationMode(.middle)
-                            Text(d.isWindows ? "A drive named \(share.tag)" : "/media/\(d.user)/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(d.isWindows ? "Z:\\\(share.tag)" : "/media/\(d.user)/Mac/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                         Spacer()
                         Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }
@@ -229,11 +229,7 @@ struct DesktopSettings: View {
             } header: {
                 Text("Shared Folders")
             } footer: {
-                VStack(alignment: .leading) {
-                    Text("Only the folders here are shared. \(d.isWindows ? "File Explorer shows each as a drive, in This PC" : "Files in Linux shows each as a drive").")
-                    // A running desktop can't be given another folder.
-                    if state != .stopped { restartNote }
-                }
+                Text("Only the folders here are shared, and \(d.name) has them as soon as they are. \(d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC" : "Files in Linux shows them in the drive Mac").")
             }
             Section {
                 LabeledContent("Status", value: status)
@@ -270,7 +266,12 @@ struct DesktopSettings: View {
         })
     }
 
-    private func setShares(_ paths: [String]) { setting(\.shares).wrappedValue = paths.isEmpty ? nil : paths }
+    /// Not through `setting`: a desktop gets and loses folders while it runs.
+    private func setShares(_ paths: [String]) {
+        var d = desktop
+        d.shares = paths.isEmpty ? nil : paths
+        model.save(d)
+    }
 
     private func addFolders() {
         let panel = NSOpenPanel()

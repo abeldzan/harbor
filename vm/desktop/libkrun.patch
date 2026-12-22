@@ -3199,6 +3199,223 @@ index 10ab92a..cd38d02 100644
              // Take ownership of port queues - they are moved to the port.
              let rx_queue = self.queues[rx_idx]
                  .take()
+diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
+index 75720dd..4e93865 100644
+--- a/src/devices/src/virtio/fs/device.rs
++++ b/src/devices/src/virtio/fs/device.rs
+@@ -281,6 +281,16 @@ impl Fs {
+         false
+     }
+ 
++    /// See `passthrough::Config::root_links`, which only the macOS passthrough has.
++    pub fn set_root_links(&mut self, root_links: bool) -> bool {
++        #[cfg(target_os = "macos")]
++        if let Some(cfg) = self.passthrough_cfg.as_mut() {
++            cfg.root_links = root_links;
++            return true;
++        }
++        !root_links
++    }
++
+     pub fn set_cache_policy(&mut self, policy: CachePolicy) -> bool {
+         let Some(cfg) = self.passthrough_cfg.as_mut() else {
+             return false;
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index c2c9836..6932955 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -5,10 +5,12 @@
+ use std::collections::BTreeMap;
+ use std::collections::HashMap;
+ use std::collections::btree_map;
+-use std::ffi::{CStr, CString};
+-use std::fs::File;
++use std::ffi::{CStr, CString, OsStr};
++use std::fs::{self, File};
+ use std::io;
+ use std::mem::{MaybeUninit, offset_of, size_of};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::MetadataExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::os::unix::net::UnixListener;
+ use std::path::{Path, PathBuf};
+@@ -752,6 +754,13 @@ pub struct Config {
+ 
+     /// The owner that `PermissionSemantics::LinuxSimplifiedFixedOwner` reports for every file.
+     pub fixed_owner: Option<(u32, u32)>,
++
++    /// Whether the root directory is a set of links the host makes, each of which the guest sees
++    /// as what it points to, so that the host can share and unshare directories while the guest
++    /// runs. The guest can't change the root directory itself.
++    ///
++    /// The default is `false`.
++    pub root_links: bool,
+ }
+ 
+ impl Config {
+@@ -780,6 +789,7 @@ impl Default for Config {
+             export_table: None,
+             semantics: PermissionSemantics::LinuxComplete,
+             fixed_owner: None,
++            root_links: false,
+         }
+     }
+ }
+@@ -872,12 +882,25 @@ impl PassthroughFs {
+         Ok(InodeHandle::Path(cstr))
+     }
+ 
++    /// A link in the root of `Config::root_links` leads anywhere on the host, so only the host
++    /// makes them.
++    fn check_not_links(&self, dir: Inode) -> io::Result<()> {
++        if self.cfg.root_links && dir == fuse::ROOT_ID {
++            return Err(linux_error(io::Error::from_raw_os_error(libc::EROFS)));
++        }
++        Ok(())
++    }
++
+     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
+         debug!(
+             "name_to_path: parent={} name={}",
+             parent,
+             name.to_string_lossy()
+         );
++        // The path is the host's to resolve: these would lead out of the shared directory.
++        if name.to_bytes() == b".." || name.to_bytes().contains(&b'/') {
++            return Err(einval());
++        }
+         let data = self
+             .inodes
+             .read()
+@@ -1168,6 +1191,7 @@ impl PassthroughFs {
+         name: &CStr,
+         flags: libc::c_int,
+     ) -> io::Result<()> {
++        self.check_not_links(parent)?;
+         let ihandle = self.inode_to_handle(parent, true)?;
+ 
+         let (fd, close_fd) = match ihandle {
+@@ -1618,7 +1642,12 @@ impl FileSystem for PassthroughFs {
+             .cloned()
+             .ok_or_else(ebadf)?;
+ 
+-        let c_path = self.name_to_path(parent, name)?;
++        let mut c_path = self.name_to_path(parent, name)?;
++        if self.cfg.root_links && parent == fuse::ROOT_ID {
++            let target = fs::metadata(OsStr::from_bytes(c_path.as_bytes())).map_err(linux_error)?;
++            c_path = CString::new(format!("/.vol/{}/{}", target.dev(), target.ino()))
++                .map_err(|_| einval())?;
++        }
+         let st = lstat(&ctx, self.cfg.ownership(), &c_path, false)?;
+ 
+         debug!(
+@@ -1722,6 +1751,7 @@ impl FileSystem for PassthroughFs {
+         umask: u32,
+         extensions: Extensions,
+     ) -> io::Result<Entry> {
++        self.check_not_links(parent)?;
+         let c_path = self.name_to_path(parent, name)?;
+ 
+         let (host_mode, complete) = match self.cfg.semantics {
+@@ -1878,6 +1908,7 @@ impl FileSystem for PassthroughFs {
+         umask: u32,
+         extensions: Extensions,
+     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
++        self.check_not_links(parent)?;
+         let c_path = self.name_to_path(parent, name)?;
+ 
+         let flags = self.parse_open_flags(flags as i32);
+@@ -2254,6 +2285,8 @@ impl FileSystem for PassthroughFs {
+             return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+         }
+ 
++        self.check_not_links(olddir)?;
++        self.check_not_links(newdir)?;
+         let old_cpath = self.name_to_path(olddir, oldname)?;
+         let new_cpath = self.name_to_path(newdir, newname)?;
+ 
+@@ -2366,6 +2399,7 @@ impl FileSystem for PassthroughFs {
+         umask: u32,
+         extensions: Extensions,
+     ) -> io::Result<Entry> {
++        self.check_not_links(parent)?;
+         match self.cfg.semantics {
+             PermissionSemantics::LinuxComplete => {
+                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
+@@ -2384,6 +2418,7 @@ impl FileSystem for PassthroughFs {
+         newparent: Inode,
+         newname: &CStr,
+     ) -> io::Result<Entry> {
++        self.check_not_links(newparent)?;
+         let orig_c_path = match self.inode_to_handle(inode, false)? {
+             InodeHandle::Path(c_path) => c_path,
+             InodeHandle::Fd(_) => return Err(ebadf()),
+@@ -2407,6 +2442,7 @@ impl FileSystem for PassthroughFs {
+         name: &CStr,
+         extensions: Extensions,
+     ) -> io::Result<Entry> {
++        self.check_not_links(parent)?;
+         let c_path = self.name_to_path(parent, name)?;
+ 
+         // Safe because this doesn't modify any memory and we check the return value.
+@@ -3177,6 +3213,57 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_share_of_links_follows_them_and_keeps_its_root() {
++        let dir = std::env::temp_dir().join(format!("libkrun-links-{}", std::process::id()));
++        fs::create_dir_all(dir.join("links")).unwrap();
++        fs::create_dir_all(dir.join("shared")).unwrap();
++        fs::write(dir.join("shared/file"), b"contents").unwrap();
++        let cfg = Config {
++            root_dir: dir.join("links"),
++            root_links: true,
++            ..Default::default()
++        };
++        let share = Share {
++            dir: dir.clone(),
++            fs: PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap(),
++        };
++        share.fs.init(FsOptions::empty()).unwrap();
++        let lookup =
++            |parent, name: &str| share.fs.lookup(CTX, parent, &CString::new(name).unwrap());
++
++        assert_eq!(
++            lookup(fuse::ROOT_ID, "Shared")
++                .err()
++                .unwrap()
++                .raw_os_error(),
++            Some(libc::ENOENT)
++        );
++        std::os::unix::fs::symlink(dir.join("shared"), dir.join("links/Shared")).unwrap();
++        let shared = lookup(fuse::ROOT_ID, "Shared").unwrap();
++        assert_eq!(shared.attr.st_mode & libc::S_IFMT, libc::S_IFDIR);
++        assert_eq!(lookup(shared.inode, "file").unwrap().attr.st_size, 8);
++        assert!(lookup(shared.inode, "..").is_err());
++
++        let escape = share
++            .fs
++            .symlink(CTX, c"/", fuse::ROOT_ID, c"all", Extensions::default());
++        assert_eq!(escape.err().unwrap().raw_os_error(), Some(libc::EROFS));
++        assert!(share.fs.unlink(CTX, fuse::ROOT_ID, c"Shared").is_err());
++        assert!(
++            share
++                .fs
++                .rename(CTX, shared.inode, c"file", fuse::ROOT_ID, c"file", 0)
++                .is_err()
++        );
++        assert!(
++            share
++                .fs
++                .mkdir(CTX, shared.inode, c"made", 0o755, 0, Extensions::default())
++                .is_ok()
++        );
++    }
++
+     #[test]
+     fn read_only_share_lists_existing_special_files() {
+         let share = Share::with_file("data");
 diff --git a/src/devices/src/virtio/gpu/device.rs b/src/devices/src/virtio/gpu/device.rs
 index 373fdbf..91ff6fb 100644
 --- a/src/devices/src/virtio/gpu/device.rs
@@ -7786,7 +8003,7 @@ index ae0a6a6..da5c0ca 100644
  vhost-user = ["devices/vhost-user", "dep:krun_display"]
  timesync = ["devices/timesync"]
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 2f9dd87..18d7b04 100644
+index 2f9dd87..f243d87 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -20,9 +20,12 @@ use std::sync::atomic::AtomicI32;
@@ -7941,7 +8158,31 @@ index 2f9dd87..18d7b04 100644
              device.attach(&mut ctx)?;
          }
          Ok(())
-@@ -1568,6 +1597,95 @@ impl<'vmm> AttachDevice<'vmm> for RngDevice {
+@@ -807,6 +836,23 @@ impl<'vmm> FsDevice<'vmm> {
+         Ok(())
+     }
+ 
++    /// Make the shared directory a set of links, before attaching this device.
++    ///
++    /// The guest sees each symbolic link in the shared directory as the file or directory it
++    /// points to, anywhere on the host, so that the host can share and unshare directories
++    /// while the guest runs. The guest can't create, rename or remove anything in the shared
++    /// directory itself. A directory the host unlinks stays reachable to a guest that still
++    /// holds it. Only on macOS hosts: elsewhere this returns `ConfigurationError::InvalidArg`.
++    pub fn set_root_links(&mut self, root_links: bool) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_root_links(root_links) {
++            return Err(ConfigurationError::invalid_arg(
++                "root_links",
++                "this device can't share a directory of links on this host",
++            ));
++        }
++        Ok(())
++    }
++
+     /// Select guest file-data caching before attaching this device.
+     ///
+     /// Defaults to `Auto`, which uses close-to-open consistency. `Never` forwards file-data
+@@ -1568,6 +1614,95 @@ impl<'vmm> AttachDevice<'vmm> for RngDevice {
      }
  }
  
@@ -8037,7 +8278,7 @@ index 2f9dd87..18d7b04 100644
  /// A virtio RTC providing UTC, TAI and monotonic clocks on Linux hosts.
  ///
  /// Adding this device disables the legacy RTC. The guest kernel must have a
-@@ -2366,7 +2484,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
+@@ -2366,7 +2501,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
      #[cfg_attr(feature = "ffi", ffier(skip))]
      fn requirements(&self) -> DeviceRequirements {
          DeviceRequirements {
