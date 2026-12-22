@@ -42,6 +42,7 @@ ninja -C $DXMT/build >/dev/null
 
 VIRGL=build/virglrenderer-3d
 source_of $VIRGL https://github.com/utmapp/virglrenderer dd0652b13e589c4c124ea79123a3adcd85173f4f
+git -C $VIRGL checkout -qf . && git -C $VIRGL apply "$R/vm/desktop/virglrenderer-windows.patch"
 [ -f $VIRGL/build/build.ninja ] || PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig" meson setup $VIRGL/build $VIRGL --prefix="$R/build/virglrenderer-3d-prefix" \
     --libdir=lib -Dneptune=true -Drender-server-mode=thread -Drender-server-worker=thread -Dbuildtype=release -Db_ndebug=false >/dev/null
 ninja -C $VIRGL/build install >/dev/null

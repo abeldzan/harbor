@@ -1,0 +1,24 @@
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index eec0f73..f1d96e5 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1291,10 +1291,16 @@ npt_context_destroy(struct npt_context *ctx)
+ 
+    npt_async_create_fini(ctx);
+ 
+-   /* Guests are expected to release every COM object before context
+-    * teardown.  Free any straggler entries to plug a guest leak. */
++   /* A guest process that is killed never releases its COM objects, and
++    * each device it leaves keeps its threads and memory.  Release them as
++    * the guest would have, one per registration. */
+    hash_table_foreach(ctx->object_table, entry) {
+-      free(entry->data);
++      struct npt_object *e = entry->data;
++      const uint64_t id = e->id;
++      uint32_t regs = MAX2(e->regs, 1);
++      e->pending = NULL; /* its job was dropped above */
++      while (regs--)
++         npt_context_release_object(ctx, id);
+    }
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+    hash_table_foreach(ctx->identity_table, entry) {
