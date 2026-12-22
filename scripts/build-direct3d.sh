@@ -36,6 +36,7 @@ fi
 
 DXMT=build/dxmt
 source_of $DXMT https://github.com/utmapp/dxmt 1fe2e752c98207518a99c9322482f63ebb9f0232
+git -C $DXMT checkout -qf . && git -C $DXMT apply "$R/vm/desktop/dxmt.patch"
 git -C $DXMT submodule update -q --init --depth 1 include/native/directx
 [ -f $DXMT/build/build.ninja ] || meson setup $DXMT/build $DXMT -Dnative_llvm_path="$R/$LLVM/prefix" --buildtype release >/dev/null
 ninja -C $DXMT/build >/dev/null
@@ -52,7 +53,7 @@ install -m 755 build/virglrenderer-3d-prefix/lib/libvirglrenderer.1.dylib $DXMT/
 install_name_tool -id @rpath/libvirglrenderer.1.dylib -change "$(brew --prefix)/opt/libepoxy/lib/libepoxy.0.dylib" @rpath/libepoxy.0.dylib "$OUT/libvirglrenderer.1.dylib" 2>/dev/null
 for f in "$OUT"/*.dylib; do strip -x "$f" 2>/dev/null; codesign -f -s - "$f" 2>/dev/null; done
 cp $LLVM/llvm-15.0.7.src/LICENSE.TXT build/desktop/licenses/LLVM
-{ echo "libdxmt-native.dylib is DXMT, unchanged, from https://github.com/utmapp/dxmt/tree/$(git -C $DXMT rev-parse HEAD), built by"
+{ echo "libdxmt-native.dylib is DXMT, https://github.com/utmapp/dxmt/tree/$(git -C $DXMT rev-parse HEAD), with vm/desktop/dxmt.patch, built by"
   echo "scripts/build-direct3d.sh of https://github.com/abeldzan/harbor. Another build of it can take its place."; echo
   cat $DXMT/LICENSE $DXMT/LICENSE.OLD $DXMT/COPYING.LIB; } > build/desktop/licenses/DXMT
 cp $VIRGL/COPYING build/desktop/licenses/virglrenderer-windows

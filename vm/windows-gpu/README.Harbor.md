@@ -32,7 +32,8 @@ builds them, on x64 Windows runners:
 - [`windows-gpu.yml`](../../.github/workflows/windows-gpu.yml): the kernel
   driver, `viogpu3d.sys`, alone.
 - [`windows-gpu-umd.yml`](../../.github/workflows/windows-gpu-umd.yml): the
-  user-mode Direct3D and Vulkan drivers, from a Mesa fork, and the whole
+  user-mode Direct3D and Vulkan drivers, from a Mesa fork with `mesa.patch`
+  (a flush waits for the GPU, or windows lose parts of what they drew), and the whole
   package, `viogpu3d-package-arm64`, signed with a test certificate made for
   that run. `scripts/build-windows.sh` puts it in the app; a new run needs its
   number and checksum there.

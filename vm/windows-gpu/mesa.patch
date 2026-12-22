@@ -1,0 +1,113 @@
+diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
+index 43541ff..a56a733 100644
+--- a/src/virtio/neptune/triton/tritonDxgi.c
++++ b/src/virtio/neptune/triton/tritonDxgi.c
+@@ -232,7 +232,7 @@ tritonGateTraceMs(void)
+    return (int)npt_env.present_gate_trace_ms;
+ }
+ 
+-static void
++void
+ tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait)
+ {
+    if (!pD->pCtx1)
+diff --git a/src/virtio/neptune/triton/tritonDxgi.h b/src/virtio/neptune/triton/tritonDxgi.h
+index 79c6d63..3ae6ade 100644
+--- a/src/virtio/neptune/triton/tritonDxgi.h
++++ b/src/virtio/neptune/triton/tritonDxgi.h
+@@ -25,6 +25,10 @@ extern "C" {
+ void tritonInstallDXGIFuncs(PTRITON_DEVICE pD,
+                             const D3D10DDIARG_CREATEDEVICE *pArgs);
+ 
++/* Submit the immediate context and, with arm and wait, block until the GPU
++ * has finished.  Takes presentLock. */
++void tritonPresentFlushAndGate(PTRITON_DEVICE pD, BOOL arm, BOOL wait);
++
+ #ifdef __cplusplus
+ } /* extern "C" */
+ #endif
+diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
+index 6297e75..a2d897d 100644
+--- a/src/virtio/neptune/triton/tritonResource.c
++++ b/src/virtio/neptune/triton/tritonResource.c
+@@ -9,6 +9,7 @@
+ 
+ #include "triton.h"
+ #include "triton_log.h"
++#include "tritonDxgi.h"
+ #include "tritonPresent.h"
+ #include "tritonSharedBridge.h"
+ #include "npt_shared_texture.h"          /* shared format + export helpers */
+@@ -1045,6 +1046,6 @@ tritonReleaseResource(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, HANDLE h)
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
+     (void)hRes;
+     (void)h;
+-    if (pD && pD->pCtx1)
+-        ID3D11DeviceContext1_Flush(pD->pCtx1);
++    if (pD)
++        tritonPresentFlushAndGate(pD, TRUE /* arm */, TRUE /* wait */);
+ }
+diff --git a/src/virtio/neptune/triton/tritonView.c b/src/virtio/neptune/triton/tritonView.c
+index 7970564..bacbffd 100644
+--- a/src/virtio/neptune/triton/tritonView.c
++++ b/src/virtio/neptune/triton/tritonView.c
+@@ -15,6 +15,7 @@
+ 
+ #include "triton.h"
+ #include "triton_log.h"
++#include "tritonDxgi.h"
+ 
+ /* ---------- per-resource view list + rotation support ---------- */
+ 
+@@ -300,12 +301,16 @@ tritonClearDepthStencilView(D3D10DDI_HDEVICE hDevice,
+     ID3D11DeviceContext1_ClearDepthStencilView(pD->pCtx1, v->pDSV, Flags, Depth, Stencil);
+ }
+ 
++/* The runtime signals its shared fences and keyed mutexes right after a
++ * flush, and the kernel can't see that the host's GPU is still busy.  Unless
++ * the flush waits for it, DWM copies a surface before it is drawn, and what
++ * it missed stays missing. */
+ void APIENTRY
+ tritonFlush(D3D10DDI_HDEVICE hDevice)
+ {
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD || !pD->pCtx1) return;
+-    ID3D11DeviceContext1_Flush(pD->pCtx1);
++    tritonPresentFlushAndGate(pD, TRUE /* arm */, TRUE /* wait */);
+ }
+ 
+ BOOL APIENTRY
+@@ -314,7 +319,7 @@ tritonFlush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
+     (void)FlushFlags;
+     PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+     if (!pD || !pD->pCtx1) return FALSE;
+-    ID3D11DeviceContext1_Flush(pD->pCtx1);
++    tritonPresentFlushAndGate(pD, TRUE /* arm */, TRUE /* wait */);
+     return TRUE;
+ }
+ 
+@@ -888,21 +893,11 @@ TR_CALC_PRIVATE_SIZE(tritonCalcPrivateRenderTargetViewSize_WDDM2_0, TRITON_RTVIE
+ TR_CALC_PRIVATE_SIZE(tritonCalcPrivateUAVSize_WDDM2_0, TRITON_UAVIEW,
+                      const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW *pArgs)
+ 
+-/* WDDM 2.0 Flush(ContextType, FlushFlags).
+- *
+- * ContextType is the DDI's D3DWDDM2_0DDI_CONTEXTTYPE_FLAG bit flag, which
+- * is NOT value-equal to D3D11_CONTEXT_TYPE at COPY/VIDEO (DDI COPY=4 would
+- * cast to VIDEO; DDI VIDEO=8 is out of range); convert via
+- * tritonContextFlagToEnum rather than cast. Falls back to the 11.1 flush
+- * (ignores ContextType) if Neptune doesn't expose Context3. */
++/* WDDM 2.0 Flush(ContextType, FlushFlags).  The host runs one immediate
++ * context, so every ContextType is the whole flush. */
+ BOOL APIENTRY
+ tritonFlush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
+ {
+-    PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
+-    if (!pD) return FALSE;
+-    if (pD->pCtx3) {
+-        ID3D11DeviceContext3_Flush1(pD->pCtx3, tritonContextFlagToEnum(ContextType), NULL);
+-        return TRUE;
+-    }
++    (void)ContextType;
+     return tritonFlush11_1(hDevice, FlushFlags);
+ }
