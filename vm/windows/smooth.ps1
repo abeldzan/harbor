@@ -5,6 +5,8 @@ $at = "$env:ProgramFiles\Harbor"
 $key = 'HKCU:\Control Panel\Cursors'
 Set-ItemProperty $key IBeam "$at\ibeam.cur" -Type ExpandString
 Set-ItemProperty $key Crosshair "$at\crosshair.cur" -Type ExpandString
+# File Explorer opens on This PC, where the folders the Mac shares are, as drives.
+Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' LaunchTo 1 -Type DWord
 
 # The mouse's driver only knows whole notches of a wheel, so Harbor sends scrolling to this program, which also
 # copies the clipboard each way.
