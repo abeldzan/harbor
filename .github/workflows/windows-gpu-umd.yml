@@ -36,6 +36,11 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
           call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          rem Mesa's Windows build wants clang-cl (plain MSVC cl can't enable C11 atomics); it uses the MSVC headers/libs from vcvars.
+          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+          set "CC=clang-cl"
+          set "CXX=clang-cl"
+          clang-cl --version || exit /b 1
           cd mesa
           meson setup build ^
             -Dneptune=true -Dnpt_wine=false -Dnpt_umd=ddi -Dnpt_umd_version=%UMD_VERSION% ^
