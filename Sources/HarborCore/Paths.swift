@@ -4,7 +4,7 @@ public enum Harbor {
     public static let name = "harbor"
     /// Every container gets `<name>.harbor.local`; compose services also get `<service>.<project>.harbor.local`.
     public static let domain = "harbor.local"
-    public static let version = "0.1.0"
+    public static let version = "0.1.1"
 
     public static var root: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".harbor")
