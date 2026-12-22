@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds build/vm/windows: what the app needs to install and run Windows (WindowsSetup.swift), besides Windows itself,
 # which each user's app downloads from Microsoft. UEFI firmware (EDK2, as Ubuntu builds it), the virtio drivers for
-# Windows on ARM that Red Hat builds and Microsoft signs, WinFsp, and Harbor's own files (vm/windows).
+# Windows on ARM that Red Hat builds and Microsoft signs, WinFsp, Harbor's GPU driver, and Harbor's own files
+# (vm/windows).
 set -eu
 cd "$(dirname "$0")/.."
 OUT=build/vm/windows CACHE=build/windows-downloads
@@ -19,6 +20,11 @@ get https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
     36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19 winfsp.msi
 get https://raw.githubusercontent.com/winfsp/winfsp/v2.2/License.txt \
     68ae2fa9d8e6110ebdc9a236beecf118e279f8a26530daf09c9e682c231f7879 winfsp-license.txt
+# Harbor's GPU driver (vm/windows-gpu), which GitHub builds: its kernel half needs Microsoft's compiler.
+# shortcut: GitHub keeps it for 90 days, and only gives it to someone logged in; put it in a release before others build this
+GPU=$CACHE/viogpu3d RUN=51145249172
+[ -d "$GPU" ] || { gh run download "$RUN" -R abeldzan/harbor -n viogpu3d-package-arm64 -D "$GPU.part" && mv "$GPU.part/package" "$GPU" && rm -rf "$GPU.part"; }
+[ "$(cd "$GPU" && LC_ALL=C && export LC_ALL && cat * | shasum -a 256 | cut -c1-64)" = fd1b18e9a81210c68846c1a793e628ceadea32675241efad9016becd80352f39 ] || { echo "$GPU: checksum mismatch (run $RUN)" >&2; exit 1; }
 
 [ ! -d "$OUT.part" ] || chmod -R u+w "$OUT.part"  # the disc's files are read-only
 rm -rf "$OUT.part"
@@ -37,6 +43,9 @@ for d in Balloon NetKVM viofs viogpudo vioinput viorng vioserial viostor; do
     cp -R "$TMP/$d/w11/ARM64" "$OUT.part/drivers/$d"
 done
 tar -xOf "$CACHE/virtio-win.iso" virtio-win_license.txt > "$OUT.part/licenses/virtio-win"
+mkdir "$OUT.part/gpu"
+for f in "$GPU"/*; do case $f in *.pdb) ;; *) cp "$f" "$OUT.part/gpu/";; esac; done
+cp vm/windows-gpu/LICENSE "$OUT.part/licenses/viogpu3d"
 cp vm/windows/* "$CACHE/winfsp.msi" "$OUT.part/guest/"
 cp "$CACHE/winfsp-license.txt" "$OUT.part/licenses/winfsp"
 (cd "$OUT.part/guest" && perl -pi -e 's/\r?\n/\r\n/' *.cmd *.ini *.ps1 *.txt)  # Windows' line ends

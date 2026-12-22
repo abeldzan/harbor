@@ -608,6 +608,7 @@ func fileBrowserUploads() async throws {
     #expect(DesktopSetup.omarchyFinish(x86, key: "k").contains("fex-emu/Config.json"))  // seccomp filters need it
     let old = #"{"name":"a","system":"ubuntu","user":"u","cpus":2,"memoryMiB":4096,"net":1,"sharesFiles":true}"#
     #expect(try !JSONDecoder().decode(Desktop.self, from: Data(old.utf8)).isX86)
+    #expect(try JSONDecoder().decode(Desktop.self, from: Data(old.utf8)).gpu == nil)  // one without the driver keeps its old card
     #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
 }
 

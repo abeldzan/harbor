@@ -28,7 +28,7 @@ enum WindowsSetup {
     }
 
     /// Makes the disk that installs Windows, in `folder`: a volume Windows PE starts from, and one with the image.
-    static func makeInstaller(_ disk: URL, image: URL, answers: String, in folder: URL) throws {
+    static func makeInstaller(_ disk: URL, image: URL, answers: String, gpu: Bool, in folder: URL) throws {
         let fm = FileManager.default, files = try files(), guest = files.appendingPathComponent("guest")
         let tool = Bundle.main.executableURL!.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("harbor-wim")
         guard fm.isExecutableFile(atPath: tool.path) else { throw VM.Failure("harbor-wim is missing from the app.") }
@@ -50,6 +50,10 @@ enum WindowsSetup {
         for driver in try fm.contentsOfDirectory(atPath: drivers.path) {
             let from = drivers.appendingPathComponent(driver)
             for name in try fm.contentsOfDirectory(atPath: from.path) { added.append("\(from.appendingPathComponent(name).path)=/harbor/drivers/\(driver)/\(name)") }
+        }
+        if gpu {
+            let from = files.appendingPathComponent("gpu")
+            for name in try fm.contentsOfDirectory(atPath: from.path) { added.append("\(from.appendingPathComponent(name).path)=/harbor/gpu/\(name)") }
         }
         try run(tool, ["boot", image.path, "3", pe.path] + added, "unpack Windows")
 

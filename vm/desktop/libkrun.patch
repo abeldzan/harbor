@@ -1,3 +1,40 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 064f70f..7842893 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1357,8 +1357,6 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+ [[package]]
+ name = "rutabaga_gfx"
+ version = "0.1.90"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f"
+ dependencies = [
+  "cfg-if",
+  "libc",
+diff --git a/Cargo.toml b/Cargo.toml
+index fb39104..a37a205 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,3 +36,7 @@ ffier-builtins = "0.4.1"
+ [profile.release]
+ #panic = "abort"
+ lto = true
++
++# Harbor: with Neptune, virglrenderer's Direct3D (vm/desktop/rutabaga.patch).
++[patch.crates-io]
++rutabaga_gfx = { path = "../rutabaga" }
+diff --git a/include/libkrun.h b/include/libkrun.h
+index a5fcc02..3f571a5 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -371,6 +371,7 @@ typedef struct {
+ #define KRUN_GPU_CAPSET_VENUS 16
+ #define KRUN_GPU_CAPSET_CROSS_DOMAIN 32
+ #define KRUN_GPU_CAPSET_DRM 64
++#define KRUN_GPU_CAPSET_NEPTUNE 128
+ #define KRUN_GPU_CAPSET_GFXSTREAM_GLES 256
+ 
+ /* ========================================================================
 diff --git a/src/arch/src/aarch64/acpi.rs b/src/arch/src/aarch64/acpi.rs
 new file mode 100644
 index 0000000..5ba4043
@@ -3854,7 +3891,7 @@ index c252a26..31978dd 100644
  pub(crate) mod virtio_gpu;
  mod worker;
 diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
-index 7559a00..65034b6 100644
+index 7559a00..5265758 100644
 --- a/src/devices/src/virtio/gpu/virtio_gpu.rs
 +++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
 @@ -1,4 +1,4 @@
@@ -3863,6 +3900,23 @@ index 7559a00..65034b6 100644
  #[cfg(target_os = "linux")]
  use std::env;
  #[cfg(target_os = "linux")]
+@@ -26,11 +26,11 @@ use nix::sys::stat::fstat;
+ #[cfg(target_os = "linux")]
+ use rutabaga_gfx::{RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_PATH_TYPE_GPU, RutabagaPath};
+ use rutabaga_gfx::{
+-    RUTABAGA_CAPSET_VENUS, RUTABAGA_HANDLE_TYPE_MEM_DMABUF, RUTABAGA_HANDLE_TYPE_MEM_SHM,
+-    RUTABAGA_MAP_ACCESS_MASK, RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW,
+-    RUTABAGA_MAP_ACCESS_WRITE, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D, ResourceCreateBlob,
+-    Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaDescriptor, RutabagaFence,
+-    RutabagaFenceHandler, RutabagaIovec, RutabagaResult, Transfer3D, VirtioFsLookup,
++    RUTABAGA_CAPSET_NEPTUNE, RUTABAGA_CAPSET_VENUS, RUTABAGA_HANDLE_TYPE_MEM_DMABUF,
++    RUTABAGA_HANDLE_TYPE_MEM_SHM, RUTABAGA_MAP_ACCESS_MASK, RUTABAGA_MAP_ACCESS_READ,
++    RUTABAGA_MAP_ACCESS_RW, RUTABAGA_MAP_ACCESS_WRITE, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D,
++    ResourceCreateBlob, Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaDescriptor,
++    RutabagaFence, RutabagaFenceHandler, RutabagaIovec, RutabagaResult, Transfer3D, VirtioFsLookup,
+ };
+ #[cfg(target_os = "macos")]
+ use utils::worker_message::WorkerMessage;
 @@ -39,7 +39,10 @@ use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
  use super::{GpuError, Result};
  use crate::display::{DisplayInfo, edid_bytes, query_displays};
@@ -3951,15 +4005,28 @@ index 7559a00..65034b6 100644
      fence_state: Arc<Mutex<FenceState>>,
      #[cfg(target_os = "macos")]
      map_sender: Sender<WorkerMessage>,
-@@ -444,6 +487,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -388,7 +431,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         let fence =
+             Self::create_fence_handler(mem, queue_ctl.clone(), fence_state.clone(), interrupt);
+ 
+-        let venus = config.capset_mask & (1 << RUTABAGA_CAPSET_VENUS) != 0;
++        let venus = config.capset_mask
++            & ((1 << RUTABAGA_CAPSET_VENUS) | (1 << RUTABAGA_CAPSET_NEPTUNE))
++            != 0;
+         let use_render_server =
+             config.use_render_server || venus || config.render_server_fd.is_some();
+         // Rutabaga selects the renderer and sets NO_VIRGL for nonempty masks.
+@@ -444,6 +489,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
          display_backend: &mut impl DisplayBackend<Context = B>,
      ) -> Self {
          let fence_state = Arc::new(Mutex::new(Default::default()));
-+        let mut plain_2d = config.capset_mask & !(1 << RUTABAGA_CAPSET_VENUS) == 0;
++        let mut plain_2d = config.capset_mask
++            & !((1 << RUTABAGA_CAPSET_VENUS) | (1 << RUTABAGA_CAPSET_NEPTUNE))
++            == 0;
  
          let rutabaga = match Self::create_rutabaga(
              mem.clone(),
-@@ -458,6 +502,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -458,6 +506,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
                  warn!(
                      "Failed to create virtio_gpu backend with the requested parameters. Falling back to safe defaults."
                  );
@@ -3967,7 +4034,7 @@ index 7559a00..65034b6 100644
                  Self::create_fallback_rutabaga(
                      mem.clone(),
                      queue_ctl.clone(),
-@@ -476,6 +521,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -476,6 +525,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Self {
              rutabaga,
              resources: Default::default(),
@@ -3976,7 +4043,7 @@ index 7559a00..65034b6 100644
              fence_state,
              scanouts: Default::default(),
              displays,
-@@ -542,19 +589,28 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -542,19 +593,28 @@ impl<B: DisplayContext> VirtioGpu<B> {
  
      /// Releases guest kernel reference on the resource.
      pub fn unref_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
@@ -4012,7 +4079,7 @@ index 7559a00..65034b6 100644
          if resource.rutabaga_external_mapping {
              self.rutabaga.unmap(resource_id)?;
          }
-@@ -616,10 +672,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -616,10 +676,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
              resource_id,
              width,
              height,
@@ -4077,7 +4144,7 @@ index 7559a00..65034b6 100644
      // The resource can be larger than the scanout, but the frame only holds
      // the scanout.
      fn read_2d_resource(
-@@ -656,13 +766,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -656,13 +770,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
              .ok_or(ErrInvalidResourceId)?;
  
          for scanout_id in resource.scanouts.iter_enabled() {
@@ -4124,7 +4191,7 @@ index 7559a00..65034b6 100644
              };
              if read.is_err() {
                  // Release the frame instead of presenting a half-written
-@@ -689,7 +831,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -689,7 +835,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkNoData)
      }
  
@@ -4181,7 +4248,7 @@ index 7559a00..65034b6 100644
          let display_info = self
              .displays
              .iter()
-@@ -699,7 +889,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -699,7 +893,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkDisplayInfo(display_info))
      }
  
@@ -4191,7 +4258,7 @@ index 7559a00..65034b6 100644
          let display = self
              .displays
              .get(scanout_id as usize)
-@@ -709,6 +900,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -709,6 +904,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
      }
  
      /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.
@@ -4226,7 +4293,7 @@ index 7559a00..65034b6 100644
      pub fn transfer_write(
          &mut self,
          ctx_id: u32,
-@@ -797,15 +1016,54 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -797,15 +1020,54 @@ impl<B: DisplayContext> VirtioGpu<B> {
      ) -> VirtioGpuResult {
          self.rutabaga
              .create_context(ctx_id, context_init, context_name)?;
@@ -4281,7 +4348,7 @@ index 7559a00..65034b6 100644
      /// Attaches a resource to a rutabaga context.
      pub fn context_attach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
          self.rutabaga.context_attach_resource(ctx_id, resource_id)?;
-@@ -951,6 +1209,27 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -951,6 +1213,27 @@ impl<B: DisplayContext> VirtioGpu<B> {
              resource.size
          );
  
@@ -4309,7 +4376,7 @@ index 7559a00..65034b6 100644
          let export = self
              .rutabaga
              .export_blob(resource_id)
-@@ -1000,29 +1279,50 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -1000,29 +1283,50 @@ impl<B: DisplayContext> VirtioGpu<B> {
          }
          #[cfg(target_os = "macos")]
          {
@@ -4373,7 +4440,7 @@ index 7559a00..65034b6 100644
      /// Uses the hypervisor to unmap the blob resource.
      pub fn resource_unmap_blob(
          &mut self,
-@@ -1045,24 +1345,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -1045,24 +1349,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
          );
  
          let addr = shm_region.host_addr + offset;
@@ -4407,7 +4474,7 @@ index 7559a00..65034b6 100644
  
          Ok(OkNoData)
      }
-@@ -1122,6 +1420,7 @@ mod test {
+@@ -1122,6 +1424,7 @@ mod test {
          use utils::worker_message::WorkerMessage;
          use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
  
@@ -4415,7 +4482,7 @@ index 7559a00..65034b6 100644
          let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
          let offset = page_size as u64;
          let guest_base = GuestAddress(0);
-@@ -1141,6 +1440,8 @@ mod test {
+@@ -1141,6 +1444,8 @@ mod test {
              .build()
              .unwrap(),
              resources: Default::default(),
@@ -4424,7 +4491,7 @@ index 7559a00..65034b6 100644
              fence_state: Default::default(),
              map_sender,
              scanouts: Default::default(),
-@@ -1165,7 +1466,7 @@ mod test {
+@@ -1165,7 +1470,7 @@ mod test {
          .unwrap();
  
          let worker = thread::spawn(move || {
@@ -4433,7 +4500,7 @@ index 7559a00..65034b6 100644
                  let WorkerMessage::GpuAddMapping(reply, _, guest_addr, size, true) =
                      map_receiver.recv().unwrap()
                  else {
-@@ -1175,7 +1476,7 @@ mod test {
+@@ -1175,7 +1480,7 @@ mod test {
                  assert_eq!(size, page_size as u64);
                  reply.send(true).unwrap();
              };
@@ -4442,7 +4509,7 @@ index 7559a00..65034b6 100644
                  let WorkerMessage::GpuRemoveMapping(reply, guest_addr, size) =
                      map_receiver.recv().unwrap()
                  else {
-@@ -1186,12 +1487,16 @@ mod test {
+@@ -1186,12 +1491,16 @@ mod test {
                  reply.send(success).unwrap();
              };
  
@@ -4465,7 +4532,7 @@ index 7559a00..65034b6 100644
          });
  
          assert!(matches!(
-@@ -1227,6 +1532,21 @@ mod test {
+@@ -1227,6 +1536,21 @@ mod test {
              Ok(OkNoData)
          ));
          assert!(gpu.resources[&1].shmem_offset.is_none());
@@ -4487,7 +4554,7 @@ index 7559a00..65034b6 100644
          worker.join().unwrap();
      }
  
-@@ -1370,9 +1690,8 @@ mod test {
+@@ -1370,9 +1694,8 @@ mod test {
          assert!(!scanouts.has_any_enabled());
      }
  
@@ -4499,7 +4566,7 @@ index 7559a00..65034b6 100644
          use rutabaga_gfx::{
              RUTABAGA_PIPE_BIND_RENDER_TARGET, RUTABAGA_PIPE_TEXTURE_2D, ResourceCreate3D,
              RutabagaBuilder, RutabagaComponentType, RutabagaFenceHandler, RutabagaIovec,
-@@ -1383,7 +1702,6 @@ mod test {
+@@ -1383,7 +1706,6 @@ mod test {
              .set_default_component(RutabagaComponentType::Rutabaga2D)
              .build()
              .unwrap();
@@ -4507,7 +4574,7 @@ index 7559a00..65034b6 100644
          rutabaga
              .resource_create_3d(
                  1,
-@@ -1401,7 +1719,6 @@ mod test {
+@@ -1401,7 +1723,6 @@ mod test {
                  },
              )
              .unwrap();
@@ -4515,7 +4582,7 @@ index 7559a00..65034b6 100644
          rutabaga
              .attach_backing(
                  1,
-@@ -1414,12 +1731,62 @@ mod test {
+@@ -1414,12 +1735,62 @@ mod test {
          rutabaga
              .transfer_write(0, 1, Transfer3D::new_2d(0, 0, width, height, 0), None)
              .unwrap();
@@ -4578,7 +4645,7 @@ index 7559a00..65034b6 100644
          };
          let mut frame = [0u8; 2 * 2 * 4];
          VirtioGpu::<crate::display::NoopDisplay>::read_2d_resource(
-@@ -1435,3 +1802,38 @@ mod test {
+@@ -1435,3 +1806,38 @@ mod test {
          assert_eq!(frame[2 * 4..], *row(1));
      }
  }
@@ -8641,7 +8708,7 @@ index ae0a6a6..da5c0ca 100644
  vhost-user = ["devices/vhost-user", "dep:krun_display"]
  timesync = ["devices/timesync"]
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 2f9dd87..f243d87 100644
+index 2f9dd87..0a5f08d 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -20,9 +20,12 @@ use std::sync::atomic::AtomicI32;
@@ -8916,7 +8983,25 @@ index 2f9dd87..f243d87 100644
  /// A virtio RTC providing UTC, TAI and monotonic clocks on Linux hosts.
  ///
  /// Adding this device disables the legacy RTC. The guest kernel must have a
-@@ -2366,7 +2501,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
+@@ -2107,6 +2242,8 @@ export_bitflags! {
+             const CROSS_DOMAIN       = 0x020;
+             /// DRM native contexts (virglrenderer).
+             const DRM                = 0x040;
++            /// Neptune for Direct3D acceleration (virglrenderer). Enables the render server.
++            const NEPTUNE            = 0x080;
+             const GFXSTREAM_GLES     = 0x100;
+         }
+     }
+@@ -2190,7 +2327,7 @@ impl GpuDevice {
+     /// `gpu-gfxstream`. Unknown bits, capsets from both renderers, or a renderer missing
+     /// from the build return [`ConfigurationError::InvalidArg`].
+     pub fn new(capsets: GpuCapset) -> Result<Self, ConfigurationError> {
+-        let virglrenderer = GpuCapset::VIRGL | GpuCapset::VENUS | GpuCapset::DRM;
++        let virglrenderer = GpuCapset::VIRGL | GpuCapset::VENUS | GpuCapset::DRM | GpuCapset::NEPTUNE;
+         let gfxstream = GpuCapset::GFXSTREAM_VULKAN | GpuCapset::GFXSTREAM_GLES;
+         let has_virglrenderer = capsets.intersects(virglrenderer);
+         let has_gfxstream = capsets.intersects(gfxstream);
+@@ -2366,7 +2503,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
      #[cfg_attr(feature = "ffi", ffier(skip))]
      fn requirements(&self) -> DeviceRequirements {
          DeviceRequirements {

@@ -1,4 +1,4 @@
-# Builds Harbor's Windows GPU driver (vm/windows-gpu) on a Windows-on-Arm runner, which carries the WDK.
+# Builds Harbor's Windows GPU driver (vm/windows-gpu) on a Windows runner, which carries the WDK.
 # The Mac can't build Windows drivers, so this is where viogpu3d.sys is compiled.
 name: windows-gpu
 

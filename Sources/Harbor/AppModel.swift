@@ -149,7 +149,7 @@ final class AppModel {
     }
 
     /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
-    func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool) {
+    func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool, gpu: Bool) {
         desktopProgress[name] = "Preparing"
         pendingLogos[name] = system.logo
         Task {
@@ -167,7 +167,7 @@ final class AppModel {
                 }
             }
             do {
-                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: x86) { line in
+                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: x86, gpu: gpu) { line in
                     Task { @MainActor in if self.desktopProgress[name] != nil { self.desktopProgress[name] = line } }
                 }
             } catch { self.error = String(describing: error) }

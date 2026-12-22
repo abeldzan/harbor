@@ -51,6 +51,10 @@ desktop:
     ./scripts/build-kernel.sh desktop
     ./scripts/build-x86-initrd.sh
 
+# Build what gives Windows desktops the Mac's GPU (build/desktop/windows).
+direct3d:
+    ./scripts/build-direct3d.sh
+
 # Get what installs Windows: firmware and drivers (build/vm/windows). Downloads 880 MB the first time.
 windows:
     ./scripts/build-windows.sh

@@ -133,6 +133,7 @@ struct NewMachineSheet: View {
     @State private var distro = Machines.distros[0]
     @State private var x86 = false
     @State private var system = Desktops.systems[0]
+    @State private var gpu = true
     @State private var password = ""
     @State private var memoryGiB = Desktops.defaultMemoryGiB
     @State private var diskGiB = Desktops.defaultDiskGiB
@@ -155,6 +156,7 @@ struct NewMachineSheet: View {
                         Text("Intel x86-64 (translated, slower)").tag(true)
                     }
                     .disabled(system.x86Only || system.isWindows)
+                    if system.isWindows { Toggle("Use the Mac's GPU", isOn: $gpu) }
                     SecureField("Password", text: $password, prompt: Text("Required"))
                 } else {
                     Picker("Distribution", selection: $distro) {
@@ -186,7 +188,7 @@ struct NewMachineSheet: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     if hasDesktop {
-                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86)
+                        model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86, gpu: gpu)
                     } else {
                         model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
                     }
@@ -207,6 +209,7 @@ struct NewMachineSheet: View {
             Group {
                 if hasDesktop, system.isWindows {
                     Text("The password is for your user \(Desktops.defaultUser) in Windows. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: false), countStyle: .file)) from Microsoft the first time, then installs, which takes several minutes. It needs about 30 GB on your Mac and a Windows 11 Pro license of your own. Programs made for Intel run too; Windows translates them.")
+                    if gpu { Text("With the Mac's GPU, video and windows are smoother. Microsoft hasn't signed Harbor's driver for it yet, so Windows runs in test mode: it says so in a corner of the screen, and accepts other drivers Microsoft hasn't signed.") }
                 } else if hasDesktop {
                     Text("The password is for your user \(Desktops.defaultUser) in Linux. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: isX86), countStyle: .file)) the first time, then installs, which takes \(isX86 ? "longer than on ARM, since Intel programs run through translation" : "a few minutes"). Memory and disk space are only taken as Linux uses them. Share your Mac's folders with it in its Settings.")
                 } else {

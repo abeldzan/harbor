@@ -20,6 +20,10 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     /// Its programs are x86-64 and run through FEX, on the same arm64 kernel. Missing in those made before there was a choice.
     public var x86: Bool? = nil
 
+    /// Windows draws with the Mac's GPU, through Harbor's driver, which it only loads in test mode. Missing in those
+    /// installed before there was one, which don't have it.
+    public var gpu: Bool? = nil
+
     public var isX86: Bool { x86 == true }
     public var isWindows: Bool { system == "windows" }
     public var id: String { name }
@@ -169,7 +173,7 @@ public enum Desktops {
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
-    public static func create(name: String, system: System, user: String, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool = false,
+    public static func create(name: String, system: System, user: String, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool = false, gpu: Bool = true,
                               progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         guard isValidUser(user) else { throw VM.Failure("A user name is lowercase letters, digits, dashes and underscores, starting with a letter.") }
@@ -183,7 +187,7 @@ public enum Desktops {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
         let net = try freeNetwork()
-        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: false, x86: x86)
+        let d = Desktop(name: name, system: system.id, user: user, cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: net, sharesFiles: false, x86: x86, gpu: system.isWindows ? gpu : nil)
         do {
             // Only this user can read it: the installer's answers hold the password until it's done.
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
@@ -283,7 +287,7 @@ public enum Desktops {
         guard truncate(disk.path, off_t(gib) << 30) == 0 else { throw VM.Failure("Could not make a disk of \(gib) GB") }
         if d.isWindows {
             try WindowsSetup.makeVariables(at: file(d, "firmware-vars.fd"))
-            return try WindowsSetup.makeInstaller(file(d, "installer.img"), image: image, answers: WindowsSetup.answers(d, password: password, scale: macScale > 1 ? 200 : 100), in: dir(d.name))
+            return try WindowsSetup.makeInstaller(file(d, "installer.img"), image: image, answers: WindowsSetup.answers(d, password: password, scale: macScale > 1 ? 200 : 100), gpu: d.gpu == true, in: dir(d.name))
         }
         let answers = file(d, "answers")
         try FileManager.default.createDirectory(at: answers, withIntermediateDirectories: true)
@@ -365,7 +369,7 @@ public enum Desktops {
             try VM.copyIfChanged(WindowsSetup.files().appendingPathComponent("firmware.fd"), to: firmware)
             args += ["--firmware", firmware.path, "--firmware-vars", file(d, "firmware-vars.fd").path, image == nil ? "--disk" : "--install-disk", file(d, "disk.img").path]
             if image != nil { args += ["--disk", file(d, "installer.img").path] }
-            else { args += ["--links", try linkShares(d, in: file(d, "shares")).path] }
+            else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)
             // host.harbor.local's ports (DesktopSetup.macNames); without it, only what listens on every address answers.
@@ -375,7 +379,7 @@ public enum Desktops {
                 try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
             }
         }
-        let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(bin.path)"])
+        let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(d.gpu == true ? "\(bin.path)/windows:" : "")\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
         trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
         for k in 0..<100 {
@@ -432,9 +436,10 @@ public enum Desktops {
             }
             return found
         }
-        let libraries = ["libkrun-desktop.2.dylib", "libvirglrenderer.1.dylib", "libepoxy.0.dylib", "libMoltenVK.dylib"]
+        try fm.createDirectory(at: bin.appendingPathComponent("windows"), withIntermediateDirectories: true)
+        let libraries = ["libkrun-desktop.2.dylib", "libvirglrenderer.1.dylib", "libepoxy.0.dylib", "libMoltenVK.dylib", "windows/libvirglrenderer.1.dylib", "windows/libdxmt-native.dylib"]
         for name in ["harbor-desktop"] + libraries {
-            let from = try find(name, [programs, source.appendingPathComponent("../../build/desktop").standardized], "just desktop")
+            let from = try find(name, [programs, source.appendingPathComponent("../../build/desktop").standardized], name.hasPrefix("windows/") ? "just direct3d" : "just desktop")
             let to = bin.appendingPathComponent(name)
             // A copy through a rename: a running machine keeps the files it started with.
             if fm.contentsEqual(atPath: from.path, andPath: to.path) { continue }

@@ -28,6 +28,9 @@ for f in libkrun-desktop.2 libvirglrenderer.1 libepoxy.0 libMoltenVK; do
   [ -f "build/desktop/$f.dylib" ] || { echo "build/desktop/$f.dylib is missing: run \`just desktop\` first" >&2; exit 1; }
   cp "build/desktop/$f.dylib" "$APP/Contents/MacOS/$f.dylib"
 done
+# What gives Windows desktops the GPU: built by `just direct3d` (not in git).
+[ -f build/desktop/windows/libdxmt-native.dylib ] || { echo "build/desktop/windows is missing: run \`just direct3d\` first" >&2; exit 1; }
+cp -R build/desktop/windows "$APP/Contents/MacOS/windows"
 swift build -c "$CONFIG" --product harbor-desktop  # it links them
 cp "$BIN/harbor-desktop" "$APP/Contents/MacOS/harbor-desktop"
 cp -R build/desktop/licenses "$APP/Contents/Resources/licenses"

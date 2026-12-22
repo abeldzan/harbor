@@ -30,6 +30,13 @@ export PATH="$PWD/build/venv/bin:$PATH"
     -Drender-server-mode=thread -Drender-server-worker=thread -Dbuildtype=release -Db_ndebug=false >/dev/null
 ninja -C "$VIRGL/build" install >/dev/null
 
+# The library libkrun has virglrenderer through, which doesn't know its Direct3D. libkrun.patch points to it here.
+CRATE=build/rutabaga_gfx-0.1.90.crate
+[ -f "$CRATE" ] || curl -fsSL -o "$CRATE" https://static.crates.io/crates/rutabaga_gfx/rutabaga_gfx-0.1.90.crate
+echo "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f  $CRATE" | shasum -a 256 -c - >/dev/null || { rm -f "$CRATE"; echo "$CRATE: checksum mismatch" >&2; exit 1; }
+rm -rf build/rutabaga && mkdir build/rutabaga && tar -xf "$CRATE" -C build/rutabaga --strip-components 1
+patch -s -p1 -d build/rutabaga < vm/desktop/rutabaga.patch
+
 # The same pinned libkrun as the Docker VM's, with vm/desktop/libkrun.patch on top of its patches.
 SRC=build/libkrun-desktop LIB=$OUT/libkrun-desktop.2.dylib INCLUDE=$OUT/include PATCHES=vm/desktop/libkrun.patch \
     FEATURES="gpu-virglrenderer,input,snd" PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$BREW/lib/pkgconfig" LIBRARY_PATH="$PREFIX/lib" \

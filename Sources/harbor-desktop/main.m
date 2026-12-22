@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
         }
         signal(SIGPIPE, SIG_IGN);
         signal(SIGUSR1, SIG_IGN);  // the power button
-        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1;
+        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0;
         const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
         const char *disk[8], *share[24], *links = NULL;
@@ -138,6 +138,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--size")) { if (sscanf(value, "%dx%d", &width, &height) != 2) return fail(flag, -1); }
             else if (!strcmp(flag, "--dpi")) dpi = atoi(value);
             else if (!strcmp(flag, "--refresh")) refresh = atoi(value);
+            else if (!strcmp(flag, "--direct3d")) direct3d = atoi(value);
             else if (!strcmp(flag, "--network-fd")) net_fd = atoi(value);
             else return fail(flag, -1);
         }
@@ -199,7 +200,7 @@ int main(int argc, char **argv) {
         shut_down = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
-        screen_add_devices(devices, firmware != NULL, width, height, dpi, refresh);
+        screen_add_devices(devices, firmware != NULL, direct3d, width, height, dpi, refresh);
         // Windows has no driver for virtio sound.
         void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);
         check("sound", err);

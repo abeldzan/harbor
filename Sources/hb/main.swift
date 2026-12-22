@@ -30,9 +30,10 @@ let usage = """
              [--temp] [--no-files] [--offline]
                                        a sandbox: deleted when it stops, without the Mac's files, without a
                                        network once it's set up
-      hb new NAME SYSTEM --desktop [--intel]
+      hb new NAME SYSTEM --desktop [--intel] [--no-gpu]
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
+                                       --no-gpu is for Windows, which runs in test mode to load Harbor's GPU driver
 
       hb screen DESKTOP [--intent WORDS] [--shot FILE.png] [--wait SECONDS] ACTION
                                        see and use a desktop's screen, Windows' too. Places are pixels of
@@ -225,7 +226,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
     exit(0)
 }
 
-func newDesktop(_ name: String, _ id: String, x86: Bool) async {
+func newDesktop(_ name: String, _ id: String, x86: Bool, gpu: Bool) async {
     guard let system = Desktops.systems.first(where: { $0.id == id }) else {
         fail("no desktop \(id). Pick one of: \(Desktops.systems.map(\.id).joined(separator: ", "))")
     }
@@ -234,7 +235,7 @@ func newDesktop(_ name: String, _ id: String, x86: Bool) async {
     defer { password = "" }
     do {
         try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: Desktops.defaultMemoryGiB,
-                                  diskGiB: Desktops.defaultDiskGiB, x86: x86) { line in
+                                  diskGiB: Desktops.defaultDiskGiB, x86: x86, gpu: gpu) { line in
             if isatty(1) == 1 { print("\r\u{1B}[K\(line)", terminator: ""); fflush(stdout) } else { print(line) }
         }
     } catch { fail("\(error)") }
@@ -506,7 +507,7 @@ case "new", "create":
     guard Machines.isValidName(name) else { fail("a machine name is lowercase letters, digits and dashes, like my-box.") }
     if desktops.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
     let id = args.dropFirst().first { !$0.hasPrefix("-") } ?? "ubuntu"
-    if args.contains("--desktop") { await newDesktop(name, id, x86: args.contains("--intel")); break }
+    if args.contains("--desktop") { await newDesktop(name, id, x86: args.contains("--intel"), gpu: !args.contains("--no-gpu")); break }
     guard let distro = Machines.distros.first(where: { $0.id == id }) else {
         fail("no distro \(id). Pick one of: \(Machines.distros.map(\.id).joined(separator: ", "))")
     }

@@ -56,7 +56,8 @@ just cli                    # docker, compose and buildx for the app, into build
 just kernel                 # the VM's kernel, into build/vm (needs a running `docker`: Harbor or another)
 just fex && just rootfs     # its x86 translator, then its root image (which carries it), into build/vm
 just desktop                # what runs Linux desktops, into build/desktop and build/vm (after `just fex`; see the script for what it needs)
-just windows                # what installs Windows: firmware and drivers, into build/vm (downloads 880 MB)
+just direct3d               # what gives Windows desktops the GPU, into build/desktop (needs Xcode's Metal toolchain; builds LLVM the first time)
+just windows                # what installs Windows: firmware and drivers, into build/vm (downloads 880 MB; `gh`, logged in, gets the GPU driver)
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
 swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context
 sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' > /etc/resolver/harbor.local"
@@ -86,6 +87,7 @@ Hypervisor.framework, and x86 programs are translated by [FEX](https://github.co
 - `WindowsSetup.swift` in HarborCore makes the disk that installs Windows; `vm/windows` is what runs inside it, and
   `Sources/harbor-wim` takes Windows out of Microsoft's image. Windows needs a machine like a PC: libkrun starts UEFI
   firmware (EDK2) instead of a kernel, with ACPI tables and the devices on PCI (in `vm/desktop/libkrun.patch`).
+  `vm/windows-gpu` is its GPU driver, whose Direct3D the Mac draws with Metal.
 - `vm/fex`: how FEX is built, Harbor's patches to it, and small x86-64 programs that check them (`tests`).
 - `Sources/HarborNet`: the vmnet network both VM launchers use.
 - `Sources/HarborVMHooks`: a library harbor-vm loads to tune libkrun's sockets (bigger send buffers and backlog).

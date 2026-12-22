@@ -21,26 +21,35 @@ stay, which they do.
 Harbor ships `viogpudo` (the display-only driver) already, as a Microsoft-signed
 binary from Red Hat's virtio-win ISO (see `scripts/build-windows.sh`). This tree
 is for `viogpu3d`, the 3D driver, which no signed release carries, so Harbor
-builds it itself.
+builds it itself. New Windows desktops get it; `viogpudo` stays as what they
+fall back to.
 
 ## How it's built
 
-The drivers need Windows, the Windows Driver Kit and Visual Studio, which the
-Mac can't run, so they're built in CI on a Windows-on-Arm runner that already
-carries the WDK: [`.github/workflows/windows-gpu.yml`](../../.github/workflows/windows-gpu.yml).
+The drivers need Windows, the Windows Driver Kit and Visual Studio, so GitHub
+builds them, on x64 Windows runners:
 
-`build.bat` drives the build (see `README.md` for its options). The kernel
-driver `viogpu3d.sys` compiles on its own; a full installable package also needs
-the user-mode Direct3D driver from a Mesa fork, pointed to by `VIOGPU_UMD_DIR`.
+- [`windows-gpu.yml`](../../.github/workflows/windows-gpu.yml): the kernel
+  driver, `viogpu3d.sys`, alone.
+- [`windows-gpu-umd.yml`](../../.github/workflows/windows-gpu-umd.yml): the
+  user-mode Direct3D and Vulkan drivers, from a Mesa fork, and the whole
+  package, `viogpu3d-package-arm64`, signed with a test certificate made for
+  that run. `scripts/build-windows.sh` puts it in the app; a new run needs its
+  number and checksum there.
+
+On the Mac, Direct3D 11 goes through UTM's virglrenderer and DXMT to Metal
+(`scripts/build-direct3d.sh`). Linux desktops keep Harbor's own virglrenderer.
+
+## How Windows loads it
+
+Microsoft hasn't signed it, so Windows only loads it in test mode, which
+`vm/windows/startnet.cmd` turns on and `setup.ps1` then installs it in. `hb new
+NAME windows --desktop --no-gpu`, or the switch in the app, leaves both out.
 
 ## Still to do
 
-- Build the user-mode Direct3D driver (Mesa) and assemble the package.
-- Decide the host renderer: reuse Harbor's own virglrenderer
-  (`vm/desktop/virglrenderer.patch`), which already drives the Mac's GPU for
-  Linux, rather than a separate backend.
+- Have Microsoft sign it, which ends test mode.
+- Programs for Intel don't get Direct3D: that needs an ARM64X user-mode driver.
+- Direct3D 12 and Vulkan: DXMT has no Direct3D 12, and Windows isn't offered
+  Venus.
 - shortcut: the code still carries its upstream names (viogpu, Red Hat, virtio).
-  Rebrand to Harbor's own names once it builds and runs.
-- Signing: the driver is Harbor's own, so it isn't Microsoft-signed. How it's
-  loaded into Windows is settled separately; until then it's tested on a throwaway
-  copy of a desktop.

@@ -36,6 +36,7 @@ copy /y drivers\viogpudo\v*.exe "W:\Program Files\Harbor" || goto fail
 copy /y drivers\Balloon\blnsvr.exe "W:\Program Files\Harbor" || goto fail
 copy /y drivers\viofs\virtiofs.exe "W:\Program Files\Harbor" || goto fail
 copy /y winfsp.msi "W:\Program Files\Harbor" || goto fail
+if exist gpu xcopy /y /i /q gpu "W:\Program Files\Harbor\gpu" || goto fail
 rem The clock Harbor gives Windows is UTC
 reg load HKLM\installed W:\Windows\System32\config\SYSTEM || goto fail
 reg add HKLM\installed\ControlSet001\Control\TimeZoneInformation /v RealTimeIsUniversal /t REG_DWORD /d 1 /f || goto fail
@@ -46,6 +47,8 @@ rmdir /s /q W:\scratch
 set STEP=Making it start
 echo %STEP%
 bcdboot W:\Windows /s S: /f UEFI || goto fail
+rem Windows only loads Harbor's GPU driver, which Microsoft hasn't signed, in its test mode. setup.ps1 installs it.
+if exist gpu bcdedit /store S:\EFI\Microsoft\Boot\BCD /set {default} testsigning on || goto fail
 echo ok> %FROM%\installed || goto fail
 wpeutil shutdown
 exit

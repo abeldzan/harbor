@@ -237,6 +237,7 @@ struct DesktopSettings: View {
                 LabeledContent("IP") { Text(d.address).monospacedDigit().textSelection(.enabled) }
                 LabeledContent("User") { Text(d.user).textSelection(.enabled) }
                 LabeledContent("Architecture", value: d.isX86 ? "x86-64, emulated (slower than native)" : "arm64")
+                if d.isWindows { LabeledContent("Graphics", value: d.gpu == true ? "The Mac's GPU (Windows runs in test mode)" : "No GPU") }
                 LabeledContent("Disk") {
                     if let disk = Desktops.diskUse(d) {
                         Text("\(ByteCountFormatter.string(fromByteCount: disk.used, countStyle: .file)) used of \(ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .binary))")
