@@ -199,7 +199,7 @@ section { position: relative; padding: clamp(72px, 9vw, 128px) 0; }
 
 /* Docker */
 /* The command, and what it gives you: the terminal, then each service's name on the Mac laid over its corner. */
-.demo { display: grid; }
+.demo { display: grid; grid-template-columns: minmax(0, 1fr); }
 .demo .term { width: 84%; }
 .demo .term pre { padding-bottom: 76px; }
 .names { width: 66%; justify-self: end; margin-top: -58px; position: relative; padding: 6px 20px 8px; border-radius: 10px; background: var(--raise); box-shadow: 0 0 0 1px var(--rule), var(--shadow); font-variant-numeric: tabular-nums; }
@@ -332,6 +332,8 @@ section { position: relative; padding: clamp(72px, 9vw, 128px) 0; }
   .top-in { gap: 12px; }
   .top .button { display: none; }
   .top nav a { padding: 6px 8px; }
+  /* No room for the links into this page: the sections are a scroll away */
+  .top nav a[href*="#"] { display: none; }
   .brew, .actions .button { width: 100%; }
   .demo .term, .names { width: 100%; }
   .demo .term pre { padding-bottom: 18px; }
@@ -340,6 +342,13 @@ section { position: relative; padding: clamp(72px, 9vw, 128px) 0; }
   .ledger .more { grid-column: 1; margin-top: 6px; }
   .ctl span { display: none; }
   .foot nav { margin-left: 0; }
+  /* A table has no room for columns: each row becomes a short block, its first cell the heading */
+  .page thead { display: none; }
+  .page tr { display: block; padding: 12px 0; border-bottom: 1px solid var(--rule); }
+  .page td { display: block; padding: 2px 0; border: 0; }
+  .page td:empty { display: none; }
+  .page td:first-child { color: var(--ink); font-weight: 550; }
+  .page td:first-child code { white-space: normal; overflow-wrap: anywhere; }
   .turn { grid-template-columns: 1fr; gap: 0; }
   .turn a[rel="next"] { grid-column: 1; text-align: left; }
 }
