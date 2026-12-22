@@ -46,6 +46,23 @@ Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** 
 
 {% include shot.html name="desktop-in-app" alt="A Fedora desktop shown inside Harbor's main window, next to the list of machines" %}
 
+## Video
+
+Your Mac's media engine plays and exports video in Linux, in apps that use VA-API (Linux's way to video hardware): mpv, GStreamer, ffmpeg, and Firefox. A desktop you already have gets it the next time it starts.
+
+| | H.264 | HEVC | VP9 | AV1 |
+|---|---|---|---|---|
+| Play | yes | yes, also 10-bit | yes, also 10-bit | M3 and later |
+| Export | yes | yes, also 10-bit | on the CPU | on the CPU |
+
+In an app's export settings, choose the encoder with **VAAPI** in its name. With ffmpeg:
+
+```sh
+ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi -i in.mp4 -c:v h264_vaapi -b:v 10M out.mp4
+```
+
+ffmpeg can't write these straight into an `.mkv` file: export to `.mp4`, then `ffmpeg -i out.mp4 -c copy out.mkv`.
+
 ## Memory and disk
 
 Memory is a limit: Linux takes what it uses, and the rest stays with your Mac. The disk file also grows only as Linux writes to it. Deleting a desktop deletes its disk, but never your files in `/Users` and `/Volumes`.

@@ -48,6 +48,7 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-L\(desktop)", "-lkrun-desktop", "-Xlinker", "-rpath", "-Xlinker", "@executable_path"]),
                 .linkedFramework("Metal"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"),
+                .linkedFramework("VideoToolbox"), .linkedFramework("CoreMedia"), .linkedFramework("CoreVideo"),
             ]
         ),
         .target(name: "HarborScreen", linkerSettings: [.linkedLibrary("bsm"), .linkedFramework("IOSurface")]),

@@ -40,10 +40,11 @@ cp build/bin/docker build/bin/docker-compose build/bin/docker-buildx "$APP/Conte
 # The Linux VM's kernel and read-only root, and the desktops' kernel: built by `just kernel`, `just rootfs` and
 # `just desktop` (not in git).
 mkdir -p "$APP/Contents/Resources/vm"
-for f in kernel root.erofs kernel-desktop initrd-x86 harbor-mac; do
+for f in kernel root.erofs kernel-desktop initrd-x86 harbor-mac video-arm64.so video-x86_64.so; do
   [ -f "build/vm/$f" ] || { echo "build/vm/$f is missing: run \`just kernel\`, \`just rootfs\` and \`just desktop\` first" >&2; exit 1; }
   cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
 done
+cp vm/desktop/video/install.sh "$APP/Contents/Resources/vm/video.sh"
 # What installs Windows: built by `just windows` (not in git).
 [ -d build/vm/windows ] || { echo "build/vm/windows is missing: run \`just windows\` first" >&2; exit 1; }
 cp -R build/vm/windows "$APP/Contents/Resources/vm/windows"

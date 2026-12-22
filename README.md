@@ -83,6 +83,7 @@ Hypervisor.framework, and x86 programs are translated by [FEX](https://github.co
   screen into surfaces the app shows (`Sources/HarborScreen` is the protocol between them). `Desktops.swift` and
   `DesktopSetup.swift` in HarborCore download, install and start them; each is a folder in `~/.harbor/desktops`.
   `vm/desktop` holds the changes to libkrun and virglrenderer, `vm/kernel/desktop.config` the kernel's.
+  `vm/desktop/video` is their video driver (VA-API), for which `video.m` has the Mac's media engine decode and encode.
   An x86 one runs the same arm64 kernel: `vm/desktop/x86-init.c` registers FEX before its own init starts.
 - `WindowsSetup.swift` in HarborCore makes the disk that installs Windows; `vm/windows` is what runs inside it, and
   `Sources/harbor-wim` takes Windows out of Microsoft's image. Windows needs a machine like a PC: libkrun starts UEFI

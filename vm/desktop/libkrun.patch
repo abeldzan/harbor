@@ -3880,18 +3880,101 @@ index 0000000..86f61e0
 +        assert_eq!(events.pending(), 0b10);
 +    }
 +}
+diff --git a/src/devices/src/virtio/gpu/host_video.rs b/src/devices/src/virtio/gpu/host_video.rs
+new file mode 100644
+index 0000000..4c41fd8
+--- /dev/null
++++ b/src/devices/src/virtio/gpu/host_video.rs
+@@ -0,0 +1,76 @@
++//! Harbor: video for the host to decode and encode. The guest's VA-API driver (Harbor's vm/desktop/video) sends its
++//! commands in a Venus context, whose blobs are memory of this process, and which programs' sandboxes let them use.
++//! Plain C functions, declared in Harbor's Sources/harbor-desktop/desktop.h.
++
++use std::sync::OnceLock;
++
++/// What a command starts with, which no Vulkan command does: then how many resources it's about, and their ids.
++const MAGIC: &[u8] = b"HARBORV1";
++const MAX_RESOURCES: usize = 4;
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct Memory {
++    pub at: *mut u8,
++    pub size: usize,
++}
++
++#[repr(C)]
++pub struct HostVideo {
++    /// The memory stays until `release_memory`, the command only during the call.
++    pub submit: extern "C" fn(
++        context: u32,
++        memory: *const Memory,
++        count: usize,
++        command: *const u8,
++        size: usize,
++    ),
++    /// Memory is about to be unmapped: returns once nothing uses it.
++    pub release_memory: extern "C" fn(memory: *const u8),
++    /// A context ended, with all of its sessions.
++    pub end_context: extern "C" fn(context: u32),
++}
++
++static VIDEO: OnceLock<HostVideo> = OnceLock::new();
++
++pub(super) fn video() -> Option<&'static HostVideo> {
++    VIDEO.get()
++}
++
++/// To be called before the VM starts. False if there's one already.
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_gpu_set_host_video(video: HostVideo) -> bool {
++    VIDEO.set(video).is_ok()
++}
++
++/// The resources a command is about, and the rest of it. None if it's not about video.
++pub(super) fn parse(command: &[u8]) -> Option<(Vec<u32>, &[u8])> {
++    let rest = command.strip_prefix(MAGIC)?;
++    let (count, rest) = rest.split_first_chunk()?;
++    let count = u32::from_le_bytes(*count) as usize;
++    if count > MAX_RESOURCES || rest.len() < count * 4 {
++        return None;
++    }
++    let (ids, rest) = rest.split_at(count * 4);
++    let ids = ids
++        .chunks_exact(4)
++        .map(|id| u32::from_le_bytes(id.try_into().unwrap()))
++        .collect();
++    Some((ids, rest))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_whole_video_commands_are_parsed() {
++        let mut command = MAGIC.to_vec();
++        command.extend([2, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 42]);
++        assert_eq!(parse(&command), Some((vec![7, 9], &[42u8][..])));
++        assert_eq!(parse(&command[..19]), None, "an id is cut off");
++        command[8] = 5;
++        assert_eq!(parse(&command), None, "too many");
++        assert_eq!(parse(&[0; 32]), None);
++    }
++}
 diff --git a/src/devices/src/virtio/gpu/mod.rs b/src/devices/src/virtio/gpu/mod.rs
-index c252a26..31978dd 100644
+index c252a26..4dd2f48 100644
 --- a/src/devices/src/virtio/gpu/mod.rs
 +++ b/src/devices/src/virtio/gpu/mod.rs
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  mod device;
 +mod host_screen;
++mod host_video;
  mod protocol;
  pub(crate) mod virtio_gpu;
  mod worker;
 diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
-index 7559a00..5265758 100644
+index 7559a00..ab5cca6 100644
 --- a/src/devices/src/virtio/gpu/virtio_gpu.rs
 +++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
 @@ -1,4 +1,4 @@
@@ -3917,19 +4000,20 @@ index 7559a00..5265758 100644
  };
  #[cfg(target_os = "macos")]
  use utils::worker_message::WorkerMessage;
-@@ -39,7 +39,10 @@ use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+@@ -39,7 +39,11 @@ use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
  use super::{GpuError, Result};
  use crate::display::{DisplayInfo, edid_bytes, query_displays};
  use crate::virtio::fs::ExportTable;
 -use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_INFO_RING_IDX;
 +use crate::virtio::gpu::host_screen::screen;
++use crate::virtio::gpu::host_video::{self, video};
 +use crate::virtio::gpu::protocol::{
 +    VIRTIO_GPU_FLAG_INFO_RING_IDX, virtio_gpu_set_scanout_blob, virtio_gpu_update_cursor,
 +};
  use crate::virtio::{InterruptTransport, VirtioShmRegion};
  
  #[derive(Default)]
-@@ -257,6 +260,7 @@ impl AssociatedScanouts {
+@@ -257,6 +261,7 @@ impl AssociatedScanouts {
          self.0 ^= 1 << scanout_id;
      }
  
@@ -3937,7 +4021,7 @@ index 7559a00..5265758 100644
      const fn has_any_enabled(self) -> bool {
          self.0 != 0
      }
-@@ -276,6 +280,11 @@ struct VirtioGpuResource {
+@@ -276,6 +281,11 @@ struct VirtioGpuResource {
      size: u64, // only for blob resources
      shmem_offset: Option<u64>,
      rutabaga_external_mapping: bool,
@@ -3949,17 +4033,17 @@ index 7559a00..5265758 100644
  }
  
  impl VirtioGpuResource {
-@@ -297,7 +306,37 @@ impl VirtioGpuResource {
+@@ -297,14 +307,45 @@ impl VirtioGpuResource {
              format,
              shmem_offset: None,
              rutabaga_external_mapping: false,
 +            host_memory: None,
 +            #[cfg(target_os = "macos")]
 +            guest_addr: None,
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +/// Where a scanout's pixels are in the blob resource that backs it.
 +#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 +struct BlobLayout {
@@ -3975,7 +4059,7 @@ index 7559a00..5265758 100644
 +        let row = u64::from(info.r.width) * bpp;
 +        if info.r.width == 0 || info.r.height == 0 || stride < row {
 +            return None;
-         }
++        }
 +        let offset = u64::from(info.offsets[0])
 +            .checked_add(u64::from(info.r.y).checked_mul(stride)?)?
 +            .checked_add(u64::from(info.r.x) * bpp)?;
@@ -3984,10 +4068,10 @@ index 7559a00..5265758 100644
 +            .checked_add(row)?
 +            .checked_add(offset)?;
 +        (end <= blob_size).then_some(Self { offset, stride })
-     }
- }
- 
-@@ -305,6 +344,7 @@ pub struct VirtioGpuScanout {
++    }
++}
++
+ pub struct VirtioGpuScanout {
      resource_id: u32,
      width: u32,
      height: u32,
@@ -3995,17 +4079,19 @@ index 7559a00..5265758 100644
  }
  
  /// The GPU state on the worker thread, which creates the display backend `B`
-@@ -312,6 +352,9 @@ pub struct VirtioGpuScanout {
+@@ -312,6 +353,11 @@ pub struct VirtioGpuScanout {
  pub struct VirtioGpu<B> {
      rutabaga: Rutabaga,
      resources: BTreeMap<u32, VirtioGpuResource>,
 +    contexts: BTreeSet<u32>,
++    /// The resources each context may use, as (context, resource).
++    attached: BTreeSet<(u32, u32)>,
 +    /// No renderer draws 2D resources, so rutabaga copies them itself.
 +    plain_2d: bool,
      fence_state: Arc<Mutex<FenceState>>,
      #[cfg(target_os = "macos")]
      map_sender: Sender<WorkerMessage>,
-@@ -388,7 +431,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -388,7 +434,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
          let fence =
              Self::create_fence_handler(mem, queue_ctl.clone(), fence_state.clone(), interrupt);
  
@@ -4016,7 +4102,7 @@ index 7559a00..5265758 100644
          let use_render_server =
              config.use_render_server || venus || config.render_server_fd.is_some();
          // Rutabaga selects the renderer and sets NO_VIRGL for nonempty masks.
-@@ -444,6 +489,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -444,6 +492,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
          display_backend: &mut impl DisplayBackend<Context = B>,
      ) -> Self {
          let fence_state = Arc::new(Mutex::new(Default::default()));
@@ -4026,7 +4112,7 @@ index 7559a00..5265758 100644
  
          let rutabaga = match Self::create_rutabaga(
              mem.clone(),
-@@ -458,6 +506,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -458,6 +509,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
                  warn!(
                      "Failed to create virtio_gpu backend with the requested parameters. Falling back to safe defaults."
                  );
@@ -4034,16 +4120,17 @@ index 7559a00..5265758 100644
                  Self::create_fallback_rutabaga(
                      mem.clone(),
                      queue_ctl.clone(),
-@@ -476,6 +525,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -476,6 +528,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Self {
              rutabaga,
              resources: Default::default(),
 +            contexts: Default::default(),
++            attached: Default::default(),
 +            plain_2d,
              fence_state,
              scanouts: Default::default(),
              displays,
-@@ -542,19 +593,28 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -542,19 +597,32 @@ impl<B: DisplayContext> VirtioGpu<B> {
  
      /// Releases guest kernel reference on the resource.
      pub fn unref_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
@@ -4072,14 +4159,18 @@ index 7559a00..5265758 100644
              return Err(ErrUnspec);
          }
 +        self.resources.remove(&resource_id);
++        self.attached.retain(|&(_, id)| id != resource_id);
  
 +        if let (Some(memory), Some(screen)) = (resource.host_memory, screen()) {
 +            (screen.release_memory)(memory as *const u8);
 +        }
++        if let (Some(memory), Some(video)) = (resource.host_memory, video()) {
++            (video.release_memory)(memory as *const u8);
++        }
          if resource.rutabaga_external_mapping {
              self.rutabaga.unmap(resource_id)?;
          }
-@@ -616,10 +676,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -616,10 +684,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
              resource_id,
              width,
              height,
@@ -4144,7 +4235,7 @@ index 7559a00..5265758 100644
      // The resource can be larger than the scanout, but the frame only holds
      // the scanout.
      fn read_2d_resource(
-@@ -656,13 +770,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -656,13 +778,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
              .ok_or(ErrInvalidResourceId)?;
  
          for scanout_id in resource.scanouts.iter_enabled() {
@@ -4191,7 +4282,7 @@ index 7559a00..5265758 100644
              };
              if read.is_err() {
                  // Release the frame instead of presenting a half-written
-@@ -689,7 +835,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -689,7 +843,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkNoData)
      }
  
@@ -4248,7 +4339,7 @@ index 7559a00..5265758 100644
          let display_info = self
              .displays
              .iter()
-@@ -699,7 +893,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -699,7 +901,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkDisplayInfo(display_info))
      }
  
@@ -4258,7 +4349,7 @@ index 7559a00..5265758 100644
          let display = self
              .displays
              .get(scanout_id as usize)
-@@ -709,6 +904,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -709,6 +912,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
      }
  
      /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.
@@ -4293,7 +4384,7 @@ index 7559a00..5265758 100644
      pub fn transfer_write(
          &mut self,
          ctx_id: u32,
-@@ -797,15 +1020,54 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -797,23 +1028,68 @@ impl<B: DisplayContext> VirtioGpu<B> {
      ) -> VirtioGpuResult {
          self.rutabaga
              .create_context(ctx_id, context_init, context_name)?;
@@ -4305,6 +4396,10 @@ index 7559a00..5265758 100644
      pub fn destroy_context(&mut self, ctx_id: u32) -> VirtioGpuResult {
          self.rutabaga.destroy_context(ctx_id)?;
 +        self.contexts.remove(&ctx_id);
++        self.attached.retain(|&(id, _)| id != ctx_id);
++        if let Some(video) = video() {
++            (video.end_context)(ctx_id);
++        }
          Ok(OkNoData)
      }
  
@@ -4348,7 +4443,43 @@ index 7559a00..5265758 100644
      /// Attaches a resource to a rutabaga context.
      pub fn context_attach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
          self.rutabaga.context_attach_resource(ctx_id, resource_id)?;
-@@ -951,6 +1213,27 @@ impl<B: DisplayContext> VirtioGpu<B> {
++        self.attached.insert((ctx_id, resource_id));
+         Ok(OkNoData)
+     }
+ 
+     /// Detaches a resource from a rutabaga context.
+     pub fn context_detach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
++        self.attached.remove(&(ctx_id, resource_id));
+         self.rutabaga.context_detach_resource(ctx_id, resource_id)?;
+         Ok(OkNoData)
+     }
+@@ -825,6 +1101,25 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         commands: &mut [u8],
+         fence_ids: &[u64],
+     ) -> VirtioGpuResult {
++        if let (Some(video), Some((ids, command))) = (video(), host_video::parse(commands)) {
++            let mut memory = Vec::with_capacity(ids.len());
++            for id in ids {
++                if !self.attached.contains(&(ctx_id, id)) {
++                    return Err(ErrInvalidResourceId);
++                }
++                let at = self.host_memory(id)? as *mut u8;
++                let size = self.resources[&id].size as usize;
++                memory.push(host_video::Memory { at, size });
++            }
++            (video.submit)(
++                ctx_id,
++                memory.as_ptr(),
++                memory.len(),
++                command.as_ptr(),
++                command.len(),
++            );
++            return Ok(OkNoData);
++        }
+         self.rutabaga.submit_command(ctx_id, commands, fence_ids)?;
+         Ok(OkNoData)
+     }
+@@ -951,6 +1246,27 @@ impl<B: DisplayContext> VirtioGpu<B> {
              resource.size
          );
  
@@ -4376,7 +4507,7 @@ index 7559a00..5265758 100644
          let export = self
              .rutabaga
              .export_blob(resource_id)
-@@ -1000,29 +1283,50 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -1000,29 +1316,50 @@ impl<B: DisplayContext> VirtioGpu<B> {
          }
          #[cfg(target_os = "macos")]
          {
@@ -4440,7 +4571,7 @@ index 7559a00..5265758 100644
      /// Uses the hypervisor to unmap the blob resource.
      pub fn resource_unmap_blob(
          &mut self,
-@@ -1045,24 +1349,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -1045,24 +1382,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
          );
  
          let addr = shm_region.host_addr + offset;
@@ -4474,7 +4605,7 @@ index 7559a00..5265758 100644
  
          Ok(OkNoData)
      }
-@@ -1122,6 +1424,7 @@ mod test {
+@@ -1122,6 +1457,7 @@ mod test {
          use utils::worker_message::WorkerMessage;
          use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
  
@@ -4482,16 +4613,17 @@ index 7559a00..5265758 100644
          let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
          let offset = page_size as u64;
          let guest_base = GuestAddress(0);
-@@ -1141,6 +1444,8 @@ mod test {
+@@ -1141,6 +1477,9 @@ mod test {
              .build()
              .unwrap(),
              resources: Default::default(),
 +            contexts: Default::default(),
++            attached: Default::default(),
 +            plain_2d: true,
              fence_state: Default::default(),
              map_sender,
              scanouts: Default::default(),
-@@ -1165,7 +1470,7 @@ mod test {
+@@ -1165,7 +1504,7 @@ mod test {
          .unwrap();
  
          let worker = thread::spawn(move || {
@@ -4500,7 +4632,7 @@ index 7559a00..5265758 100644
                  let WorkerMessage::GpuAddMapping(reply, _, guest_addr, size, true) =
                      map_receiver.recv().unwrap()
                  else {
-@@ -1175,7 +1480,7 @@ mod test {
+@@ -1175,7 +1514,7 @@ mod test {
                  assert_eq!(size, page_size as u64);
                  reply.send(true).unwrap();
              };
@@ -4509,7 +4641,7 @@ index 7559a00..5265758 100644
                  let WorkerMessage::GpuRemoveMapping(reply, guest_addr, size) =
                      map_receiver.recv().unwrap()
                  else {
-@@ -1186,12 +1491,16 @@ mod test {
+@@ -1186,12 +1525,16 @@ mod test {
                  reply.send(success).unwrap();
              };
  
@@ -4532,7 +4664,7 @@ index 7559a00..5265758 100644
          });
  
          assert!(matches!(
-@@ -1227,6 +1536,21 @@ mod test {
+@@ -1227,6 +1570,21 @@ mod test {
              Ok(OkNoData)
          ));
          assert!(gpu.resources[&1].shmem_offset.is_none());
@@ -4554,7 +4686,7 @@ index 7559a00..5265758 100644
          worker.join().unwrap();
      }
  
-@@ -1370,9 +1694,8 @@ mod test {
+@@ -1370,9 +1728,8 @@ mod test {
          assert!(!scanouts.has_any_enabled());
      }
  
@@ -4566,7 +4698,7 @@ index 7559a00..5265758 100644
          use rutabaga_gfx::{
              RUTABAGA_PIPE_BIND_RENDER_TARGET, RUTABAGA_PIPE_TEXTURE_2D, ResourceCreate3D,
              RutabagaBuilder, RutabagaComponentType, RutabagaFenceHandler, RutabagaIovec,
-@@ -1383,7 +1706,6 @@ mod test {
+@@ -1383,7 +1740,6 @@ mod test {
              .set_default_component(RutabagaComponentType::Rutabaga2D)
              .build()
              .unwrap();
@@ -4574,7 +4706,7 @@ index 7559a00..5265758 100644
          rutabaga
              .resource_create_3d(
                  1,
-@@ -1401,7 +1723,6 @@ mod test {
+@@ -1401,7 +1757,6 @@ mod test {
                  },
              )
              .unwrap();
@@ -4582,7 +4714,7 @@ index 7559a00..5265758 100644
          rutabaga
              .attach_backing(
                  1,
-@@ -1414,12 +1735,62 @@ mod test {
+@@ -1414,12 +1769,62 @@ mod test {
          rutabaga
              .transfer_write(0, 1, Transfer3D::new_2d(0, 0, width, height, 0), None)
              .unwrap();
@@ -4645,7 +4777,7 @@ index 7559a00..5265758 100644
          };
          let mut frame = [0u8; 2 * 2 * 4];
          VirtioGpu::<crate::display::NoopDisplay>::read_2d_resource(
-@@ -1435,3 +1806,38 @@ mod test {
+@@ -1435,3 +1840,38 @@ mod test {
          assert_eq!(frame[2 * 4..], *row(1));
      }
  }

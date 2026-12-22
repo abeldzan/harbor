@@ -789,6 +789,11 @@ func fileBrowserUploads() async throws {
     #expect(arg.hasPrefix("systemd.wants=harbor-mac.service systemd.set_credential_binary=systemd.extra-unit.harbor-mac.service:"))
     #expect(unit.contains("10.88.7.1 host.docker.internal host.harbor.local # harbor"))
     #expect(unit.contains("'/ # harbor$$/d'"))  // $$ is systemd's way to write $
+    #expect(unit.contains("&& sh /run/harbor-mac/video.sh"))  // puts the video driver in place
+    // Linux cuts off what's past 2048 bytes, without a word. The longest is an installed x86-64 one's.
+    let longest = Desktop(name: "box", system: "fedora", user: "me", cpus: 2, memoryMiB: 4096, net: 250, sharesFiles: false, x86: true)
+    let file = URL(fileURLWithPath: "/tmp")
+    #expect(try DesktopSetup.boot(longest, image: nil, dir: file, kernel: file, x86Initrd: file).cmdline.utf8.count < 2048)
 }
 
 @Test func macPortsDecideWhereARequestGoes() {
@@ -851,7 +856,7 @@ func fileBrowserUploads() async throws {
     let arg = DesktopSetup.macNames(d)
     let unit = String(decoding: Data(base64Encoded: String(arg.split(separator: ":").last!))!, as: UTF8.self)
     #expect(unit.contains("ip daddr 10.88.7.1 tcp dport != { 53, \(MacPorts.port) } redirect to :\(MacPorts.port + 1)"))
-    #expect(unit.contains("exec /run/harbor-mac/harbor-mac \(MacPorts.port + 1) 10.88.7.1 \(MacPorts.port)"))
+    #expect(unit.contains("ExecStart=/run/harbor-mac/harbor-mac \(MacPorts.port + 1) 10.88.7.1 \(MacPorts.port)"))
 }
 
 @Test func theGuideIsASkillAndEveryToolIsInIt() {

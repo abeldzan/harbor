@@ -372,10 +372,12 @@ public enum Desktops {
             else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)
-            // host.harbor.local's ports (DesktopSetup.macNames); without it, only what listens on every address answers.
-            if let relay = try? installedHarborMac() {
-                let to = file(d, "setup").appendingPathComponent("harbor-mac")
-                try? VM.copyIfChanged(relay, to: to)
+            // What DesktopSetup.macNames runs: host.harbor.local's ports (vm/guest/harbor-mac.c), without which only what
+            // listens on every address answers, and the video driver (vm/desktop/video), without which the CPU does video.
+            for (name, from) in [("harbor-mac", "harbor-mac"), ("video.sh", "video.sh"), ("harbor_drv_video.so", d.isX86 ? "video-x86_64.so" : "video-arm64.so")] {
+                guard let from = shared(from) else { trace("desktop \(d.name): \(from) is missing from the app"); continue }
+                let to = file(d, "setup").appendingPathComponent(name)
+                try? VM.copyIfChanged(from, to: to)
                 try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
             }
         }
@@ -459,14 +461,11 @@ public enum Desktops {
         return bin
     }
 
-    /// harbor-mac (vm/guest/harbor-mac.c), built with the VM's root by `just rootfs`.
-    static func installedHarborMac() throws -> URL {
+    /// A file of the app's that desktops run (scripts/bundle.sh), built by `just rootfs` and `just desktop`.
+    static func shared(_ name: String) -> URL? {
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let places = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0 }
-        guard let found = places.map({ $0.appendingPathComponent("harbor-mac") }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
-            throw VM.Failure("harbor-mac is missing: run `just rootfs`")
-        }
-        return found
+        return [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0?.appendingPathComponent(name) }
+            .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     // MARK: Inside it

@@ -44,12 +44,14 @@ cli:
 libkrun:
     ./scripts/build-libkrun.sh
 
-# Build what runs Linux desktops: its graphics libraries (build/desktop), kernel (build/vm/kernel-desktop) and what
-# x86-64 ones boot through (build/vm/initrd-x86, from `just fex`); the last two in containers.
+# Build what runs Linux desktops: its graphics libraries (build/desktop), kernel (build/vm/kernel-desktop), what
+# x86-64 ones boot through (build/vm/initrd-x86, from `just fex`) and their video driver (build/vm/video-*.so); the last
+# three in containers.
 desktop:
     ./scripts/build-desktop.sh
     ./scripts/build-kernel.sh desktop
     ./scripts/build-x86-initrd.sh
+    ./scripts/build-video-driver.sh
 
 # Build what gives Windows desktops the Mac's GPU (build/desktop/windows).
 direct3d:

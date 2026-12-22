@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
         shut_down = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
+        if (!firmware) video_start();  // Windows' driver doesn't use it
         screen_add_devices(devices, firmware != NULL, direct3d, width, height, dpi, refresh);
         // Windows has no driver for virtio sound.
         void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);

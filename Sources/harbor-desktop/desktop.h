@@ -7,6 +7,7 @@
 bool screen_start(const char *name, const char *socket_path);
 /// `devices` is either kind of device manager. `direct3d`: Windows has Harbor's GPU driver.
 void screen_add_devices(void *devices, bool pci, bool direct3d, int width, int height, int dpi, int refresh);
+void video_start(void);  // video.m: decodes and encodes Linux's video
 /// The console port of Linux's SPICE agent: ends of pipes for libkrun.
 bool agent_start(int *guest_reads, int *guest_writes);
 void agent_send(NSData *message);              // from the app
@@ -24,6 +25,14 @@ struct host_screen {
     void (*set_cursor)(uint32_t screen, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t hot_x, uint32_t hot_y);
 };
 bool krun_gpu_set_host_screen(struct host_screen screen);  // before the VM starts
+// Video for the Mac's media engine (see host_video.rs there). `submit` gets what Linux's driver sent, with the memory it's about.
+struct memory { uint8_t *at; size_t size; };
+struct host_video {
+    void (*submit)(uint32_t context, const struct memory *memory, size_t count, const uint8_t *command, size_t size);
+    void (*release_memory)(const uint8_t *memory);  // it goes away: returns once nothing uses it
+    void (*end_context)(uint32_t context);
+};
+bool krun_gpu_set_host_video(struct host_video video);     // before the VM starts
 bool krun_gpu_displays_changed(void);                      // Linux asks for display_info again
 // Windows' balloon: how many pages of 4 KiB the guest should give back, and what it says, by VIRTIO_BALLOON_S_* tag
 // (UINT64_MAX for none) with the pages it had given then. Both false until its driver starts.

@@ -58,17 +58,20 @@ enum DesktopSetup {
     /// host.harbor.local. Not through DNS: macOS's DNS proxy answers desktops, and Linux asks .local names only of mDNS.
     /// Then its TCP ports go through harbor-mac, from the folder Harbor shares (vm/guest/harbor-mac.c), so the Mac's
     /// loopback answers too; without nft, only what listens on every address does. The address comes along each time,
-    /// as the machine's network can change between starts.
+    /// as the machine's network can change between starts. That folder also has the driver that gives video to the Mac's
+    /// media engine, which goes in place before anybody logs in (vm/desktop/video/install.sh).
     static func macNames(_ d: Desktop) -> String {
         let mac = "10.88.\(d.net).1", relay = MacPorts.port + 1
         let line = "\(mac) host.docker.internal host.\(Harbor.domain) # harbor"
         let unit = """
             [Unit]
             Description=The Mac as host.docker.internal and host.\(Harbor.domain), with its ports
+            Before=display-manager.service
             [Service]
             ExecStartPre=/bin/sh -c "sed -i '/ # harbor$$/d' /etc/hosts && echo '\(line)' >> /etc/hosts"
             ExecStartPre=-/bin/sh -c "nft delete table ip harbor-mac 2>/dev/null; nft add table ip harbor-mac && nft add chain ip harbor-mac out '{ type nat hook output priority -100; }' && nft add rule ip harbor-mac out ip daddr \(mac) tcp dport != { 53, \(MacPorts.port) } redirect to :\(relay)"
-            ExecStart=/bin/sh -c "mkdir -p /run/harbor-mac && { mountpoint -q /run/harbor-mac || mount -t virtiofs -o ro harbor /run/harbor-mac; } && exec /run/harbor-mac/harbor-mac \(relay) \(mac) \(MacPorts.port)"
+            ExecStartPre=-/bin/sh -c "mkdir -p /run/harbor-mac && { mountpoint -q /run/harbor-mac || mount -t virtiofs -o ro harbor /run/harbor-mac; } && sh /run/harbor-mac/video.sh"
+            ExecStart=/run/harbor-mac/harbor-mac \(relay) \(mac) \(MacPorts.port)
             Restart=on-failure
             RestartSec=5
 
