@@ -1,9 +1,9 @@
 diff --git a/src/arch/src/aarch64/acpi.rs b/src/arch/src/aarch64/acpi.rs
 new file mode 100644
-index 0000000..2bfd926
+index 0000000..5ba4043
 --- /dev/null
 +++ b/src/arch/src/aarch64/acpi.rs
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,492 @@
 +// Copyright 2026 The libkrun Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -23,9 +23,7 @@ index 0000000..2bfd926
 +use acpi_tables::xsdt::XSDT;
 +use zerocopy::IntoBytes;
 +
-+use super::layout::{
-+    PCI_BAR_END, PCI_BAR_START, PCI_ECAM_SIZE, PCI_ECAM_START, POWER_BUTTON_IRQ,
-+};
++use super::layout::{PCI_BAR_END, PCI_BAR_START, PCI_ECAM_SIZE, PCI_ECAM_START, POWER_BUTTON_IRQ};
 +
 +const OEM: [u8; 6] = *b"LIBKRN";
 +pub const TABLES_FILE: &str = "etc/acpi/tables";
@@ -62,6 +60,8 @@ index 0000000..2bfd926
 +pub struct PciFunctionInfo {
 +    pub device: u8,
 +    pub intid: u32,
++    /// Address and size of its shared memory, which has a window to itself: a BAR fits nowhere else in it.
++    pub shared_memory: Option<(u64, u64)>,
 +}
 +
 +#[derive(Clone, Debug)]
@@ -162,18 +162,30 @@ index 0000000..2bfd926
 +        PCI_BAR_END as u32 - 1,
 +        None,
 +    );
-+    let crs = Name::new(
-+        Path::new("_CRS"),
-+        &ResourceTemplate::new(vec![&buses, &memory]),
-+    );
++    let shared: Vec<_> = platform
++        .pci_functions
++        .iter()
++        .filter_map(|function| function.shared_memory)
++        .map(|(address, size)| {
++            AddressSpace::new_memory(
++                AddressSpaceCacheable::NotCacheable,
++                true,
++                address,
++                address + size - 1,
++                None,
++            )
++        })
++        .collect();
++    let mut resources: Vec<&dyn Aml> = vec![&buses, &memory];
++    resources.extend(shared.iter().map(|window| window as &dyn Aml));
++    let crs = Name::new(Path::new("_CRS"), &ResourceTemplate::new(resources));
 +    let prt = Name::new(Path::new("_PRT"), &routes);
 +    // The system may control every PCI Express feature that it asks for.
 +    let granted = Return::new(&Arg(3));
 +    let osc = Method::new(Path::new("_OSC"), 4, false, vec![&granted]);
 +    // The configuration space belongs to the machine, not to a device behind the bridge.
 +    let reserved_hid = Name::new(Path::new("_HID"), &EISAName::new("PNP0C02"));
-+    let reserved_memory =
-+        Memory32Fixed::new(true, PCI_ECAM_START as u32, PCI_ECAM_SIZE as u32);
++    let reserved_memory = Memory32Fixed::new(true, PCI_ECAM_START as u32, PCI_ECAM_SIZE as u32);
 +    let reserved_crs = Name::new(
 +        Path::new("_CRS"),
 +        &ResourceTemplate::new(vec![&reserved_memory]),
@@ -345,12 +357,7 @@ index 0000000..2bfd926
 +
 +    let fadt_len = fadt.len();
 +    let fadt = add(&fadt);
-+    let mut entries = vec![
-+        fadt,
-+        add(&madt(platform)),
-+        add(&gtdt()),
-+        add(&aml(&mcfg)),
-+    ];
++    let mut entries = vec![fadt, add(&madt(platform)), add(&gtdt()), add(&aml(&mcfg))];
 +    if let Some((address, intid)) = platform.serial {
 +        entries.push(add(&spcr(address, intid)));
 +    }
@@ -421,6 +428,7 @@ index 0000000..2bfd926
 +            pci_functions: vec![PciFunctionInfo {
 +                device: 1,
 +                intid: 40,
++                shared_memory: Some((0x4_0000_0000, 0x2_0000_0000)),
 +            }],
 +        });
 +        let mut blobs = [files.tables, files.rsdp];
@@ -466,7 +474,13 @@ index 0000000..2bfd926
 +            .collect();
 +        assert_eq!(names, [b"FACP", b"APIC", b"GTDT", b"MCFG", b"SPCR"]);
 +        let fadt = table(u64_at(xsdt, TABLE_HEADER_LEN));
-+        assert_eq!(&table(u64_at(fadt, FADT_X_DSDT))[..4], b"DSDT");
++        let dsdt = table(u64_at(fadt, FADT_X_DSDT));
++        assert_eq!(&dsdt[..4], b"DSDT");
++        // The window of the shared memory: a range of 64-bit addresses, from the first to the last.
++        let ends = [0x4_0000_0000u64, 0x5_ffff_ffff]
++            .map(u64::to_le_bytes)
++            .concat();
++        assert!(dsdt.windows(16).any(|bytes| bytes == ends));
 +
 +        // Each entry of the interrupt table says how long it is.
 +        let madt = table(u64_at(xsdt, TABLE_HEADER_LEN + 8));
@@ -520,7 +534,7 @@ index 2c08631..00170cc 100644
 +pub const MSI_IRQ_BASE: u32 = 256;
 +pub const MSI_IRQ_COUNT: u32 = 256;
 diff --git a/src/arch/src/aarch64/mod.rs b/src/arch/src/aarch64/mod.rs
-index 4283c75..c12eee0 100644
+index 4283c75..27e46cb 100644
 --- a/src/arch/src/aarch64/mod.rs
 +++ b/src/arch/src/aarch64/mod.rs
 @@ -3,6 +3,8 @@
@@ -532,6 +546,29 @@ index 4283c75..c12eee0 100644
  /// Layout for this aarch64 system.
  pub mod layout;
  
+@@ -78,6 +80,8 @@ pub fn arch_memory_regions(
+         firmware_addr: FIRMWARE_START,
+         #[cfg(target_os = "macos")]
+         ipa_size: 0,
++        #[cfg(target_os = "macos")]
++        small_pages: false,
+     };
+     let regions = if let Some(firmware_size) = firmware_size {
+         vec![
+diff --git a/src/arch/src/lib.rs b/src/arch/src/lib.rs
+index bfa0095..e3141c2 100644
+--- a/src/arch/src/lib.rs
++++ b/src/arch/src/lib.rs
+@@ -24,6 +24,9 @@ pub struct ArchMemoryInfo {
+     pub firmware_addr: u64,
+     #[cfg(target_os = "macos")]
+     pub ipa_size: u32,
++    /// Lets the hypervisor map memory in pieces of 4 KiB, not only of the Mac's 16.
++    #[cfg(target_os = "macos")]
++    pub small_pages: bool,
+ }
+ 
+ /// Module for aarch64 related functionality.
 diff --git a/src/devices/Cargo.toml b/src/devices/Cargo.toml
 index 4e049f4..2438078 100644
 --- a/src/devices/Cargo.toml
@@ -545,7 +582,7 @@ index 4e049f4..2438078 100644
  test_utils = []
  tsi-fault-injection = []
 diff --git a/src/devices/src/fdt/aarch64.rs b/src/devices/src/fdt/aarch64.rs
-index 97a6022..7c03965 100644
+index 97a6022..1b69746 100644
 --- a/src/devices/src/fdt/aarch64.rs
 +++ b/src/devices/src/fdt/aarch64.rs
 @@ -11,6 +11,11 @@ use std::{io, result};
@@ -579,7 +616,7 @@ index 97a6022..7c03965 100644
  
      // End Header node.
      fdt.end_node(root_node)?;
-@@ -263,6 +273,86 @@ fn create_gic_node(fdt: &mut FdtWriter, gic_device: &IrqChip) -> Result<()> {
+@@ -263,6 +273,94 @@ fn create_gic_node(fdt: &mut FdtWriter, gic_device: &IrqChip) -> Result<()> {
      Ok(())
  }
  
@@ -605,6 +642,7 @@ index 97a6022..7c03965 100644
 +fn create_pci_node(fdt: &mut FdtWriter, functions: &[PciFunctionInfo]) -> Result<()> {
 +    const IO_SPACE: u32 = 0x0100_0000;
 +    const MEMORY_32: u32 = 0x0200_0000;
++    const MEMORY_64: u32 = 0x0300_0000;
 +    const DEVICE_SHIFT: u32 = 11;
 +    let high = |value: u64| (value >> 32) as u32;
 +
@@ -619,6 +657,10 @@ index 97a6022..7c03965 100644
 +    fdt.property_u32("linux,pci-domain", 0)?;
 +    fdt.property_null("dma-coherent")?;
 +    let mut ranges = Vec::new();
++    let shared = functions
++        .iter()
++        .filter_map(|function| function.shared_memory)
++        .map(|(address, size)| (MEMORY_64, address, address, size));
 +    for (space, bus, cpu, size) in [
 +        (IO_SPACE, 0, PCI_PIO_START, PCI_PIO_SIZE),
 +        (
@@ -627,7 +669,10 @@ index 97a6022..7c03965 100644
 +            PCI_BAR_START,
 +            PCI_BAR_END - PCI_BAR_START,
 +        ),
-+    ] {
++    ]
++    .into_iter()
++    .chain(shared)
++    {
 +        ranges.extend([
 +            space,
 +            high(bus),
@@ -3809,7 +3854,7 @@ index c252a26..31978dd 100644
  pub(crate) mod virtio_gpu;
  mod worker;
 diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
-index 7559a00..ad4f94b 100644
+index 7559a00..65034b6 100644
 --- a/src/devices/src/virtio/gpu/virtio_gpu.rs
 +++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
 @@ -1,4 +1,4 @@
@@ -3838,24 +3883,29 @@ index 7559a00..ad4f94b 100644
      const fn has_any_enabled(self) -> bool {
          self.0 != 0
      }
-@@ -276,6 +280,8 @@ struct VirtioGpuResource {
+@@ -276,6 +280,11 @@ struct VirtioGpuResource {
      size: u64, // only for blob resources
      shmem_offset: Option<u64>,
      rutabaga_external_mapping: bool,
 +    /// Where a blob is in this process, once it has been shown: see `host_memory`.
 +    host_memory: Option<u64>,
++    /// Where the guest sees `host_memory` itself, if it does.
++    #[cfg(target_os = "macos")]
++    guest_addr: Option<u64>,
  }
  
  impl VirtioGpuResource {
-@@ -297,14 +303,43 @@ impl VirtioGpuResource {
+@@ -297,7 +306,37 @@ impl VirtioGpuResource {
              format,
              shmem_offset: None,
              rutabaga_external_mapping: false,
 +            host_memory: None,
-         }
-     }
- }
- 
++            #[cfg(target_os = "macos")]
++            guest_addr: None,
++        }
++    }
++}
++
 +/// Where a scanout's pixels are in the blob resource that backs it.
 +#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 +struct BlobLayout {
@@ -3871,7 +3921,7 @@ index 7559a00..ad4f94b 100644
 +        let row = u64::from(info.r.width) * bpp;
 +        if info.r.width == 0 || info.r.height == 0 || stride < row {
 +            return None;
-+        }
+         }
 +        let offset = u64::from(info.offsets[0])
 +            .checked_add(u64::from(info.r.y).checked_mul(stride)?)?
 +            .checked_add(u64::from(info.r.x) * bpp)?;
@@ -3880,10 +3930,10 @@ index 7559a00..ad4f94b 100644
 +            .checked_add(row)?
 +            .checked_add(offset)?;
 +        (end <= blob_size).then_some(Self { offset, stride })
-+    }
-+}
-+
- pub struct VirtioGpuScanout {
+     }
+ }
+ 
+@@ -305,6 +344,7 @@ pub struct VirtioGpuScanout {
      resource_id: u32,
      width: u32,
      height: u32,
@@ -3891,7 +3941,7 @@ index 7559a00..ad4f94b 100644
  }
  
  /// The GPU state on the worker thread, which creates the display backend `B`
-@@ -312,6 +347,9 @@ pub struct VirtioGpuScanout {
+@@ -312,6 +352,9 @@ pub struct VirtioGpuScanout {
  pub struct VirtioGpu<B> {
      rutabaga: Rutabaga,
      resources: BTreeMap<u32, VirtioGpuResource>,
@@ -3901,7 +3951,7 @@ index 7559a00..ad4f94b 100644
      fence_state: Arc<Mutex<FenceState>>,
      #[cfg(target_os = "macos")]
      map_sender: Sender<WorkerMessage>,
-@@ -444,6 +482,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -444,6 +487,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
          display_backend: &mut impl DisplayBackend<Context = B>,
      ) -> Self {
          let fence_state = Arc::new(Mutex::new(Default::default()));
@@ -3909,7 +3959,7 @@ index 7559a00..ad4f94b 100644
  
          let rutabaga = match Self::create_rutabaga(
              mem.clone(),
-@@ -458,6 +497,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -458,6 +502,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
                  warn!(
                      "Failed to create virtio_gpu backend with the requested parameters. Falling back to safe defaults."
                  );
@@ -3917,7 +3967,7 @@ index 7559a00..ad4f94b 100644
                  Self::create_fallback_rutabaga(
                      mem.clone(),
                      queue_ctl.clone(),
-@@ -476,6 +516,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -476,6 +521,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Self {
              rutabaga,
              resources: Default::default(),
@@ -3926,7 +3976,7 @@ index 7559a00..ad4f94b 100644
              fence_state,
              scanouts: Default::default(),
              displays,
-@@ -542,19 +584,20 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -542,19 +589,28 @@ impl<B: DisplayContext> VirtioGpu<B> {
  
      /// Releases guest kernel reference on the resource.
      pub fn unref_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
@@ -3942,10 +3992,17 @@ index 7559a00..ad4f94b 100644
 -                "The driver requested unref_resource, but resource {resource_id} has \
 -                     associated scanouts, refusing to delete the resource."
 -            );
--            return Err(ErrUnspec);
 +        // Windows' driver frees the resource on its screen before it shows the next one.
 +        for scanout_id in resource.scanouts.iter_enabled() {
 +            self.set_scanout(scanout_id, 0, 0, 0)?;
++        }
++        // The guest may not have unmapped it, and must not see what this process has there next.
++        #[cfg(target_os = "macos")]
++        if let Some(guest_addr) = resource.guest_addr
++            && !self.unmap_from_guest(guest_addr, resource.size)
++        {
++            error!("resource {resource_id} stays: it can't be unmapped from the guest");
+             return Err(ErrUnspec);
          }
 +        self.resources.remove(&resource_id);
  
@@ -3955,7 +4012,7 @@ index 7559a00..ad4f94b 100644
          if resource.rutabaga_external_mapping {
              self.rutabaga.unmap(resource_id)?;
          }
-@@ -616,10 +659,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -616,10 +672,64 @@ impl<B: DisplayContext> VirtioGpu<B> {
              resource_id,
              width,
              height,
@@ -4020,7 +4077,7 @@ index 7559a00..ad4f94b 100644
      // The resource can be larger than the scanout, but the frame only holds
      // the scanout.
      fn read_2d_resource(
-@@ -656,13 +753,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -656,13 +766,45 @@ impl<B: DisplayContext> VirtioGpu<B> {
              .ok_or(ErrInvalidResourceId)?;
  
          for scanout_id in resource.scanouts.iter_enabled() {
@@ -4067,7 +4124,7 @@ index 7559a00..ad4f94b 100644
              };
              if read.is_err() {
                  // Release the frame instead of presenting a half-written
-@@ -689,7 +818,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -689,7 +831,55 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkNoData)
      }
  
@@ -4124,7 +4181,7 @@ index 7559a00..ad4f94b 100644
          let display_info = self
              .displays
              .iter()
-@@ -699,7 +876,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -699,7 +889,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
          Ok(OkDisplayInfo(display_info))
      }
  
@@ -4134,7 +4191,7 @@ index 7559a00..ad4f94b 100644
          let display = self
              .displays
              .get(scanout_id as usize)
-@@ -709,6 +887,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -709,6 +900,34 @@ impl<B: DisplayContext> VirtioGpu<B> {
      }
  
      /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.
@@ -4169,7 +4226,7 @@ index 7559a00..ad4f94b 100644
      pub fn transfer_write(
          &mut self,
          ctx_id: u32,
-@@ -797,15 +1003,54 @@ impl<B: DisplayContext> VirtioGpu<B> {
+@@ -797,15 +1016,54 @@ impl<B: DisplayContext> VirtioGpu<B> {
      ) -> VirtioGpuResult {
          self.rutabaga
              .create_context(ctx_id, context_init, context_name)?;
@@ -4224,7 +4281,141 @@ index 7559a00..ad4f94b 100644
      /// Attaches a resource to a rutabaga context.
      pub fn context_attach_resource(&mut self, ctx_id: u32, resource_id: u32) -> VirtioGpuResult {
          self.rutabaga.context_attach_resource(ctx_id, resource_id)?;
-@@ -1141,6 +1386,8 @@ mod test {
+@@ -951,6 +1209,27 @@ impl<B: DisplayContext> VirtioGpu<B> {
+             resource.size
+         );
+ 
++        // This process can only place memory in the window by whole pages of the Mac. The hypervisor can
++        // map smaller ones (see ArchMemoryInfo::small_pages), so the guest gets the blob where it is.
++        #[cfg(target_os = "macos")]
++        {
++            let size = resource.size;
++            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
++            if !offset.is_multiple_of(page) || !size.is_multiple_of(page) {
++                let memory = self.host_memory(resource_id)?;
++                if !self.map_in_guest(memory, guest_addr, size) {
++                    return Err(ErrUnspec);
++                }
++                if let Some(resource) = self.resources.get_mut(&resource_id) {
++                    resource.guest_addr = Some(guest_addr);
++                    resource.shmem_offset = Some(offset);
++                }
++                return Ok(OkMapInfo {
++                    map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
++                });
++            }
++        }
++
+         let export = self
+             .rutabaga
+             .export_blob(resource_id)
+@@ -1000,29 +1279,50 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         }
+         #[cfg(target_os = "macos")]
+         {
+-            let (reply_sender, reply_receiver) = unbounded();
+-            self.map_sender
+-                .send(WorkerMessage::GpuAddMapping(
+-                    reply_sender,
+-                    addr,
+-                    guest_addr,
+-                    resource.size,
+-                    true,
+-                ))
+-                .unwrap();
+-            if !reply_receiver.recv().unwrap() {
+-                let _ = Self::release_blob_placement(addr, resource.size);
++            let size = resource.size;
++            if !self.map_in_guest(addr, guest_addr, size) {
++                let _ = Self::release_blob_placement(addr, size);
+                 return Err(ErrUnspec);
+             }
+         }
+ 
+-        resource.shmem_offset = Some(offset);
++        if let Some(resource) = self.resources.get_mut(&resource_id) {
++            resource.shmem_offset = Some(offset);
++        }
+         // Access flags not a part of the virtio-gpu spec.
+         Ok(OkMapInfo {
+             map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
+         })
+     }
+ 
++    #[cfg(target_os = "macos")]
++    fn map_in_guest(&self, addr: u64, guest_addr: u64, size: u64) -> bool {
++        let (reply_sender, reply_receiver) = unbounded();
++        self.map_sender
++            .send(WorkerMessage::GpuAddMapping(
++                reply_sender,
++                addr,
++                guest_addr,
++                size,
++                true,
++            ))
++            .unwrap();
++        reply_receiver.recv().unwrap()
++    }
++
++    #[cfg(target_os = "macos")]
++    fn unmap_from_guest(&self, guest_addr: u64, size: u64) -> bool {
++        let (reply_sender, reply_receiver) = unbounded();
++        self.map_sender
++            .send(WorkerMessage::GpuRemoveMapping(
++                reply_sender,
++                guest_addr,
++                size,
++            ))
++            .unwrap();
++        reply_receiver.recv().unwrap()
++    }
++
+     /// Uses the hypervisor to unmap the blob resource.
+     pub fn resource_unmap_blob(
+         &mut self,
+@@ -1045,24 +1345,22 @@ impl<B: DisplayContext> VirtioGpu<B> {
+         );
+ 
+         let addr = shm_region.host_addr + offset;
++        let size = resource.size;
+         #[cfg(target_os = "macos")]
+         {
+-            let guest_addr = shm_region.guest_addr + offset;
+-            let (reply_sender, reply_receiver) = unbounded();
+-            self.map_sender
+-                .send(WorkerMessage::GpuRemoveMapping(
+-                    reply_sender,
+-                    guest_addr,
+-                    resource.size,
+-                ))
+-                .unwrap();
+-            if !reply_receiver.recv().unwrap() {
++            if !self.unmap_from_guest(shm_region.guest_addr + offset, size) {
+                 error!("failed to remove guest mapping for resource {resource_id}");
+                 return Err(ErrUnspec);
+             }
++            // The blob's own memory, which nothing was placed for.
++            if let Some(resource) = self.resources.get_mut(&resource_id)
++                && resource.guest_addr.take().is_some()
++            {
++                return Ok(OkNoData);
++            }
+         }
+ 
+-        Self::release_blob_placement(addr, resource.size)?;
++        Self::release_blob_placement(addr, size)?;
+ 
+         Ok(OkNoData)
+     }
+@@ -1122,6 +1420,7 @@ mod test {
+         use utils::worker_message::WorkerMessage;
+         use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+ 
++        const SMALL_PAGE: u64 = 4096;
+         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+         let offset = page_size as u64;
+         let guest_base = GuestAddress(0);
+@@ -1141,6 +1440,8 @@ mod test {
              .build()
              .unwrap(),
              resources: Default::default(),
@@ -4233,7 +4424,70 @@ index 7559a00..ad4f94b 100644
              fence_state: Default::default(),
              map_sender,
              scanouts: Default::default(),
-@@ -1370,9 +1617,8 @@ mod test {
+@@ -1165,7 +1466,7 @@ mod test {
+         .unwrap();
+ 
+         let worker = thread::spawn(move || {
+-            let complete_map = || {
++            let complete_map = |offset| {
+                 let WorkerMessage::GpuAddMapping(reply, _, guest_addr, size, true) =
+                     map_receiver.recv().unwrap()
+                 else {
+@@ -1175,7 +1476,7 @@ mod test {
+                 assert_eq!(size, page_size as u64);
+                 reply.send(true).unwrap();
+             };
+-            let complete_unmap = |success| {
++            let complete_unmap = |offset, success| {
+                 let WorkerMessage::GpuRemoveMapping(reply, guest_addr, size) =
+                     map_receiver.recv().unwrap()
+                 else {
+@@ -1186,12 +1487,16 @@ mod test {
+                 reply.send(success).unwrap();
+             };
+ 
+-            complete_map();
+-            complete_unmap(false);
+-            complete_map();
+-            complete_unmap(true);
+-            complete_map();
+-            complete_unmap(true);
++            complete_map(offset);
++            complete_unmap(offset, false);
++            complete_map(offset);
++            complete_unmap(offset, true);
++            complete_map(offset);
++            complete_unmap(offset, true);
++            for _ in 0..2 {
++                complete_map(SMALL_PAGE);
++                complete_unmap(SMALL_PAGE, true);
++            }
+         });
+ 
+         assert!(matches!(
+@@ -1227,6 +1532,21 @@ mod test {
+             Ok(OkNoData)
+         ));
+         assert!(gpu.resources[&1].shmem_offset.is_none());
++
++        // Between the Mac's pages, the guest gets the blob's own memory. Both ways to end that take it away.
++        for last in [false, true] {
++            assert!(matches!(
++                gpu.resource_map_blob(1, &shm_region, SMALL_PAGE),
++                Ok(OkMapInfo { .. })
++            ));
++            assert!(gpu.resources[&1].guest_addr.is_some());
++            if last {
++                gpu.unref_resource(1).unwrap();
++            } else {
++                gpu.resource_unmap_blob(1, &shm_region).unwrap();
++                assert!(gpu.resources[&1].guest_addr.is_none());
++            }
++        }
+         worker.join().unwrap();
+     }
+ 
+@@ -1370,9 +1690,8 @@ mod test {
          assert!(!scanouts.has_any_enabled());
      }
  
@@ -4245,7 +4499,7 @@ index 7559a00..ad4f94b 100644
          use rutabaga_gfx::{
              RUTABAGA_PIPE_BIND_RENDER_TARGET, RUTABAGA_PIPE_TEXTURE_2D, ResourceCreate3D,
              RutabagaBuilder, RutabagaComponentType, RutabagaFenceHandler, RutabagaIovec,
-@@ -1383,7 +1629,6 @@ mod test {
+@@ -1383,7 +1702,6 @@ mod test {
              .set_default_component(RutabagaComponentType::Rutabaga2D)
              .build()
              .unwrap();
@@ -4253,7 +4507,7 @@ index 7559a00..ad4f94b 100644
          rutabaga
              .resource_create_3d(
                  1,
-@@ -1401,7 +1646,6 @@ mod test {
+@@ -1401,7 +1719,6 @@ mod test {
                  },
              )
              .unwrap();
@@ -4261,7 +4515,7 @@ index 7559a00..ad4f94b 100644
          rutabaga
              .attach_backing(
                  1,
-@@ -1414,12 +1658,62 @@ mod test {
+@@ -1414,12 +1731,62 @@ mod test {
          rutabaga
              .transfer_write(0, 1, Transfer3D::new_2d(0, 0, width, height, 0), None)
              .unwrap();
@@ -4324,7 +4578,7 @@ index 7559a00..ad4f94b 100644
          };
          let mut frame = [0u8; 2 * 2 * 4];
          VirtioGpu::<crate::display::NoopDisplay>::read_2d_resource(
-@@ -1435,3 +1729,38 @@ mod test {
+@@ -1435,3 +1802,38 @@ mod test {
          assert_eq!(frame[2 * 4..], *row(1));
      }
  }
@@ -4895,10 +5149,41 @@ index 8e821e9..8016d26 100644
                                  self.process_rx_queue_event();
                              }
 diff --git a/src/devices/src/virtio/pci.rs b/src/devices/src/virtio/pci.rs
-index d73b6f7..2634dbe 100644
+index d73b6f7..5807f61 100644
 --- a/src/devices/src/virtio/pci.rs
 +++ b/src/devices/src/virtio/pci.rs
-@@ -77,7 +77,8 @@ const MSIX_TABLE_ENTRY_SIZE: u64 = 16;
+@@ -34,6 +34,7 @@ const PCI_BAR0_INDEX: u8 = 0;
+ const PCI_SUBSYSTEM_DEVICE_ID_BASE: u16 = 0x40;
+ const VIRTIO_PCI_CAPABILITY_LENGTH: u8 = 16;
+ const VIRTIO_PCI_NOTIFY_CAPABILITY_LENGTH: u8 = 20;
++const VIRTIO_PCI_CAPABILITY_64_LENGTH: u8 = 24;
+ const PCI_CFG_DATA_SIZE: usize = size_of::<u32>();
+ const BYTE_SIZE: usize = size_of::<u8>();
+ const WORD_SIZE: usize = size_of::<u16>();
+@@ -48,6 +49,7 @@ const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+ const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+ const VIRTIO_PCI_CAP_PCI_CFG: u8 = 5;
++const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
+ 
+ const PCI_CONFIG_SIZE: usize = PCI_CONVENTIONAL_CONFIG_SPACE_SIZE;
+ const PCI_BAR0_OFFSET: usize = pci_config::BAR0;
+@@ -61,6 +63,14 @@ const PCI_BAR_ATTRIBUTE_MASK: u32 = 0x0f;
+ const PCI_BAR_ADDRESS_MASK: u32 = !PCI_BAR_ATTRIBUTE_MASK;
+ const PCI_BAR_PROBE_VALUE: u32 = u32::MAX;
+ 
++// Shared memory is in a BAR of its own, 64 bits wide, so it takes the registers of BAR4 and BAR5.
++const PCI_SHM_BAR_INDEX: u8 = 4;
++const PCI_SHM_BAR_OFFSET: usize = pci_config::BAR0 + PCI_SHM_BAR_INDEX as usize * DWORD_SIZE;
++const PCI_SHM_BAR_END: usize = PCI_SHM_BAR_OFFSET + QWORD_SIZE - 1;
++const PCI_SHM_BAR_ATTRIBUTES: u64 = 0x0c; // 64 bits, prefetchable
++/// The GPU is the only device with shared memory on PCI: VIRTIO_GPU_SHM_ID_HOST_VISIBLE.
++const SHM_ID: u8 = 1;
++
+ const COMMON_CFG_OFFSET: u64 = 0x0000;
+ const NOTIFY_CFG_OFFSET: u64 = 0x1000;
+ const NOTIFY_CFG_LEN: u32 = 0x1000;
+@@ -77,7 +87,8 @@ const MSIX_TABLE_ENTRY_SIZE: u64 = 16;
  // vectors make the guest fall back to one config vector plus one vector shared
  // by every queue, so each signal raises a single interrupt.
  const MSIX_TABLE_SIZE: u16 = 2;
@@ -4908,7 +5193,7 @@ index d73b6f7..2634dbe 100644
  const MSIX_PBA_LEN: u64 = QWORD_SIZE as u64;
  const PCI_CAPABILITY_ID_MSIX: u8 = 0x11;
  const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
-@@ -96,6 +97,7 @@ mod pci_config {
+@@ -96,6 +107,7 @@ mod pci_config {
      pub const COMMAND: usize = 0x04;
      pub const STATUS: usize = 0x06;
      pub const REVISION_ID: usize = 0x08;
@@ -4916,7 +5201,39 @@ index d73b6f7..2634dbe 100644
      pub const HEADER_TYPE: usize = 0x0e;
      pub const BAR0: usize = 0x10;
      pub const SUBSYSTEM_VENDOR_ID: usize = 0x2c;
-@@ -250,23 +252,35 @@ struct MsixState {
+@@ -116,6 +128,8 @@ mod vendor_cap {
+     pub const REGION_OFFSET: usize = 0x08;
+     pub const REGION_LENGTH: usize = 0x0c;
+     pub const NOTIFY_MULTIPLIER: usize = 0x10;
++    pub const REGION_OFFSET_HIGH: usize = 0x10;
++    pub const REGION_LENGTH_HIGH: usize = 0x14;
+     pub const PCI_CONFIG_DATA: usize = 0x10;
+ }
+ 
+@@ -166,7 +180,7 @@ pub enum CreatePciTransportError {
+     InvalidBarBase(u32),
+     MissingVersion1,
+     UnknownDeviceConfigLength,
+-    SharedMemoryNotSupported,
++    InvalidSharedMemory { guest_addr: u64, size: usize },
+ }
+ 
+ impl Display for CreatePciTransportError {
+@@ -192,8 +206,11 @@ impl Display for CreatePciTransportError {
+                     "virtio device did not report its configuration space length"
+                 )
+             }
+-            Self::SharedMemoryNotSupported => {
+-                write!(f, "virtio-pci shared-memory regions are not supported")
++            Self::InvalidSharedMemory { guest_addr, size } => {
++                write!(
++                    f,
++                    "a BAR can't hold shared memory of 0x{size:x} bytes at 0x{guest_addr:x}"
++                )
+             }
+         }
+     }
+@@ -250,23 +267,35 @@ struct MsixState {
      sender: Arc<dyn PciMsiSender>,
      enabled: bool,
      function_masked: bool,
@@ -4955,7 +5272,7 @@ index d73b6f7..2634dbe 100644
      fn reset_vectors(&mut self) {
          self.config_vector = VIRTIO_MSI_NO_VECTOR;
          self.queue_vectors.fill(VIRTIO_MSI_NO_VECTOR);
-@@ -288,7 +302,7 @@ impl MsixState {
+@@ -288,7 +317,7 @@ impl MsixState {
      }
  
      fn signal_queues(&mut self) -> io::Result<()> {
@@ -4964,7 +5281,7 @@ index d73b6f7..2634dbe 100644
          let mut result = Ok(());
          for index in 0..self.queue_vectors.len() {
              let vector = self.queue_vectors[index];
-@@ -374,13 +388,14 @@ impl PciInterrupt {
+@@ -374,13 +403,14 @@ impl PciInterrupt {
          line: Arc<dyn PciIntxLine>,
          msi_sender: Option<Arc<dyn PciMsiSender>>,
          num_queues: usize,
@@ -4980,7 +5297,7 @@ index d73b6f7..2634dbe 100644
              }),
              line,
              log_target,
-@@ -423,7 +438,7 @@ impl PciInterrupt {
+@@ -423,7 +453,7 @@ impl PciInterrupt {
  
      fn set_config_vector(&self, vector: u16) {
          if let Some(msix) = self.0.state.lock().unwrap().msix.as_mut() {
@@ -4989,7 +5306,7 @@ index d73b6f7..2634dbe 100644
          }
      }
  
-@@ -439,24 +454,11 @@ impl PciInterrupt {
+@@ -439,24 +469,11 @@ impl PciInterrupt {
      }
  
      fn set_queue_vector(&self, queue_index: u32, vector: u16) {
@@ -5019,7 +5336,7 @@ index d73b6f7..2634dbe 100644
          }
      }
  
-@@ -465,7 +467,7 @@ impl PciInterrupt {
+@@ -465,7 +482,7 @@ impl PciInterrupt {
          let Some(msix) = state.msix.as_ref() else {
              return false;
          };
@@ -5028,7 +5345,7 @@ index d73b6f7..2634dbe 100644
              let relative = offset - MSIX_TABLE_OFFSET;
              let (chunks, _) = data.as_chunks_mut::<DWORD_SIZE>();
              for (index, chunk) in chunks.iter_mut().enumerate() {
-@@ -488,7 +490,7 @@ impl PciInterrupt {
+@@ -488,7 +505,7 @@ impl PciInterrupt {
          let Some(msix) = state.msix.as_mut() else {
              return false;
          };
@@ -5037,7 +5354,7 @@ index d73b6f7..2634dbe 100644
              let relative = offset - MSIX_TABLE_OFFSET;
              let (chunks, _) = data.as_chunks::<DWORD_SIZE>();
              for (index, chunk) in chunks.iter().enumerate() {
-@@ -602,6 +604,21 @@ impl PciQueueRegisters {
+@@ -602,6 +619,54 @@ impl PciQueueRegisters {
      }
  }
  
@@ -5056,10 +5373,83 @@ index d73b6f7..2634dbe 100644
 +    }
 +}
 +
++/// The BAR of a device's shared memory. The hypervisor maps that memory, at an address that stays: the
++/// guest is told of a window that only fits the BAR there.
++struct ShmBar {
++    guest_addr: u64,
++    size: u64,
++    /// What the guest wrote. The bits below the size stay 0, which is how it finds out the size.
++    address: u64,
++}
++
++impl ShmBar {
++    fn new(guest_addr: u64, size: usize) -> Result<Self, CreatePciTransportError> {
++        let bytes = size as u64;
++        if !bytes.is_power_of_two() || bytes < 16 || !guest_addr.is_multiple_of(bytes) {
++            return Err(CreatePciTransportError::InvalidSharedMemory { guest_addr, size });
++        }
++        Ok(Self {
++            guest_addr,
++            size: bytes,
++            address: guest_addr,
++        })
++    }
++
++    fn read_u8(&self, index: usize) -> u8 {
++        (self.address | PCI_SHM_BAR_ATTRIBUTES).to_le_bytes()[index]
++    }
++
++    fn write_u8(&mut self, index: usize, value: u8) {
++        let mut bytes = self.address.to_le_bytes();
++        bytes[index] = value;
++        self.address = u64::from_le_bytes(bytes) & !(self.size - 1);
++    }
++}
++
  struct PciConfigSpace([u8; PCI_CONFIG_SIZE]);
  
  impl Default for PciConfigSpace {
-@@ -731,16 +748,21 @@ impl VirtioPciTransport {
+@@ -657,6 +722,7 @@ pub struct VirtioPciTransport {
+     config: PciConfigSpace,
+     bar_base: u32,
+     bar_probe: bool,
++    shm_bar: Option<ShmBar>,
+     interrupt: PciInterrupt,
+     device_interrupt: InterruptTransport,
+     capabilities: Vec<Capability>,
+@@ -679,7 +745,7 @@ impl VirtioPciTransport {
+         msi_sender: Option<Arc<dyn PciMsiSender>>,
+         bar_base: u32,
+     ) -> Result<Self, CreatePciTransportError> {
+-        let (device_type, device_name, avail_features, device_config_len, has_shm) = {
++        let (device_type, device_name, avail_features, device_config_len, shm) = {
+             let locked = device.try_lock().expect(
+                 "Mutex of VirtioDevice should not be locked when creating virtio-pci transport",
+             );
+@@ -688,16 +754,18 @@ impl VirtioPciTransport {
+                 locked.device_name().to_string(),
+                 locked.avail_features(),
+                 locked.config_len(),
+-                locked.shm_region().is_some(),
++                locked
++                    .shm_region()
++                    .map(|region| (region.guest_addr, region.size)),
+             )
+         };
+ 
+         if avail_features & (1u64 << VIRTIO_F_VERSION_1) == 0 {
+             return Err(CreatePciTransportError::MissingVersion1);
+         }
+-        if has_shm {
+-            return Err(CreatePciTransportError::SharedMemoryNotSupported);
+-        }
++        let shm_bar = shm
++            .map(|(guest_addr, size)| ShmBar::new(guest_addr, size))
++            .transpose()?;
+         let device_config_len =
+             device_config_len.ok_or(CreatePciTransportError::UnknownDeviceConfigLength)?;
+         let device_config_end = if msi_sender.is_some() {
+@@ -731,22 +799,33 @@ impl VirtioPciTransport {
              .iter()
              .map(|queue| PciQueueRegisters::new(queue.size))
              .collect();
@@ -5077,22 +5467,36 @@ index d73b6f7..2634dbe 100644
              format!("{}[{device_name}]", module_path!()),
          );
          let device_interrupt = InterruptTransport::from_handler(Arc::new(interrupt.clone()));
-         let (config, capabilities, pci_cfg_cap_offset, msix_cap_offset) =
+-        let (config, capabilities, pci_cfg_cap_offset, msix_cap_offset) =
 -            Self::build_config(device_type, device_config_len, interrupt_line, has_msix);
-+            Self::build_config(device_type, device_config_len, interrupt_line, msix);
++        let (config, capabilities, pci_cfg_cap_offset, msix_cap_offset) = Self::build_config(
++            device_type,
++            device_config_len,
++            interrupt_line,
++            msix,
++            shm_bar.as_ref().map(|bar| bar.size),
++        );
  
          Ok(Self {
              state,
-@@ -815,7 +837,7 @@ impl VirtioPciTransport {
+             config,
+             bar_base,
+             bar_probe: false,
++            shm_bar,
+             interrupt,
+             device_interrupt,
+             capabilities,
+@@ -815,7 +894,8 @@ impl VirtioPciTransport {
          device_type: u32,
          device_config_len: u32,
          interrupt_line: u8,
 -        has_msix: bool,
 +        msix: Option<u16>,
++        shm_size: Option<u64>,
      ) -> (
          PciConfigSpace,
          Vec<Capability>,
-@@ -875,6 +897,7 @@ impl VirtioPciTransport {
+@@ -875,6 +955,7 @@ impl VirtioPciTransport {
          config.write_u16(pci_config::COMMAND, PCI_COMMAND_MEMORY);
          config.write_u16(pci_config::STATUS, PCI_CAPABILITY_LIST_STATUS);
          config.write_u8(pci_config::REVISION_ID, PCI_REVISION_MODERN);
@@ -5100,17 +5504,30 @@ index d73b6f7..2634dbe 100644
          config.write_u8(pci_config::HEADER_TYPE, PCI_HEADER_TYPE_ENDPOINT);
          config.write_u16(pci_config::SUBSYSTEM_VENDOR_ID, PCI_VENDOR_ID_VIRTIO);
          config.write_u16(
-@@ -920,25 +943,25 @@ impl VirtioPciTransport {
+@@ -920,25 +1001,56 @@ impl VirtioPciTransport {
              }
          }
  
 -        let msix_cap_offset = has_msix.then(|| {
+-            if let Some(last) = capabilities.last() {
+-                config.write_u8(
+-                    usize::from(last.offset) + vendor_cap::NEXT,
+-                    next_offset as u8,
+-                );
++        let mut last = capabilities
++            .last()
++            .map(|capability| usize::from(capability.offset));
++        if let Some(size) = shm_size {
++            if let Some(last) = last {
++                config.write_u8(last + vendor_cap::NEXT, next_offset as u8);
++            }
++            Self::write_shm_capability(&mut config, next_offset, size);
++            last = Some(next_offset);
++            next_offset += usize::from(VIRTIO_PCI_CAPABILITY_64_LENGTH);
++        }
 +        let msix_cap_offset = msix.map(|table_size| {
-             if let Some(last) = capabilities.last() {
-                 config.write_u8(
-                     usize::from(last.offset) + vendor_cap::NEXT,
-                     next_offset as u8,
-                 );
++            if let Some(last) = last {
++                config.write_u8(last + vendor_cap::NEXT, next_offset as u8);
              }
 -            Self::write_msix_capability(&mut config, next_offset);
 +            Self::write_msix_capability(&mut config, next_offset, table_size);
@@ -5121,6 +5538,29 @@ index d73b6f7..2634dbe 100644
      }
  
 -    fn write_msix_capability(config: &mut PciConfigSpace, offset: usize) {
++    /// Says that all of the shared memory's BAR is shared memory.
++    fn write_shm_capability(config: &mut PciConfigSpace, offset: usize, size: u64) {
++        config.write_u8(
++            offset + vendor_cap::VENDOR_SPECIFIC_CAPABILITY_ID,
++            PCI_CAPABILITY_ID_VENDOR_SPECIFIC,
++        );
++        config.write_u8(offset + vendor_cap::NEXT, 0);
++        config.write_u8(offset + vendor_cap::LENGTH, VIRTIO_PCI_CAPABILITY_64_LENGTH);
++        config.write_u8(
++            offset + vendor_cap::CONFIG_TYPE,
++            VIRTIO_PCI_CAP_SHARED_MEMORY_CFG,
++        );
++        config.write_u8(offset + vendor_cap::BAR, PCI_SHM_BAR_INDEX);
++        config.write_u8(offset + vendor_cap::REGION_ID, SHM_ID);
++        config.write_u32(offset + vendor_cap::REGION_OFFSET, 0);
++        config.write_u32(offset + vendor_cap::REGION_LENGTH, size as u32);
++        config.write_u32(offset + vendor_cap::REGION_OFFSET_HIGH, 0);
++        config.write_u32(
++            offset + vendor_cap::REGION_LENGTH_HIGH,
++            (size >> u32::BITS) as u32,
++        );
++    }
++
 +    fn write_msix_capability(config: &mut PciConfigSpace, offset: usize, table_size: u16) {
          let bar_index = u32::from(PCI_BAR0_INDEX);
          config.write_u8(offset + msix_cap::CAPABILITY_ID, PCI_CAPABILITY_ID_MSIX);
@@ -5130,7 +5570,183 @@ index d73b6f7..2634dbe 100644
          config.write_u32(
              offset + msix_cap::TABLE,
              MSIX_TABLE_OFFSET as u32 | bar_index,
-@@ -2533,6 +2556,35 @@ mod tests {
+@@ -980,6 +1092,9 @@ impl VirtioPciTransport {
+                 .get(offset - PCI_BAR0_OFFSET)
+                 .copied()
+                 .unwrap_or(PCI_UNIMPLEMENTED_READ_BYTE),
++            PCI_SHM_BAR_OFFSET..=PCI_SHM_BAR_END if let Some(bar) = &self.shm_bar => {
++                bar.read_u8(offset - PCI_SHM_BAR_OFFSET)
++            }
+             _ => self
+                 .config
+                 .read_u8(offset)
+@@ -1491,6 +1606,11 @@ impl PciFunction for VirtioPciTransport {
+                     }
+                     self.bar_base = u32::from_le_bytes(bytes) & VIRTIO_PCI_BAR0_ADDRESS_MASK;
+                 }
++                PCI_SHM_BAR_OFFSET..=PCI_SHM_BAR_END => {
++                    if let Some(bar) = &mut self.shm_bar {
++                        bar.write_u8(register - PCI_SHM_BAR_OFFSET, value);
++                    }
++                }
+                 _ => {
+                     if let Some(cap_offset) = self.pci_cfg_cap_offset {
+                         let cap_field = register.checked_sub(cap_offset);
+@@ -1515,6 +1635,15 @@ impl PciFunction for VirtioPciTransport {
+                 .config
+                 .read_u16(pci_config::COMMAND)
+                 .expect("PCI command register fits in configuration space");
++            if command & PCI_COMMAND_MEMORY != 0
++                && let Some(bar) = &self.shm_bar
++                && bar.address != bar.guest_addr
++            {
++                error!(
++                    "the guest put shared memory at 0x{:x}, but it is at 0x{:x}",
++                    bar.address, bar.guest_addr
++                );
++            }
+             let bus_master_enabled = command & PCI_COMMAND_MASTER != 0;
+             self.bus_master_enabled
+                 .store(bus_master_enabled, Ordering::Release);
+@@ -1588,7 +1717,7 @@ impl PciFunction for VirtioPciTransport {
+ mod tests {
+     use super::*;
+     use crate::BusDevice;
+-    use crate::virtio::{ActivateResult, DeviceQueue, QueueConfig};
++    use crate::virtio::{ActivateResult, DeviceQueue, QueueConfig, VirtioShmRegion};
+     use std::sync::atomic::{AtomicBool, Ordering};
+     use vm_memory::GuestAddress;
+ 
+@@ -1629,9 +1758,14 @@ mod tests {
+         activated: bool,
+         queue_config: &'static [QueueConfig],
+         config_len: u32,
++        shm: Option<VirtioShmRegion>,
+     }
+ 
+     impl VirtioDevice for DummyDevice {
++        fn shm_region(&self) -> Option<&VirtioShmRegion> {
++            self.shm.as_ref()
++        }
++
+         fn avail_features(&self) -> u64 {
+             1u64 << VIRTIO_F_VERSION_1
+         }
+@@ -1717,6 +1851,15 @@ mod tests {
+         queue_config: &'static [QueueConfig],
+         msi_sender: Option<Arc<dyn PciMsiSender>>,
+         config_len: u32,
++    ) -> Result<(VirtioPciTransport, Arc<DummyIntxLine>), CreatePciTransportError> {
++        try_new_transport_with_shm(queue_config, msi_sender, config_len, None)
++    }
++
++    fn try_new_transport_with_shm(
++        queue_config: &'static [QueueConfig],
++        msi_sender: Option<Arc<dyn PciMsiSender>>,
++        config_len: u32,
++        shm: Option<VirtioShmRegion>,
+     ) -> Result<(VirtioPciTransport, Arc<DummyIntxLine>), CreatePciTransportError> {
+         let mem =
+             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), TEST_GUEST_MEMORY_SIZE)]).unwrap();
+@@ -1728,6 +1871,7 @@ mod tests {
+                 activated: false,
+                 queue_config,
+                 config_len,
++                shm,
+             })),
+             5,
+             intx_line.clone(),
+@@ -1837,6 +1981,89 @@ mod tests {
+         );
+     }
+ 
++    const SHM_BASE: u64 = 0x4_0000_0000;
++    const SHM_SIZE: usize = 1 << 33;
++
++    fn shm_transport(
++        guest_addr: u64,
++        size: usize,
++    ) -> Result<VirtioPciTransport, CreatePciTransportError> {
++        let shm = VirtioShmRegion {
++            host_addr: 0,
++            guest_addr,
++            size,
++        };
++        let sender = Arc::new(DummyMsiSender::default());
++        try_new_transport_with_shm(&MULTI_QUEUE_CONFIG, Some(sender), 4, Some(shm))
++            .map(|(transport, _)| transport)
++    }
++
++    #[test]
++    fn shared_memory_has_a_64_bit_bar_and_a_capability() {
++        let mut transport = shm_transport(SHM_BASE, SHM_SIZE).unwrap();
++        let bar = PCI_SHM_BAR_OFFSET as u16;
++        let read = |transport: &mut VirtioPciTransport| {
++            let mut value = [0; QWORD_SIZE];
++            read_config(transport, bar, &mut value[..4]);
++            read_config(transport, bar + 4, &mut value[4..]);
++            u64::from_le_bytes(value)
++        };
++        assert_eq!(read(&mut transport), SHM_BASE | PCI_SHM_BAR_ATTRIBUTES);
++        write_config(&mut transport, bar, &[0xff; 4]);
++        write_config(&mut transport, bar + 4, &[0xff; 4]);
++        assert_eq!(!(read(&mut transport) & !0xf) + 1, SHM_SIZE as u64);
++        write_config(&mut transport, bar, &(SHM_BASE as u32).to_le_bytes());
++        write_config(
++            &mut transport,
++            bar + 4,
++            &((SHM_BASE >> 32) as u32).to_le_bytes(),
++        );
++        assert_eq!(read(&mut transport), SHM_BASE | PCI_SHM_BAR_ATTRIBUTES);
++
++        // It comes after the others, and MSI-X after it.
++        let mut at = usize::from(
++            transport
++                .config
++                .read_u8(pci_config::CAPABILITY_POINTER)
++                .unwrap(),
++        );
++        while transport
++            .config
++            .read_u8(at + vendor_cap::CONFIG_TYPE)
++            .unwrap()
++            != VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
++        {
++            at = usize::from(transport.config.read_u8(at + vendor_cap::NEXT).unwrap());
++            assert_ne!(at, 0);
++        }
++        let config = &transport.config;
++        assert_eq!(config.read_u8(at + vendor_cap::LENGTH), Some(24));
++        assert_eq!(config.read_u8(at + vendor_cap::BAR), Some(4));
++        assert_eq!(config.read_u8(at + vendor_cap::REGION_ID), Some(1));
++        assert_eq!(config.read_u32(at + vendor_cap::REGION_LENGTH), Some(0));
++        assert_eq!(
++            config.read_u32(at + vendor_cap::REGION_LENGTH_HIGH),
++            Some(2)
++        );
++        let next = usize::from(config.read_u8(at + vendor_cap::NEXT).unwrap());
++        assert_eq!(Some(next), transport.msix_cap_offset);
++        assert_eq!(config.read_u8(next), Some(PCI_CAPABILITY_ID_MSIX));
++    }
++
++    #[test]
++    fn shared_memory_that_no_bar_can_hold_is_rejected() {
++        for (guest_addr, size) in [
++            (SHM_BASE + (1 << 30), SHM_SIZE),
++            (SHM_BASE, SHM_SIZE - 1),
++            (0, 0),
++        ] {
++            assert!(matches!(
++                shm_transport(guest_addr, size),
++                Err(CreatePciTransportError::InvalidSharedMemory { .. })
++            ));
++        }
++    }
++
+     #[test]
+     fn bar_probe_and_device_configuration_are_routed() {
+         let mut transport = transport();
+@@ -2533,6 +2760,35 @@ mod tests {
          assert_eq!(isr, [VIRTIO_ISR_CONFIG]);
      }
  
@@ -7708,7 +8324,7 @@ index 0000000..ad6a089
 +    }
 +}
 diff --git a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
-index 8c1f473..2068296 100644
+index 8c1f473..eab79c7 100644
 --- a/src/hvf/src/lib.rs
 +++ b/src/hvf/src/lib.rs
 @@ -23,12 +23,13 @@ use std::cell::Cell;
@@ -7777,7 +8393,29 @@ index 8c1f473..2068296 100644
  pub struct HvfVm {}
  
  static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
-@@ -353,6 +390,9 @@ impl HvfVm {
+@@ -303,6 +340,21 @@ impl HvfVm {
+             arch_mem_info.ipa_size = ipa_size;
+         }
+ 
++        if arch_mem_info.small_pages {
++            const HV_IPA_GRANULE_4KB: u32 = 0;
++            // Since macOS 26.
++            let set_granule: libloading::Symbol<
++                'static,
++                unsafe extern "C" fn(hv_vm_config_t, u32) -> hv_return_t,
++            > = unsafe {
++                HVF.get(b"hv_vm_config_set_ipa_granule")
++                    .map_err(Error::FindSymbol)?
++            };
++            if unsafe { (set_granule)(config, HV_IPA_GRANULE_4KB) } != HV_SUCCESS {
++                return Err(Error::IpaSet);
++            }
++        }
++
+         let ret = unsafe { hv_vm_create(config) };
+ 
+         if ret != HV_SUCCESS {
+@@ -353,6 +405,9 @@ impl HvfVm {
  pub enum VcpuExit<'a> {
      Breakpoint,
      Canceled,
@@ -7787,7 +8425,7 @@ index 8c1f473..2068296 100644
      CpuOn(u64, u64, u64),
      HypervisorCall,
      MmioRead(u64, &'a mut [u8]),
-@@ -388,6 +428,8 @@ pub struct HvfVcpu<'a> {
+@@ -388,6 +443,8 @@ pub struct HvfVcpu<'a> {
      // Cached copy of the HVF vtimer offset (0 until a live pause advances it),
      // so the WFE deadline check doesn't issue a syscall on every wait.
      vtimer_offset: Cell<u64>,
@@ -7796,7 +8434,7 @@ index 8c1f473..2068296 100644
  }
  
  impl HvfVcpu<'_> {
-@@ -424,6 +466,18 @@ impl HvfVcpu<'_> {
+@@ -424,6 +481,18 @@ impl HvfVcpu<'_> {
              return Err(Error::VcpuCreate);
          }
  
@@ -7815,7 +8453,7 @@ index 8c1f473..2068296 100644
          let vcpu_exit: &hv_vcpu_exit_t = unsafe { vcpu_exit_ptr.as_mut().unwrap() };
  
          Ok(Self {
-@@ -436,14 +490,27 @@ impl HvfVcpu<'_> {
+@@ -436,14 +505,27 @@ impl HvfVcpu<'_> {
              vtimer_masked: false,
              nested_enabled,
              vtimer_offset: Cell::new(0),
@@ -7844,7 +8482,7 @@ index 8c1f473..2068296 100644
      ) -> Result<(), Error> {
          // Set IPA size on MMFR0
          let ipa_index: u8 = match ipa_size {
-@@ -567,7 +634,7 @@ impl HvfVcpu<'_> {
+@@ -567,7 +649,7 @@ impl HvfVcpu<'_> {
              return Err(Error::VcpuInitialRegisters);
          }
  
@@ -7853,7 +8491,7 @@ index 8c1f473..2068296 100644
          if ret != HV_SUCCESS {
              return Err(Error::VcpuInitialRegisters);
          }
-@@ -575,6 +642,22 @@ impl HvfVcpu<'_> {
+@@ -575,6 +657,22 @@ impl HvfVcpu<'_> {
          Ok(())
      }
  
@@ -7876,7 +8514,7 @@ index 8c1f473..2068296 100644
      pub fn id(&self) -> u64 {
          self.vcpuid
      }
-@@ -598,6 +681,13 @@ impl HvfVcpu<'_> {
+@@ -598,6 +696,13 @@ impl HvfVcpu<'_> {
          }
      }
  
@@ -7890,7 +8528,7 @@ index 8c1f473..2068296 100644
      fn read_sys_reg(&self, reg: u16) -> Result<u64, Error> {
          let mut val: u64 = 0;
          let ret = unsafe { hv_vcpu_get_sys_reg(self.vcpuid, reg, &mut val as *mut _) };
-@@ -641,6 +731,23 @@ impl HvfVcpu<'_> {
+@@ -641,6 +746,23 @@ impl HvfVcpu<'_> {
          }
      }
  
@@ -7914,7 +8552,7 @@ index 8c1f473..2068296 100644
      fn handle_psci_request(&self) -> Result<VcpuExit<'_>, Error> {
          match self.read_reg(hv_reg_t_HV_REG_X0)? {
              0x8400_0000 /* QEMU_PSCI_0_2_FN_PSCI_VERSION */ => {
-@@ -657,14 +764,22 @@ impl HvfVcpu<'_> {
+@@ -657,14 +779,22 @@ impl HvfVcpu<'_> {
              0x8400_0009 /* QEMU_PSCI_0_2_FN_SYSTEM_RESET */ => {
                  Ok(VcpuExit::Reset)
              },
@@ -7940,7 +8578,7 @@ index 8c1f473..2068296 100644
          }
      }
  
-@@ -802,12 +917,11 @@ impl HvfVcpu<'_> {
+@@ -802,12 +932,11 @@ impl HvfVcpu<'_> {
                              self.write_reg(rt, val)?;
                              Ok(VcpuExit::SystemRegister)
                          }
@@ -7958,7 +8596,7 @@ index 8c1f473..2068296 100644
                      }
                  } else {
                      assert!(rt < 32);
-@@ -815,15 +929,10 @@ impl HvfVcpu<'_> {
+@@ -815,15 +944,10 @@ impl HvfVcpu<'_> {
                      // See https://developer.arm.com/documentation/dui0801/l/Overview-of-AArch64-state/Registers-in-AArch64-state
                      let val = if rt == 31 { 0u64 } else { self.read_reg(rt)? };
  
@@ -7977,7 +8615,7 @@ index 8c1f473..2068296 100644
                  }
              }
              EC_WFX_TRAP => {
-@@ -857,7 +966,11 @@ impl HvfVcpu<'_> {
+@@ -857,7 +981,11 @@ impl HvfVcpu<'_> {
                  self.pending_advance_pc = true;
                  self.handle_psci_request()
              }
@@ -8447,7 +9085,7 @@ index 314cfb7..81d445b 100644
  #[macro_use]
  extern crate log;
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index 0bbac62..d0d1c5b 100644
+index 0bbac62..0b5c9c9 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -4,8 +4,6 @@
@@ -8599,7 +9237,20 @@ index 0bbac62..d0d1c5b 100644
      ))]
      if pci_enabled
          && requirements
-@@ -1205,12 +1243,15 @@ pub fn build_microvm(
+@@ -948,6 +986,12 @@ pub fn build_microvm(
+         }
+     }
+ 
++    // Windows' GPU driver places blobs in its window by its own pages, of 4 KiB.
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    {
++        arch_memory_info.small_pages = pci_enabled && gpu_shm_size.is_some();
++    }
++
+     // Only the hypervisor registers device SHM alongside RAM. Virtio queues use guest_memory.
+     let hypervisor_memory = shm_manager
+         .hypervisor_memory(&guest_memory)
+@@ -1205,12 +1249,15 @@ pub fn build_microvm(
      // so that devices on different transports never share a line.
      let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
  
@@ -8619,7 +9270,7 @@ index 0bbac62..d0d1c5b 100644
          let manager = device_manager::pci::PciHostManager::new(irq_allocator.clone());
          #[cfg(target_os = "windows")]
          let manager =
-@@ -1236,9 +1277,12 @@ pub fn build_microvm(
+@@ -1236,9 +1283,12 @@ pub fn build_microvm(
      let mut mmio_device_manager =
          MMIODeviceManager::new(&mut (arch::MMIO_MEM_START.clone()), irq_allocator);
  
@@ -8635,7 +9286,7 @@ index 0bbac62..d0d1c5b 100644
      ))]
      if let Some(pci) = &pci_device_manager {
          pci.register_mmio(&mut mmio_device_manager.bus)
-@@ -1379,8 +1423,15 @@ pub fn build_microvm(
+@@ -1379,8 +1429,15 @@ pub fn build_microvm(
          intc = {
              // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
              // userspace implementation.
@@ -8652,7 +9303,7 @@ index 0bbac62..d0d1c5b 100644
                  Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
              };
              Arc::new(Mutex::new(gic))
-@@ -1455,9 +1506,12 @@ pub fn build_microvm(
+@@ -1455,9 +1512,12 @@ pub fn build_microvm(
          #[cfg(not(target_os = "windows"))]
          vm,
          mmio_device_manager,
@@ -8668,7 +9319,7 @@ index 0bbac62..d0d1c5b 100644
          ))]
          pci_device_manager,
          #[cfg(any(target_os = "macos", target_os = "linux"))]
-@@ -1599,6 +1653,13 @@ pub fn build_microvm(
+@@ -1599,6 +1659,13 @@ pub fn build_microvm(
      #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
      let _riscv_isa_info: Option<()> = None;
  
@@ -8682,7 +9333,7 @@ index 0bbac62..d0d1c5b 100644
      vmm.configure_system(
          vcpus.as_slice(),
          &intc,
-@@ -2695,21 +2756,19 @@ fn create_vcpus_aarch64(
+@@ -2695,21 +2762,19 @@ fn create_vcpus_aarch64(
      nested_enabled: bool,
  ) -> super::Result<Vec<Vcpu>> {
      let mut vcpus = Vec::with_capacity(vcpu_config.vcpu_count as usize);
@@ -8710,7 +9361,7 @@ index 0bbac62..d0d1c5b 100644
              exit_evt.try_clone().map_err(Error::EventFd)?,
              vcpu_list.clone(),
              nested_enabled,
-@@ -2718,15 +2777,9 @@ fn create_vcpus_aarch64(
+@@ -2718,15 +2783,9 @@ fn create_vcpus_aarch64(
  
          vcpu.configure_aarch64(mem_info).map_err(Error::Vcpu)?;
  
@@ -8726,7 +9377,7 @@ index 0bbac62..d0d1c5b 100644
      Ok(vcpus)
  }
  
-@@ -2755,6 +2808,73 @@ fn create_vcpus_riscv64(
+@@ -2755,6 +2814,73 @@ fn create_vcpus_riscv64(
      Ok(vcpus)
  }
  
@@ -8800,7 +9451,7 @@ index 0bbac62..d0d1c5b 100644
  /// Attaches an virtio mmio device to the device manager.
  #[allow(unused)]
  pub(crate) fn attach_mmio_device(
-@@ -2778,9 +2898,12 @@ pub(crate) fn attach_mmio_device(
+@@ -2778,9 +2904,12 @@ pub(crate) fn attach_mmio_device(
      Ok(())
  }
  
@@ -8816,7 +9467,7 @@ index 0bbac62..d0d1c5b 100644
  ))]
  pub(crate) fn attach_pci_device(
      vmm: &mut Vmm,
-@@ -2794,7 +2917,7 @@ pub(crate) fn attach_pci_device(
+@@ -2794,7 +2923,7 @@ pub(crate) fn attach_pci_device(
          .expect("PCI device manager must exist when attaching PCI devices");
      #[cfg(target_os = "linux")]
      pci.register_virtio_device(vmm.vm.fd_shared(), guest_memory, device)?;
@@ -8835,10 +9486,10 @@ index a17106e..b0308a2 100644
 +pub mod pci;
 diff --git a/src/libkrun/src/vmm/device_manager/hvf/pci.rs b/src/libkrun/src/vmm/device_manager/hvf/pci.rs
 new file mode 100644
-index 0000000..ba32d24
+index 0000000..622bcc2
 --- /dev/null
 +++ b/src/libkrun/src/vmm/device_manager/hvf/pci.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,191 @@
 +// Copyright 2026 The libkrun Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -8955,6 +9606,11 @@ index 0000000..ba32d24
 +        device: Arc<Mutex<dyn VirtioDevice>>,
 +    ) -> Result<()> {
 +        let (number, intid, bar_base) = self.next_function()?;
++        let shared_memory = device
++            .lock()
++            .expect("Poisoned device lock")
++            .shm_region()
++            .map(|region| (region.guest_addr, region.size as u64));
 +        let transport = VirtioPciTransport::new(
 +            guest_memory,
 +            device,
@@ -8967,7 +9623,12 @@ index 0000000..ba32d24
 +            bar_base as u32,
 +        )
 +        .map_err(Error::CreateTransport)?;
-+        self.insert(number, intid, Arc::new(Mutex::new(transport)))
++        self.insert(
++            number,
++            intid,
++            shared_memory,
++            Arc::new(Mutex::new(transport)),
++        )
 +    }
 +
 +    /// Harbor: an Intel HD Audio card, which plays on the Mac.
@@ -8981,7 +9642,7 @@ index 0000000..ba32d24
 +        let messages = Arc::new(MsiSender { intc });
 +        let hda =
 +            devices::hda::Hda::new(guest_memory, intid as u8, line, messages, bar_base as u32);
-+        self.insert(number, intid, hda)
++        self.insert(number, intid, None, hda)
 +    }
 +
 +    /// The next function's device number, interrupt, and where its registers are until the guest moves them.
@@ -9000,6 +9661,7 @@ index 0000000..ba32d24
 +        &mut self,
 +        number: u8,
 +        intid: u32,
++        shared_memory: Option<(u64, u64)>,
 +        function: Arc<Mutex<dyn PciFunction>>,
 +    ) -> Result<()> {
 +        self.root
@@ -9010,6 +9672,7 @@ index 0000000..ba32d24
 +        self.functions.push(PciFunctionInfo {
 +            device: number,
 +            intid,
++            shared_memory,
 +        });
 +        Ok(())
 +    }
@@ -9031,6 +9694,22 @@ index 58a3ed2..473c7f0 100644
  #[cfg(target_os = "windows")]
  pub mod whp;
  #[cfg(target_os = "windows")]
+diff --git a/src/libkrun/src/vmm/device_manager/shm.rs b/src/libkrun/src/vmm/device_manager/shm.rs
+index 1d87650..19d34ca 100644
+--- a/src/libkrun/src/vmm/device_manager/shm.rs
++++ b/src/libkrun/src/vmm/device_manager/shm.rs
+@@ -84,6 +84,11 @@ impl ShmManager {
+         if self.gpu_region.is_some() {
+             Err(Error::DuplicatedGpuRegion)
+         } else {
++            // A PCI BAR is at a multiple of its size.
++            self.next_guest_addr = self
++                .next_guest_addr
++                .checked_next_multiple_of(size as u64)
++                .ok_or(Error::OutOfSpace)?;
+             self.gpu_region = Some(self.create_region(size)?);
+             Ok(())
+         }
 diff --git a/src/libkrun/src/vmm/macos/vstate.rs b/src/libkrun/src/vmm/macos/vstate.rs
 index 1e962b7..eb71a15 100644
 --- a/src/libkrun/src/vmm/macos/vstate.rs

@@ -431,7 +431,7 @@ static void add_gpu(void *devices, bool pci) {
     KrunError err = NULL;
     KrunGpuDevice card = krun_gpu_device_new(KRUN_GPU_CAPSET_VENUS, &err);
     check("gpu", err);
-    // shortcut: libkrun can't share memory with a PCI device's driver yet, which only 3D needs. Remove this when it can.
+    // shortcut: no shared memory, which only a 3D driver uses and which maps all of Windows' memory in 4 KiB pages. Remove this with that driver.
     if (pci) krun_gpu_device_set_shm_size(card, 0);
     static const KrunDisplayBackendVtable display = KRUN_VTABLE(KrunDisplayBackendVtable, .max_displays = one_display, .features = features, .create_context = context);
     krun_gpu_device_set_display_backend(card, krun_vtable_handle_new(KRUN_DISPLAY_BACKEND_TYPE_TAG, &display, NULL));
