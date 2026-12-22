@@ -30,6 +30,7 @@ bool krun_gpu_displays_changed(void);                      // Linux asks for dis
 bool krun_balloon_set_target(uint32_t pages);
 bool krun_balloon_stats(uint64_t *stats, size_t count, uint32_t *pages);
 void *krun_snd_device_new(KrunError *err);
+void *krun_hda_device_new(KrunError *err);  // an Intel HD Audio card, which Windows has a driver for
 // The same for a machine with UEFI firmware, which starts Windows: its flash, and the screen it draws on, which is
 // memory that lasts as long as the VM.
 void *krun_pci_device_manager_new(void);

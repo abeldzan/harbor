@@ -199,7 +199,8 @@ int main(int argc, char **argv) {
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
         screen_add_devices(devices, firmware != NULL, width, height, dpi, refresh);
-        void *sound = krun_snd_device_new(&err);
+        // Windows has no driver for virtio sound.
+        void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);
         check("sound", err);
         krun_device_manager_add(devices, sound);
         for (int k = 0; k < disks; k++) {

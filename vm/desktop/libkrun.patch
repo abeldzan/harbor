@@ -666,6 +666,851 @@ index 97a6022..7c03965 100644
  fn create_clock_node(fdt: &mut FdtWriter) -> Result<()> {
      // The Advanced Peripheral Bus (APB) is part of the Advanced Microcontroller Bus Architecture
      // (AMBA) protocol family. It defines a low-cost interface that is optimized for minimal power
+diff --git a/src/devices/src/hda.rs b/src/devices/src/hda.rs
+new file mode 100644
+index 0000000..6e3bb22
+--- /dev/null
++++ b/src/devices/src/hda.rs
+@@ -0,0 +1,839 @@
++// Harbor: an Intel HD Audio card that plays on the Mac. Windows comes with a driver for it, and has none for virtio
++// sound. One codec with one output: a stereo speaker, 16 bits at 44.1 or 48 kHz, whose volume Windows sets itself.
++// shortcut: playing only, as with virtio sound: a microphone needs the user's permission.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::mpsc::{Sender, channel};
++use std::sync::{Arc, Mutex, Weak};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
++
++use crate::pci::{
++    PCI_UNIMPLEMENTED_READ_BYTE, PciBarAccess, PciFunction, PciIntxLine, PciMsiSender,
++};
++use crate::virtio::snd::audio_backends::coreaudio::{FLAG_PACKED, FLAG_SIGNED_INTEGER, Playback};
++
++const BAR_SIZE: u64 = 0x4000;
++/// Where the MSI capability is in the configuration space.
++const MSI: usize = 0x60;
++const COMMAND_MEMORY: u8 = 1 << 1;
++const COMMAND_INTX_DISABLE_HIGH: u8 = 1 << 2;
++
++/// Four streams that record, which nothing uses, then four that play.
++const STREAMS: usize = 8;
++const OUTPUT: usize = 4;
++const GCAP: u32 = 4 << 12 | 4 << 8 | 1;
++/// The command and response rings have 256 entries.
++const RING_SIZE: u32 = 0x42;
++const SRST: u32 = 1 << 0;
++const RUN: u32 = 1 << 1;
++/// A buffer that asked for an interrupt was played.
++const BCIS: u32 = 1 << 2;
++const FIFO_READY: u32 = 1 << 5;
++const GLOBAL_INTERRUPT: u32 = 1 << 31;
++const CONTROLLER_INTERRUPT: u32 = 1 << 30;
++
++const ROOT: u32 = 0;
++const AUDIO_FUNCTION: u32 = 1;
++const DAC: u32 = 2;
++const PIN: u32 = 3;
++const VENDOR: u32 = 0x1af4_0010;
++/// 16 bits, at 44.1 and 48 kHz.
++const PCM: u32 = 1 << 17 | 1 << 6 | 1 << 5;
++/// A speaker that's built in.
++const PIN_CONFIG: u32 = 0x9017_0110;
++
++/// Which stream plays, and at which rate with how many channels, or stops.
++type Change = (usize, Option<(u32, u32)>);
++
++#[derive(Default)]
++struct Registers {
++    gctl: u32,
++    wakeen: u32,
++    statests: u32,
++    intctl: u32,
++    ssync: u32,
++    corblbase: u32,
++    corbubase: u32,
++    corbwp: u32,
++    corbrp: u32,
++    corbctl: u32,
++    corbsts: u32,
++    rirblbase: u32,
++    rirbubase: u32,
++    rirbwp: u32,
++    rintcnt: u32,
++    rirbctl: u32,
++    rirbsts: u32,
++    icoi: u32,
++    icii: u32,
++    icis: u32,
++    dplbase: u32,
++    dpubase: u32,
++}
++
++#[derive(Default)]
++struct Stream {
++    ctl: u32,
++    sts: u32,
++    cbl: u32,
++    lvi: u32,
++    fmt: u32,
++    bdpl: u32,
++    bdpu: u32,
++    /// How far into the guest's buffers the Mac has taken the sound.
++    pos: u32,
++    /// The guest's buffers, as they were when it started the stream: address, length, and whether it wants an
++    /// interrupt at the end.
++    buffers: Vec<(u64, u32, bool)>,
++}
++
++/// What the audio function's nodes were set to.
++#[derive(Default)]
++struct Codec {
++    format: u32,
++    set: HashMap<(u32, u32), u32>,
++}
++
++impl Codec {
++    fn command(&mut self, node: u32, verb: u32) -> u32 {
++        // Verbs that set start with 7 and those that get with f, with a byte; the others are a digit, with 16 bits.
++        let (id, value) = match verb >> 16 {
++            0x7 | 0xf => (verb >> 8, verb & 0xff),
++            id => (id, verb & 0xffff),
++        };
++        match (node, id) {
++            (_, 0xf00) => Self::parameter(node, value),
++            (DAC, 0x2) => {
++                self.format = value;
++                0
++            }
++            (DAC, 0xa) => self.format,
++            (PIN, 0xf02) => DAC,     // what it's connected to
++            (PIN, 0xf09) => 1 << 31, // something is plugged in
++            (PIN, 0xf1c) => PIN_CONFIG,
++            (AUDIO_FUNCTION, 0x7ff) => {
++                *self = Self::default();
++                0
++            }
++            (_, 0x700..=0x7ff) => {
++                self.set.insert((node, id & 0xff), value);
++                0
++            }
++            (_, 0xf00..=0xfff) => {
++                let value = self.set.get(&(node, id & 0xff)).copied().unwrap_or(0);
++                // The power state it's in, and the one that was asked for.
++                if id == 0xf05 {
++                    value << 4 | value
++                } else {
++                    value
++                }
++            }
++            _ => 0,
++        }
++    }
++
++    fn parameter(node: u32, id: u32) -> u32 {
++        match (node, id) {
++            (ROOT, 0x00) => VENDOR,
++            (ROOT, 0x02) => 0x0010_0101,
++            (ROOT, 0x04) => AUDIO_FUNCTION << 16 | 1,
++            (AUDIO_FUNCTION, 0x04) => DAC << 16 | 2,
++            (AUDIO_FUNCTION, 0x05) => 1,   // audio
++            (AUDIO_FUNCTION, 0x0f) => 0xf, // power states D0 to D3
++            (AUDIO_FUNCTION | DAC, 0x0a) => PCM,
++            (AUDIO_FUNCTION | DAC, 0x0b) => 1,   // PCM
++            (DAC, 0x09) => 1 << 4 | 1,           // an output with its own formats, stereo
++            (PIN, 0x09) => 4 << 20 | 1 << 8 | 1, // a pin with a connection list, stereo
++            (PIN, 0x0c) => 1 << 4,               // an output
++            (PIN, 0x0e) => 1,                    // one connection
++            _ => 0,
++        }
++    }
++}
++
++/// `value`'s bits that `mask` has and that can be written, at `shift` in the 32 bits, put into `old`.
++fn set(old: u32, value: u32, mask: u32, shift: u32, writable: u32) -> u32 {
++    let writable = (mask >> shift) & writable;
++    old & !writable | (value >> shift) & writable
++}
++
++/// `old` without the bits that `value` has, of those that writing a 1 clears.
++fn clear(old: u32, value: u32, mask: u32, shift: u32, clearable: u32) -> u32 {
++    old & !(((value & mask) >> shift) & clearable)
++}
++
++fn read<const N: usize>(memory: &GuestMemoryMmap, address: u64) -> [u8; N] {
++    let mut bytes = [0; N];
++    // An address the guest doesn't have reads as zeros.
++    let _ = memory.read_slice(&mut bytes, GuestAddress(address));
++    bytes
++}
++
++/// How much sound waits for the Mac's speaker, which takes 10 ms at a time.
++const AHEAD_MS: u32 = 40;
++
++/// The sound that was taken from the guest and that the Mac hasn't played yet.
++#[derive(Default)]
++struct Waiting {
++    sound: VecDeque<u8>,
++    /// It ran out, and plays again once `ahead` bytes wait.
++    filled: bool,
++}
++
++impl Waiting {
++    fn play(&mut self, out: &mut [u8], ahead: usize) {
++        self.filled |= self.sound.len() >= ahead;
++        let has = if self.filled {
++            out.len().min(self.sound.len())
++        } else {
++            0
++        };
++        for (byte, sound) in out.iter_mut().zip(self.sound.drain(..has)) {
++            *byte = sound;
++        }
++        out[has..].fill(0);
++        self.filled &= has == out.len();
++    }
++
++    fn add(&mut self, sound: &[u8], ahead: usize) {
++        self.sound.extend(sound);
++        if self.sound.len() > 3 * ahead {
++            // The Mac isn't playing, or is still starting to: only the newest is worth keeping.
++            self.sound.drain(..self.sound.len() - ahead);
++        }
++    }
++}
++
++/// Ends a stream's clock when dropped.
++struct Stop(Arc<AtomicBool>);
++
++impl Drop for Stop {
++    fn drop(&mut self) {
++        self.0.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Moves a running stream on every millisecond, as a real card does: Windows keeps only 20 ms of sound in its buffers,
++/// and writes each part just before the position gets there, so taking 10 ms whenever the Mac asks plays parts that
++/// aren't written yet.
++struct Clock {
++    hda: Weak<Mutex<Hda>>,
++    stream: usize,
++    rate: u32,
++    frame: u32,
++    ahead: usize,
++    waiting: Arc<Mutex<Waiting>>,
++    stop: Arc<AtomicBool>,
++}
++
++impl Clock {
++    fn run(self) {
++        let ahead = self.ahead as f64;
++        let (mut last, mut frames, mut level) = (Instant::now(), 0.0, ahead);
++        while !self.stop.load(Ordering::Relaxed) {
++            thread::sleep(Duration::from_millis(1));
++            let Some(hda) = self.hda.upgrade() else {
++                break;
++            };
++            let now = Instant::now();
++            // Not all at once after a pause: the guest couldn't keep up.
++            let passed = (now - last).as_secs_f64().min(0.05);
++            last = now;
++            // The Mac's clock isn't its speaker's: up to half a percent faster or slower keeps `ahead` waiting.
++            level += (self.waiting.lock().unwrap().sound.len() as f64 - level) * 0.005;
++            let speed = 1.0 + ((ahead - level) / ahead).clamp(-1.0, 1.0) * 0.005;
++            frames += passed * f64::from(self.rate) * speed;
++            let mut sound = vec![0; frames as usize * self.frame as usize];
++            frames = frames.fract();
++            hda.lock().unwrap().take(self.stream, &mut sound);
++            self.waiting.lock().unwrap().add(&sound, self.ahead);
++        }
++    }
++}
++
++pub struct Hda {
++    config: [u8; 256],
++    /// The configuration's bits that the guest can write.
++    writable: [u8; 256],
++    memory: GuestMemoryMmap,
++    intx: Arc<dyn PciIntxLine>,
++    msi: Arc<dyn PciMsiSender>,
++    asserted: bool,
++    started: Instant,
++    r: Registers,
++    streams: [Stream; STREAMS],
++    codec: Codec,
++    play: Sender<Change>,
++}
++
++impl Hda {
++    pub fn new(
++        memory: GuestMemoryMmap,
++        interrupt_line: u8,
++        intx: Arc<dyn PciIntxLine>,
++        msi: Arc<dyn PciMsiSender>,
++        bar_base: u32,
++    ) -> Arc<Mutex<Self>> {
++        let (play, changes) = channel::<Change>();
++        let hda = Self::with_player(memory, interrupt_line, intx, msi, bar_base, play);
++        let hda = Arc::new(Mutex::new(hda));
++        let weak = Arc::downgrade(&hda);
++        // macOS can take more than a second to start the first sound, and the guest's processor would wait for it.
++        thread::Builder::new()
++            .name("hda playback".into())
++            .spawn(move || {
++                let mut playing = HashMap::new();
++                for (stream, format) in changes {
++                    playing.remove(&stream);
++                    let Some((rate, channels)) = format else {
++                        continue;
++                    };
++                    let frame = 2 * channels;
++                    let ahead = (rate / 1000 * AHEAD_MS * frame) as usize;
++                    let waiting = Arc::new(Mutex::new(Waiting::default()));
++                    let stop = Arc::new(AtomicBool::new(false));
++                    let clock = Clock {
++                        hda: weak.clone(),
++                        stream,
++                        rate,
++                        frame,
++                        ahead,
++                        waiting: waiting.clone(),
++                        stop: stop.clone(),
++                    };
++                    thread::Builder::new()
++                        .name("hda clock".into())
++                        .spawn(move || clock.run())
++                        .unwrap();
++                    let fill =
++                        Box::new(move |out: &mut [u8]| waiting.lock().unwrap().play(out, ahead));
++                    let flags = FLAG_PACKED | FLAG_SIGNED_INTEGER;
++                    // Without it, the stream goes on without a sound, as with a speaker that's off.
++                    let playback =
++                        Playback::start(rate, channels, 16, 2, flags, fill).inspect_err(|status| {
++                            log::error!("macOS can't play sound: error {status}")
++                        });
++                    playing.insert(stream, (Stop(stop), playback.ok()));
++                }
++            })
++            .unwrap();
++        hda
++    }
++
++    fn with_player(
++        memory: GuestMemoryMmap,
++        interrupt_line: u8,
++        intx: Arc<dyn PciIntxLine>,
++        msi: Arc<dyn PciMsiSender>,
++        bar_base: u32,
++        play: Sender<Change>,
++    ) -> Self {
++        let (mut config, mut writable) = ([0; 256], [0; 256]);
++        config[0x00..0x04].copy_from_slice(&[0x86, 0x80, 0x68, 0x26]); // Intel's ICH6 one, as QEMU's is
++        config[0x06] = 1 << 4; // has capabilities
++        config[0x08..0x0c].copy_from_slice(&[1, 0, 0x03, 0x04]); // an audio device
++        config[0x10..0x14].copy_from_slice(&bar_base.to_le_bytes());
++        config[0x2c..0x30].copy_from_slice(&[0xf4, 0x1a, 0x00, 0x11]);
++        config[0x34] = MSI as u8;
++        config[0x3c..0x3e].copy_from_slice(&[interrupt_line, 1]); // on pin A
++        config[MSI] = 0x05;
++        config[MSI + 2] = 1 << 7; // with 64-bit addresses
++        writable[0x04..0x06].copy_from_slice(&[0x06, COMMAND_INTX_DISABLE_HIGH]);
++        writable[0x10..0x14].copy_from_slice(&(!(BAR_SIZE as u32 - 1)).to_le_bytes());
++        writable[0x3c] = 0xff;
++        writable[MSI + 2] = 0x71;
++        writable[MSI + 4..MSI + 14].fill(0xff);
++        writable[MSI + 4] = 0xfc;
++        Self {
++            config,
++            writable,
++            memory,
++            intx,
++            msi,
++            asserted: false,
++            started: Instant::now(),
++            r: Registers::default(),
++            streams: Default::default(),
++            codec: Codec::default(),
++            play,
++        }
++    }
++
++    fn interrupts(&self) -> u32 {
++        let r = &self.r;
++        let mut pending = 0;
++        if r.rirbsts != 0 || r.statests & r.wakeen != 0 {
++            pending |= CONTROLLER_INTERRUPT;
++        }
++        for (k, stream) in self.streams.iter().enumerate() {
++            if stream.sts & BCIS != 0 {
++                pending |= 1 << k;
++            }
++        }
++        if pending & r.intctl != 0 {
++            pending |= GLOBAL_INTERRUPT;
++        }
++        pending
++    }
++
++    fn update_interrupt(&mut self) {
++        let pending = self.interrupts() & self.r.intctl & GLOBAL_INTERRUPT != 0;
++        let message = self.config[MSI + 2] & 1 != 0;
++        // Each time, and not only when it starts to be pending: otherwise a reason that comes while the guest
++        // handles another one is lost.
++        if pending && message {
++            let word = |at: usize| u32::from_le_bytes(self.config[at..at + 4].try_into().unwrap());
++            let address = u64::from(word(MSI + 8)) << 32 | u64::from(word(MSI + 4));
++            if let Err(err) = self.msi.send(address, word(MSI + 12) & 0xffff) {
++                log::error!("Couldn't interrupt the guest for sound: {err}");
++            }
++        }
++        let asserted = pending && !message && self.config[0x05] & COMMAND_INTX_DISABLE_HIGH == 0;
++        if asserted != self.asserted {
++            self.asserted = asserted;
++            if let Err(err) = self.intx.set_level(asserted) {
++                log::error!("Couldn't interrupt the guest for sound: {err}");
++            }
++        }
++    }
++
++    /// Gives the codec the commands the guest has put in its ring, and puts the answers in the other one.
++    fn run_commands(&mut self) {
++        if self.r.corbctl & 2 == 0 || self.r.rirbctl & 2 == 0 {
++            return;
++        }
++        let commands = u64::from(self.r.corbubase) << 32 | u64::from(self.r.corblbase & !0x7f);
++        let responses = u64::from(self.r.rirbubase) << 32 | u64::from(self.r.rirblbase & !0x7f);
++        while self.r.corbrp & 0xff != self.r.corbwp {
++            self.r.corbrp = (self.r.corbrp + 1) & 0xff;
++            let command = read(&self.memory, commands + 4 * u64::from(self.r.corbrp));
++            let command = u32::from_le_bytes(command);
++            if command >> 28 != 0 {
++                continue; // only codec 0 is there
++            }
++            let response = self.codec.command(command >> 20 & 0x7f, command & 0xf_ffff);
++            self.r.rirbwp = (self.r.rirbwp + 1) & 0xff;
++            let mut entry = [0; 8];
++            entry[..4].copy_from_slice(&response.to_le_bytes());
++            let at = GuestAddress(responses + 8 * u64::from(self.r.rirbwp));
++            let _ = self.memory.write_slice(&entry, at);
++            self.r.rirbsts |= self.r.rirbctl & 1;
++        }
++    }
++
++    /// The guest started or stopped a stream.
++    fn run(&mut self, index: usize) {
++        let stream = &mut self.streams[index];
++        let mut format = None;
++        if stream.ctl & RUN != 0 {
++            let list = u64::from(stream.bdpu) << 32 | u64::from(stream.bdpl & !0x7f);
++            stream.buffers = (0..=u64::from(stream.lvi))
++                .map(|k| {
++                    let entry: [u8; 16] = read(&self.memory, list + 16 * k);
++                    let length = u32::from_le_bytes(entry[8..12].try_into().unwrap());
++                    let address = u64::from_le_bytes(entry[..8].try_into().unwrap());
++                    (address, length, entry[12] & 1 != 0)
++                })
++                .collect();
++            if stream.pos >= stream.cbl {
++                stream.pos = 0;
++            }
++            let base = if stream.fmt & 1 << 14 != 0 {
++                44100
++            } else {
++                48000
++            };
++            let channels = (stream.fmt & 0xf) + 1;
++            let rate = base * ((stream.fmt >> 11 & 7) + 1) / ((stream.fmt >> 8 & 7) + 1);
++            if stream.fmt >> 4 & 7 == 1 {
++                format = Some((rate, channels));
++            } else {
++                log::error!("The guest's sound isn't 16 bits: format {:#x}", stream.fmt);
++            }
++        }
++        if index >= OUTPUT && self.play.send((index, format)).is_err() {
++            log::error!("The playback thread is gone");
++        }
++    }
++
++    /// Takes the sound that comes next from the guest's buffers, with silence when the stream isn't running.
++    fn take(&mut self, index: usize, mut out: &mut [u8]) {
++        let stream = &mut self.streams[index];
++        if stream.ctl & RUN == 0 {
++            out.fill(0);
++            return;
++        }
++        while !out.is_empty() {
++            // The buffer the position is in, and where that one starts.
++            let (pos, mut start) = (u64::from(stream.pos), 0);
++            let buffer = stream.buffers.iter().find(|buffer| {
++                let inside = pos < start + u64::from(buffer.1);
++                if !inside {
++                    start += u64::from(buffer.1);
++                }
++                inside
++            });
++            let Some(&(address, length, interrupt)) = buffer else {
++                if pos == 0 {
++                    out.fill(0); // the guest gave no buffers
++                    break;
++                }
++                stream.pos = 0;
++                continue;
++            };
++            let end = start + u64::from(length);
++            let (now, later) = out.split_at_mut(out.len().min((end - pos) as usize));
++            if self
++                .memory
++                .read_slice(now, GuestAddress(address + pos - start))
++                .is_err()
++            {
++                now.fill(0);
++            }
++            stream.pos += now.len() as u32;
++            if u64::from(stream.pos) == end && interrupt {
++                stream.sts |= BCIS;
++            }
++            if stream.pos >= stream.cbl {
++                stream.pos = 0;
++            }
++            out = later;
++        }
++        if self.r.dplbase & 1 != 0 {
++            // The guest also wants the positions in its memory.
++            let positions = u64::from(self.r.dpubase) << 32 | u64::from(self.r.dplbase & !0x7f);
++            let at = GuestAddress(positions + 8 * index as u64);
++            let _ = self.memory.write_slice(&stream.pos.to_le_bytes(), at);
++        }
++        self.update_interrupt();
++    }
++
++    /// The register at `offset`, with those next to it that share its 32 bits.
++    fn register(&self, offset: u64) -> u32 {
++        let r = &self.r;
++        match offset {
++            0x00 => 1 << 24 | GCAP, // version 1.0
++            0x04 => 0x1d << 16 | 0x3c,
++            0x08 => r.gctl,
++            0x0c => r.statests << 16 | r.wakeen,
++            0x20 => r.intctl,
++            0x24 => self.interrupts(),
++            0x30 => (self.started.elapsed().as_nanos() * 24 / 1000) as u32, // a 24 MHz clock
++            0x34 | 0x38 => r.ssync,
++            0x40 => r.corblbase,
++            0x44 => r.corbubase,
++            0x48 => r.corbrp << 16 | r.corbwp,
++            0x4c => RING_SIZE << 16 | r.corbsts << 8 | r.corbctl,
++            0x50 => r.rirblbase,
++            0x54 => r.rirbubase,
++            0x58 => r.rintcnt << 16 | r.rirbwp,
++            0x5c => RING_SIZE << 16 | r.rirbsts << 8 | r.rirbctl,
++            0x60 => r.icoi,
++            0x64 => r.icii,
++            0x68 => r.icis,
++            0x70 => r.dplbase,
++            0x74 => r.dpubase,
++            // Windows reads the positions here, where they are a second time.
++            0x2080..0x2180 if offset % 0x20 == 4 => self.register(offset - 0x2000),
++            0x80..0x180 => {
++                let stream = &self.streams[(offset as usize - 0x80) / 0x20];
++                let ready = if stream.ctl & RUN != 0 { FIFO_READY } else { 0 };
++                match offset % 0x20 {
++                    0x00 => (stream.sts | ready) << 24 | stream.ctl,
++                    0x04 => stream.pos,
++                    0x08 => stream.cbl,
++                    0x0c => stream.lvi,
++                    0x10 => stream.fmt << 16 | 0x100,
++                    0x18 => stream.bdpl,
++                    0x1c => stream.bdpu,
++                    _ => 0,
++                }
++            }
++            _ => 0,
++        }
++    }
++
++    /// Writes the bytes of `value` that `mask` has to the registers in the 32 bits at `offset`.
++    fn set_register(&mut self, offset: u64, value: u32, mask: u32) {
++        let r = &mut self.r;
++        match offset {
++            0x08 => {
++                let old = r.gctl;
++                r.gctl = set(old, value, mask, 0, 0x103);
++                if old & !r.gctl & 1 != 0 {
++                    // Reset.
++                    self.r = Registers::default();
++                    self.streams = Default::default();
++                    self.codec = Codec::default();
++                    for index in OUTPUT..STREAMS {
++                        let _ = self.play.send((index, None));
++                    }
++                } else if !old & r.gctl & 1 != 0 {
++                    r.statests |= 1; // codec 0 is there
++                }
++            }
++            0x0c => {
++                r.wakeen = set(r.wakeen, value, mask, 0, 0x7fff);
++                r.statests = clear(r.statests, value, mask, 16, 0x7fff);
++            }
++            0x20 => r.intctl = set(r.intctl, value, mask, 0, !0),
++            0x34 | 0x38 => r.ssync = set(r.ssync, value, mask, 0, !0),
++            0x40 => r.corblbase = set(r.corblbase, value, mask, 0, !0x7f),
++            0x44 => r.corbubase = set(r.corbubase, value, mask, 0, !0),
++            0x48 => {
++                r.corbwp = set(r.corbwp, value, mask, 0, 0xff);
++                if mask >> 24 != 0 {
++                    // Its top bit resets it, and stays until the guest takes it away.
++                    r.corbrp = if value >> 31 != 0 {
++                        1 << 15
++                    } else {
++                        r.corbrp & 0xff
++                    };
++                }
++                self.run_commands();
++            }
++            0x4c => {
++                r.corbctl = set(r.corbctl, value, mask, 0, 3);
++                r.corbsts = clear(r.corbsts, value, mask, 8, 1);
++                self.run_commands();
++            }
++            0x50 => r.rirblbase = set(r.rirblbase, value, mask, 0, !0x7f),
++            0x54 => r.rirbubase = set(r.rirbubase, value, mask, 0, !0),
++            0x58 => {
++                if value & mask & 1 << 15 != 0 {
++                    r.rirbwp = 0;
++                }
++                r.rintcnt = set(r.rintcnt, value, mask, 16, 0xff);
++            }
++            0x5c => {
++                r.rirbctl = set(r.rirbctl, value, mask, 0, 7);
++                r.rirbsts = clear(r.rirbsts, value, mask, 8, 5);
++                self.run_commands();
++            }
++            0x60 => r.icoi = set(r.icoi, value, mask, 0, !0),
++            0x68 => {
++                r.icis = clear(r.icis, value, mask, 0, 2);
++                if value & mask & 1 != 0 && r.icoi >> 28 == 0 {
++                    // One command without the rings.
++                    r.icii = self.codec.command(r.icoi >> 20 & 0x7f, r.icoi & 0xf_ffff);
++                    r.icis = 2;
++                }
++            }
++            0x70 => r.dplbase = set(r.dplbase, value, mask, 0, !0x7e),
++            0x74 => r.dpubase = set(r.dpubase, value, mask, 0, !0),
++            0x80..0x180 => {
++                let index = (offset as usize - 0x80) / 0x20;
++                let stream = &mut self.streams[index];
++                match offset % 0x20 {
++                    0x00 => {
++                        let old = stream.ctl;
++                        stream.ctl = set(old, value, mask, 0, 0x00ff_001f);
++                        stream.sts = clear(stream.sts, value, mask, 24, 0x1c);
++                        if stream.ctl & SRST != 0 {
++                            *stream = Stream {
++                                ctl: SRST,
++                                ..Default::default()
++                            };
++                        }
++                        if (stream.ctl ^ old) & RUN != 0 {
++                            self.run(index);
++                        }
++                    }
++                    0x08 => stream.cbl = set(stream.cbl, value, mask, 0, !0),
++                    0x0c => stream.lvi = set(stream.lvi, value, mask, 0, 0xff),
++                    0x10 => stream.fmt = set(stream.fmt, value, mask, 16, 0x7f7f),
++                    0x18 => stream.bdpl = set(stream.bdpl, value, mask, 0, !0x7f),
++                    0x1c => stream.bdpu = set(stream.bdpu, value, mask, 0, !0),
++                    _ => {}
++                }
++            }
++            _ => {}
++        }
++        self.update_interrupt();
++    }
++
++    /// Where `address` is in the registers, if the guest has put them there.
++    fn bar_offset(&self, address: u64, len: usize) -> Option<u64> {
++        let base = u64::from(u32::from_le_bytes(
++            self.config[0x10..0x14].try_into().unwrap(),
++        ));
++        let offset = address.checked_sub(base)?;
++        let mapped = self.config[0x04] & COMMAND_MEMORY != 0 && base != 0;
++        (mapped && offset + len as u64 <= BAR_SIZE).then_some(offset)
++    }
++}
++
++impl PciFunction for Hda {
++    fn read_config(&mut self, offset: u16, data: &mut [u8]) {
++        for (k, byte) in data.iter_mut().enumerate() {
++            let at = usize::from(offset) + k;
++            *byte = *self.config.get(at).unwrap_or(&PCI_UNIMPLEMENTED_READ_BYTE);
++        }
++    }
++
++    fn write_config(&mut self, offset: u16, data: &[u8]) {
++        for (k, byte) in data.iter().enumerate() {
++            let at = usize::from(offset) + k;
++            if let Some(writable) = self.writable.get(at) {
++                self.config[at] = self.config[at] & !writable | byte & writable;
++            }
++        }
++        self.update_interrupt();
++    }
++
++    fn read_bar(&mut self, address: u64, data: &mut [u8]) -> PciBarAccess {
++        let Some(offset) = self.bar_offset(address, data.len()) else {
++            return PciBarAccess::Unhandled;
++        };
++        for (k, byte) in data.iter_mut().enumerate() {
++            let at = offset + k as u64;
++            *byte = (self.register(at & !3) >> (8 * (at & 3))) as u8;
++        }
++        PciBarAccess::Handled
++    }
++
++    fn write_bar(&mut self, address: u64, data: &[u8]) -> PciBarAccess {
++        let Some(offset) = self.bar_offset(address, data.len()) else {
++            return PciBarAccess::Unhandled;
++        };
++        let mut k = 0;
++        while k < data.len() {
++            let register = (offset + k as u64) & !3;
++            let (mut value, mut mask) = (0, 0);
++            while k < data.len() && (offset + k as u64) & !3 == register {
++                let shift = 8 * ((offset + k as u64) & 3);
++                value |= u32::from(data[k]) << shift;
++                mask |= 0xff << shift;
++                k += 1;
++            }
++            self.set_register(register, value, mask);
++        }
++        PciBarAccess::Handled
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io;
++
++    const BAR: u64 = 0x1000_0000;
++    /// The first stream that plays.
++    const STREAM: u64 = 0x80 + 0x20 * OUTPUT as u64;
++
++    struct Line(AtomicBool);
++
++    impl PciIntxLine for Line {
++        fn set_level(&self, asserted: bool) -> io::Result<()> {
++            self.0.store(asserted, Ordering::SeqCst);
++            Ok(())
++        }
++    }
++
++    struct NoMessages;
++
++    impl PciMsiSender for NoMessages {
++        fn send(&self, _address: u64, _data: u32) -> io::Result<()> {
++            Ok(())
++        }
++    }
++
++    /// What Windows' driver does: finds the codec, asks it who it is, and plays a buffer in two halves.
++    #[test]
++    fn answers_the_driver_and_plays_its_buffers() {
++        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
++        let line = Arc::new(Line(AtomicBool::new(false)));
++        let (play, changes) = channel();
++        let messages = Arc::new(NoMessages);
++        let mut hda = Hda::with_player(memory.clone(), 0, line.clone(), messages, BAR as u32, play);
++        let asserted = || line.0.load(Ordering::SeqCst);
++        fn write(hda: &mut Hda, offset: u64, bytes: &[u8]) {
++            assert_eq!(hda.write_bar(BAR + offset, bytes), PciBarAccess::Handled);
++        }
++        fn register(hda: &mut Hda, offset: u64) -> u32 {
++            let mut value = [0; 4];
++            assert_eq!(
++                hda.read_bar(BAR + offset, &mut value),
++                PciBarAccess::Handled
++            );
++            u32::from_le_bytes(value)
++        }
++
++        assert_eq!(hda.read_bar(BAR, &mut [0; 4]), PciBarAccess::Unhandled);
++        hda.write_config(0x04, &[0x06, 0]);
++        write(&mut hda, 0x08, &[1, 0, 0, 0]);
++        assert_eq!(register(&mut hda, 0x0c) >> 16, 1);
++
++        // The command ring at 0x1000 and the responses at 0x2000: the vendor of the root node.
++        write(&mut hda, 0x40, &0x1000u32.to_le_bytes());
++        write(&mut hda, 0x50, &0x2000u32.to_le_bytes());
++        write(&mut hda, 0x5c, &[3]);
++        write(
++            &mut hda,
++            0x20,
++            &(GLOBAL_INTERRUPT | CONTROLLER_INTERRUPT | 1 << OUTPUT).to_le_bytes(),
++        );
++        memory
++            .write_slice(&0x000f_0000u32.to_le_bytes(), GuestAddress(0x1004))
++            .unwrap();
++        write(&mut hda, 0x4c, &[2]);
++        write(&mut hda, 0x48, &[1, 0]);
++        assert_eq!(u32::from_le_bytes(read(&memory, 0x2008)), VENDOR);
++        assert_eq!(register(&mut hda, 0x58) & 0xff, 1);
++        assert!(asserted());
++        write(&mut hda, 0x5d, &[1]);
++        assert!(!asserted());
++
++        // Two buffers of 8 bytes, with an interrupt after the first.
++        let mut list = [0; 32];
++        list[..8].copy_from_slice(&0x4000u64.to_le_bytes());
++        list[8] = 8;
++        list[12] = 1;
++        list[16..24].copy_from_slice(&0x4008u64.to_le_bytes());
++        list[24] = 8;
++        memory.write_slice(&list, GuestAddress(0x3000)).unwrap();
++        let sound: Vec<u8> = (1..=16).collect();
++        memory.write_slice(&sound, GuestAddress(0x4000)).unwrap();
++        write(&mut hda, STREAM + 0x18, &0x3000u32.to_le_bytes());
++        write(&mut hda, STREAM + 0x08, &16u32.to_le_bytes());
++        write(&mut hda, STREAM + 0x0c, &[1, 0]);
++        write(&mut hda, STREAM + 0x12, &[0x11, 0]); // 48 kHz, 16 bits, stereo
++        write(&mut hda, STREAM, &[0x06]);
++        assert_eq!(changes.try_recv(), Ok((OUTPUT, Some((48000, 2)))));
++
++        let mut out = [0; 12];
++        hda.take(OUTPUT, &mut out);
++        assert_eq!(out[..], sound[..12]);
++        assert_eq!(register(&mut hda, STREAM) >> 24, BCIS | FIFO_READY);
++        assert!(asserted());
++        write(&mut hda, STREAM + 3, &[BCIS as u8]);
++        assert!(!asserted());
++        hda.take(OUTPUT, &mut out);
++        assert_eq!(out[..4], sound[12..]);
++        assert_eq!(out[4..], sound[..8]);
++
++        write(&mut hda, STREAM, &[0]);
++        assert_eq!(changes.try_recv(), Ok((OUTPUT, None)));
++        assert_eq!(register(&mut hda, STREAM + 4), 8);
++        assert_eq!(register(&mut hda, 0x2000 + STREAM + 4), 8);
++
++        // What waits for the speaker plays once there's enough of it, and starts over when it runs out.
++        let mut waiting = Waiting::default();
++        waiting.add(&[1, 2, 3], 4);
++        waiting.play(&mut out[..2], 4);
++        assert_eq!(out[..2], [0, 0]);
++        waiting.add(&[4, 5], 4);
++        waiting.play(&mut out[..4], 4);
++        assert_eq!(out[..4], [1, 2, 3, 4]);
++        waiting.play(&mut out[..4], 4);
++        assert_eq!(out[..4], [5, 0, 0, 0]);
++        assert!(!waiting.filled);
++        hda.take(OUTPUT, &mut out);
++        assert_eq!(out, [0; 12]);
++    }
++}
 diff --git a/src/devices/src/legacy/aarch64/boot_screen.rs b/src/devices/src/legacy/aarch64/boot_screen.rs
 new file mode 100644
 index 0000000..568f1dc
@@ -791,10 +1636,10 @@ index 0000000..568f1dc
 +}
 diff --git a/src/devices/src/legacy/aarch64/flash.rs b/src/devices/src/legacy/aarch64/flash.rs
 new file mode 100644
-index 0000000..9a1b799
+index 0000000..f0dbb27
 --- /dev/null
 +++ b/src/devices/src/legacy/aarch64/flash.rs
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,243 @@
 +// Copyright 2026 The libkrun Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1027,7 +1872,10 @@ index 0000000..9a1b799
 +
 +        let mut data = [0; 16];
 +        flash.read(0, at, &mut data);
-+        assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 255, 255, 255, 255]);
++        assert_eq!(
++            data,
++            [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 255, 255, 255, 255]
++        );
 +        // The other block is as it was, and the file has the same contents.
 +        flash.read(0, BLOCK_SIZE - 4, &mut word);
 +        assert_eq!(word, [0; 4]);
@@ -1037,10 +1885,10 @@ index 0000000..9a1b799
 +}
 diff --git a/src/devices/src/legacy/aarch64/fw_cfg.rs b/src/devices/src/legacy/aarch64/fw_cfg.rs
 new file mode 100644
-index 0000000..5c66463
+index 0000000..e6e1d04
 --- /dev/null
 +++ b/src/devices/src/legacy/aarch64/fw_cfg.rs
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,272 @@
 +// Copyright 2026 The libkrun Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -1142,7 +1990,10 @@ index 0000000..5c66463
 +
 +    /// The next `len` bytes of the selected item that it really has.
 +    fn advance(&mut self, len: usize) -> &[u8] {
-+        let item = self.items.get(&self.selected).map_or(&[][..], Vec::as_slice);
++        let item = self
++            .items
++            .get(&self.selected)
++            .map_or(&[][..], Vec::as_slice);
 +        let start = self.offset.min(item.len());
 +        let end = start.saturating_add(len).min(item.len());
 +        self.offset = self.offset.saturating_add(len);
@@ -1304,17 +2155,20 @@ index 0000000..5c66463
 +        assert_eq!(dma(&mut device, select(key + 1) | DMA_WRITE, 5), DMA_ERROR);
 +        assert_eq!(dma(&mut device, select(key + 1) | DMA_WRITE, 4), 0);
 +        assert_eq!(*written.lock().unwrap(), [5, 6, 7, 8]);
-+        assert_eq!(dma(&mut device, select(key) | DMA_READ, u32::MAX), DMA_ERROR);
++        assert_eq!(
++            dma(&mut device, select(key) | DMA_READ, u32::MAX),
++            DMA_ERROR
++        );
 +    }
 +}
 diff --git a/src/devices/src/legacy/aarch64/mod.rs b/src/devices/src/legacy/aarch64/mod.rs
-index df45be3..d834613 100644
+index df45be3..c5facdc 100644
 --- a/src/devices/src/legacy/aarch64/mod.rs
 +++ b/src/devices/src/legacy/aarch64/mod.rs
 @@ -1,2 +1,7 @@
++pub mod boot_screen;
 +#[cfg(target_os = "macos")]
 +pub mod flash;
-+pub mod boot_screen;
 +pub mod fw_cfg;
  pub mod gpio;
 +pub mod power_button;
@@ -1370,7 +2224,7 @@ index 28235dd..762951b 100644
 +    }
  }
 diff --git a/src/devices/src/legacy/hvfgicv3.rs b/src/devices/src/legacy/hvfgicv3.rs
-index b15500f..ab71f78 100644
+index b15500f..b2d2483 100644
 --- a/src/devices/src/legacy/hvfgicv3.rs
 +++ b/src/devices/src/legacy/hvfgicv3.rs
 @@ -9,6 +9,9 @@ use crate::bus::BusDevice;
@@ -1383,7 +2237,7 @@ index b15500f..ab71f78 100644
  use hvf::Error;
  use hvf::bindings::{HV_SUCCESS, hv_gic_config_t, hv_ipa_t, hv_return_t};
  use utils::eventfd::EventFd;
-@@ -29,6 +32,13 @@ pub struct HvfGicBindings {
+@@ -29,6 +32,14 @@ pub struct HvfGicBindings {
      hv_gic_get_redistributor_size:
          libloading::Symbol<'static, unsafe extern "C" fn(*mut usize) -> hv_return_t>,
      hv_gic_set_spi: libloading::Symbol<'static, unsafe extern "C" fn(u32, bool) -> hv_return_t>,
@@ -1393,11 +2247,12 @@ index b15500f..ab71f78 100644
 +        libloading::Symbol<'static, unsafe extern "C" fn(hv_gic_config_t, hv_ipa_t) -> hv_return_t>,
 +    hv_gic_config_set_msi_interrupt_range:
 +        libloading::Symbol<'static, unsafe extern "C" fn(hv_gic_config_t, u32, u32) -> hv_return_t>,
-+    hv_gic_send_msi: libloading::Symbol<'static, unsafe extern "C" fn(hv_ipa_t, u32) -> hv_return_t>,
++    hv_gic_send_msi:
++        libloading::Symbol<'static, unsafe extern "C" fn(hv_ipa_t, u32) -> hv_return_t>,
  }
  
  pub struct HvfGicV3 {
-@@ -39,6 +49,8 @@ pub struct HvfGicV3 {
+@@ -39,6 +50,8 @@ pub struct HvfGicV3 {
  
      /// Number of CPUs handled by the device
      vcpu_count: u64,
@@ -1406,7 +2261,7 @@ index b15500f..ab71f78 100644
  }
  
  static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
-@@ -49,7 +61,8 @@ static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
+@@ -49,7 +62,8 @@ static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
  });
  
  impl HvfGicV3 {
@@ -1416,7 +2271,7 @@ index b15500f..ab71f78 100644
          let bindings = unsafe {
              HvfGicBindings {
                  hv_gic_create: HVF.get(b"hv_gic_create").map_err(Error::FindSymbol)?,
-@@ -69,6 +82,16 @@ impl HvfGicV3 {
+@@ -69,6 +83,16 @@ impl HvfGicV3 {
                      .get(b"hv_gic_get_redistributor_size")
                      .map_err(Error::FindSymbol)?,
                  hv_gic_set_spi: HVF.get(b"hv_gic_set_spi").map_err(Error::FindSymbol)?,
@@ -1433,7 +2288,7 @@ index b15500f..ab71f78 100644
              }
          };
  
-@@ -105,6 +128,36 @@ impl HvfGicV3 {
+@@ -105,6 +129,36 @@ impl HvfGicV3 {
              return Err(Error::VmCreate);
          }
  
@@ -1470,7 +2325,7 @@ index b15500f..ab71f78 100644
          let ret = unsafe { (bindings.hv_gic_create)(gic_config) };
          if ret != HV_SUCCESS {
              return Err(Error::VmCreate);
-@@ -114,8 +167,25 @@ impl HvfGicV3 {
+@@ -114,8 +168,25 @@ impl HvfGicV3 {
              bindings,
              properties: [dist_addr, dist_size, redists_addr, redists_size],
              vcpu_count,
@@ -1496,7 +2351,7 @@ index b15500f..ab71f78 100644
  }
  
  impl IrqChipT for HvfGicV3 {
-@@ -132,21 +202,19 @@ impl IrqChipT for HvfGicV3 {
+@@ -132,21 +203,19 @@ impl IrqChipT for HvfGicV3 {
          irq_line: Option<u32>,
          _interrupt_evt: Option<&EventFd>,
      ) -> Result<(), DeviceError> {
@@ -1530,7 +2385,7 @@ index b15500f..ab71f78 100644
      }
  }
  
-@@ -180,4 +248,8 @@ impl GICDevice for HvfGicV3 {
+@@ -180,4 +249,8 @@ impl GICDevice for HvfGicV3 {
      fn version(&self) -> u32 {
          7
      }
@@ -1594,8 +2449,21 @@ index 42018fd..3e424fb 100644
  #[cfg(target_arch = "x86_64")]
  pub use self::acpi_pm::AcpiPm;
  #[cfg(target_arch = "x86_64")]
+diff --git a/src/devices/src/lib.rs b/src/devices/src/lib.rs
+index 4188cc4..0fe23e1 100644
+--- a/src/devices/src/lib.rs
++++ b/src/devices/src/lib.rs
+@@ -17,6 +17,8 @@ mod bus;
+ pub mod display;
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ pub mod fdt;
++#[cfg(feature = "snd")]
++pub mod hda;
+ pub mod legacy;
+ pub mod pci;
+ pub mod virtio;
 diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
-index 96a7ebf..fd3c7e7 100644
+index 96a7ebf..a6d6b38 100644
 --- a/src/devices/src/virtio/balloon/device.rs
 +++ b/src/devices/src/virtio/balloon/device.rs
 @@ -1,9 +1,11 @@
@@ -1611,7 +2479,7 @@ index 96a7ebf..fd3c7e7 100644
  
  use super::super::{
      ActivateError, ActivateResult, BalloonError, DeviceQueue, DeviceState, QueueConfig,
-@@ -91,6 +93,91 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
+@@ -91,6 +93,97 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
      ranges
  }
  
@@ -1659,7 +2527,11 @@ index 96a7ebf..fd3c7e7 100644
 +/// # Safety
 +/// `stats` must have room for `count` values, and `pages` for one.
 +#[unsafe(no_mangle)]
-+pub unsafe extern "C" fn krun_balloon_stats(stats: *mut u64, count: usize, pages: *mut u32) -> bool {
++pub unsafe extern "C" fn krun_balloon_stats(
++    stats: *mut u64,
++    count: usize,
++    pages: *mut u32,
++) -> bool {
 +    let Some((control, _, refresh)) = RUNNING.lock().unwrap().clone() else {
 +        return false;
 +    };
@@ -1692,7 +2564,9 @@ index 96a7ebf..fd3c7e7 100644
 +        if end > start {
 +            match FreeRange::new(mem, GuestAddress(start), (end - start) as usize) {
 +                Some(range) => ranges.push(range),
-+                None => warn!("balloon: ignoring inflated pages outside guest memory: {start:#x}..{end:#x}"),
++                None => warn!(
++                    "balloon: ignoring inflated pages outside guest memory: {start:#x}..{end:#x}"
++                ),
 +            }
 +        }
 +        i = j;
@@ -1703,7 +2577,7 @@ index 96a7ebf..fd3c7e7 100644
  pub struct Balloon {
      pub(crate) queues: Option<Vec<DeviceQueue>>,
      pub(crate) avail_features: u64,
-@@ -99,6 +186,11 @@ pub struct Balloon {
+@@ -99,6 +192,11 @@ pub struct Balloon {
      pub(crate) device_state: DeviceState,
      config: VirtioBalloonConfig,
      pub(super) reclaim: FreePageReclaim,
@@ -1715,7 +2589,7 @@ index 96a7ebf..fd3c7e7 100644
  }
  
  impl Balloon {
-@@ -112,6 +204,11 @@ impl Balloon {
+@@ -112,6 +210,11 @@ impl Balloon {
              device_state: DeviceState::Inactive,
              config: VirtioBalloonConfig::default(),
              reclaim: Default::default(),
@@ -1727,7 +2601,7 @@ index 96a7ebf..fd3c7e7 100644
          })
      }
  
-@@ -119,6 +216,106 @@ impl Balloon {
+@@ -119,6 +222,133 @@ impl Balloon {
          defs::BALLOON_DEV_ID
      }
  
@@ -1738,7 +2612,10 @@ index 96a7ebf..fd3c7e7 100644
 +        let DeviceState::Activated(ref mem, _) = self.device_state else {
 +            unreachable!()
 +        };
-+        let queues = self.queues.as_mut().expect("queues should exist when activated");
++        let queues = self
++            .queues
++            .as_mut()
++            .expect("queues should exist when activated");
 +        let mut have_used = false;
 +        while self.reclaim.can_take_report() {
 +            let Some(head) = queues[IFQ_INDEX].queue.pop(mem) else {
@@ -1748,13 +2625,20 @@ index 96a7ebf..fd3c7e7 100644
 +            let mut pfns = Vec::new();
 +            for desc in head.into_iter().filter(|desc| !desc.is_write_only()) {
 +                for k in 0..u64::from(desc.len) / 4 {
-+                    match desc.addr.checked_add(k * 4).map(|at| mem.read_obj::<u32>(at)) {
++                    match desc
++                        .addr
++                        .checked_add(k * 4)
++                        .map(|at| mem.read_obj::<u32>(at))
++                    {
 +                        Some(Ok(pfn)) => pfns.push(u32::from_le(pfn)),
 +                        _ => break,
 +                    }
 +                }
 +            }
-+            if self.reclaim.release(mem, index | INFLATED, whole_pieces(mem, pfns)) {
++            if self
++                .reclaim
++                .release(mem, index | INFLATED, whole_pieces(mem, pfns))
++            {
 +                continue;
 +            }
 +            have_used = true;
@@ -1770,7 +2654,11 @@ index 96a7ebf..fd3c7e7 100644
 +        let DeviceState::Activated(ref mem, _) = self.device_state else {
 +            unreachable!()
 +        };
-+        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[DFQ_INDEX].queue;
++        let queue = &mut self
++            .queues
++            .as_mut()
++            .expect("queues should exist when activated")[DFQ_INDEX]
++            .queue;
 +        let mut have_used = false;
 +        while let Some(head) = queue.pop(mem) {
 +            have_used = true;
@@ -1786,7 +2674,11 @@ index 96a7ebf..fd3c7e7 100644
 +        let DeviceState::Activated(ref mem, _) = self.device_state else {
 +            unreachable!()
 +        };
-+        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[STQ_INDEX].queue;
++        let queue = &mut self
++            .queues
++            .as_mut()
++            .expect("queues should exist when activated")[STQ_INDEX]
++            .queue;
 +        let mut have_used = false;
 +        while let Some(head) = queue.pop(mem) {
 +            let index = head.index;
@@ -1795,7 +2687,11 @@ index 96a7ebf..fd3c7e7 100644
 +                // Each is a tag of 16 bits and a value of 64, packed.
 +                let mut entry = [0u8; 10];
 +                for k in 0..u64::from(desc.len) / 10 {
-+                    let Some(Ok(())) = desc.addr.checked_add(k * 10).map(|at| mem.read_slice(&mut entry, at)) else {
++                    let Some(Ok(())) = desc
++                        .addr
++                        .checked_add(k * 10)
++                        .map(|at| mem.read_slice(&mut entry, at))
++                    else {
 +                        break;
 +                    };
 +                    let tag = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
@@ -1804,7 +2700,8 @@ index 96a7ebf..fd3c7e7 100644
 +                    }
 +                }
 +            }
-+            *self.control.stats.lock().unwrap() = Some((stats, self.control.actual.load(Ordering::SeqCst)));
++            *self.control.stats.lock().unwrap() =
++                Some((stats, self.control.actual.load(Ordering::SeqCst)));
 +            // A guest only has one; an older one goes back.
 +            if let Some(old) = self.stats_head.replace(index) {
 +                have_used = true;
@@ -1824,7 +2721,11 @@ index 96a7ebf..fd3c7e7 100644
 +        let Some(head) = self.stats_head.take() else {
 +            return false;
 +        };
-+        let queue = &mut self.queues.as_mut().expect("queues should exist when activated")[STQ_INDEX].queue;
++        let queue = &mut self
++            .queues
++            .as_mut()
++            .expect("queues should exist when activated")[STQ_INDEX]
++            .queue;
 +        if let Err(e) = queue.add_used(mem, head, 0) {
 +            error!("failed to add used elements to the queue: {e:?}");
 +        }
@@ -1834,7 +2735,7 @@ index 96a7ebf..fd3c7e7 100644
      pub fn process_frq(&mut self) -> bool {
          debug!("balloon: process_frq()");
          let mem = match self.device_state {
-@@ -205,7 +402,12 @@ impl VirtioDevice for Balloon {
+@@ -205,7 +435,12 @@ impl VirtioDevice for Balloon {
      }
  
      fn read_config(&self, offset: u64, mut data: &mut [u8]) {
@@ -1848,27 +2749,33 @@ index 96a7ebf..fd3c7e7 100644
          let config_len = config_slice.len() as u64;
          if offset >= config_len {
              error!("Failed to read config space");
-@@ -219,6 +421,11 @@ impl VirtioDevice for Balloon {
+@@ -219,6 +454,13 @@ impl VirtioDevice for Balloon {
      }
  
      fn write_config(&mut self, offset: u64, data: &[u8]) {
 +        // The guest only writes how many pages its balloon has.
 +        if let (4, Ok(actual)) = (offset, <[u8; 4]>::try_from(data)) {
-+            self.control.actual.store(u32::from_le_bytes(actual), Ordering::SeqCst);
++            self.control
++                .actual
++                .store(u32::from_le_bytes(actual), Ordering::SeqCst);
 +            return;
 +        }
          warn!(
              "balloon: guest driver attempted to write device config (offset={:x}, len={:x})",
              offset,
-@@ -247,6 +454,7 @@ impl VirtioDevice for Balloon {
+@@ -247,6 +489,11 @@ impl VirtioDevice for Balloon {
          }
  
          self.queues = Some(queues);
-+        *RUNNING.lock().unwrap() = Some((self.control.clone(), interrupt.clone(), self.refresh_evt.clone()));
++        *RUNNING.lock().unwrap() = Some((
++            self.control.clone(),
++            interrupt.clone(),
++            self.refresh_evt.clone(),
++        ));
          self.device_state = DeviceState::Activated(mem, interrupt);
  
          Ok(())
-@@ -266,6 +474,10 @@ impl VirtioDevice for Balloon {
+@@ -266,6 +513,10 @@ impl VirtioDevice for Balloon {
              }
          }
          while self.activate_evt.read().is_ok() {}
@@ -1879,7 +2786,7 @@ index 96a7ebf..fd3c7e7 100644
          self.acked_features = 0;
          self.device_state = DeviceState::Inactive;
          true
-@@ -477,6 +689,69 @@ mod tests {
+@@ -477,6 +728,82 @@ mod tests {
          );
      }
  
@@ -1888,12 +2795,22 @@ index 96a7ebf..fd3c7e7 100644
 +        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
 +        // One piece, three pages short of one, two adjacent pieces, unsorted and repeated, and
 +        // a run that starts and ends in the middle of pieces.
-+        let pfns = vec![0x407, 0x404, 0x405, 0x406, 0x409, 0x40a, 0x40b, 0x417, 0x410, 0x411, 0x412, 0x413, 0x414, 0x415, 0x416, 0x411, 0x422, 0x423, 0x424, 0x425, 0x426, 0x427, 0x428, 0x429];
++        let pfns = vec![
++            0x407, 0x404, 0x405, 0x406, 0x409, 0x40a, 0x40b, 0x417, 0x410, 0x411, 0x412, 0x413,
++            0x414, 0x415, 0x416, 0x411, 0x422, 0x423, 0x424, 0x425, 0x426, 0x427, 0x428, 0x429,
++        ];
 +        let pieces: Vec<_> = whole_pieces(&mem, pfns)
 +            .iter()
 +            .map(|range| (range.guest_addr.0, range.len))
 +            .collect();
-+        assert_eq!(pieces, [(0x40_4000, 0x4000), (0x41_0000, 0x8000), (0x42_4000, 0x4000)]);
++        assert_eq!(
++            pieces,
++            [
++                (0x40_4000, 0x4000),
++                (0x41_0000, 0x8000),
++                (0x42_4000, 0x4000)
++            ]
++        );
 +        // Outside guest memory.
 +        assert!(whole_pieces(&mem, vec![0x1_0000, 0x1_0001, 0x1_0002, 0x1_0003]).is_empty());
 +    }
@@ -1927,7 +2844,10 @@ index 96a7ebf..fd3c7e7 100644
 +        dev.send_stats(0x8000, &[(4, 1000), (5, 8000), (99, 1)]);
 +        assert!(!dev.balloon.process_stq());
 +        let (stats, actual) = dev.balloon.control.stats.lock().unwrap().unwrap();
-+        assert_eq!((stats[4], stats[5], stats[6], actual), (1000, 8000, u64::MAX, 77));
++        assert_eq!(
++            (stats[4], stats[5], stats[6], actual),
++            (1000, 8000, u64::MAX, 77)
++        );
 +        assert_eq!(dev.stq.used.idx.get(), 0);
 +
 +        assert!(dev.balloon.refresh_stats());
@@ -2044,10 +2964,18 @@ index b7a3b17..9d3099b 100644
                  _ if Some(source) == reclaim_done => self.handle_reclaim_done_event(event),
                  _ if source == activate_evt => {
 diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
-index ee404f7..5c8c9ac 100644
+index ee404f7..493135d 100644
 --- a/src/devices/src/virtio/balloon/macos.rs
 +++ b/src/devices/src/virtio/balloon/macos.rs
-@@ -10,7 +10,7 @@ use utils::worker_message::WorkerMessage;
+@@ -3,14 +3,14 @@ use std::os::fd::{AsRawFd, RawFd};
+ use std::thread;
+ 
+ use crossbeam_channel::{Receiver, Sender, unbounded};
+-use utils::epoll::{EpollEvent, EventSet};
+ use hvf::returned::PIECE;
++use utils::epoll::{EpollEvent, EventSet};
+ use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
+ use utils::worker_message::WorkerMessage;
  use vm_memory::{GuestAddress, GuestMemoryMmap};
  
  use super::defs::QUEUE_SIZE;
@@ -2056,16 +2984,17 @@ index ee404f7..5c8c9ac 100644
  use super::{BalloonError, FreePageReportingMode, Result};
  use crate::virtio::DeviceState;
  
-@@ -236,21 +236,22 @@ impl Balloon {
+@@ -236,21 +236,25 @@ impl Balloon {
          let DeviceState::Activated(ref mem, _) = self.device_state else {
              unreachable!()
          };
 -        let queue = &mut self
--            .queues
--            .as_mut()
++        let queues = self
+             .queues
+             .as_mut()
 -            .expect("queues should exist when activated")[FRQ_INDEX]
 -            .queue;
-+        let queues = self.queues.as_mut().expect("queues should exist when activated");
++            .expect("queues should exist when activated");
          let mut have_used = false;
          while let Some(head) = self.reclaim.take_done() {
              have_used = true;
@@ -2085,7 +3014,7 @@ index ee404f7..5c8c9ac 100644
          if have_used {
              self.device_state.signal_used_queue();
          }
-@@ -489,6 +490,39 @@ mod tests {
+@@ -489,6 +493,44 @@ mod tests {
          assert_eq!(dev.in_flight(), 0);
      }
  
@@ -2094,7 +3023,12 @@ index ee404f7..5c8c9ac 100644
 +        let mem = guest_memory();
 +        let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
 +        // Two pieces, and a page that is only part of one.
-+        dev.inflate(0x8000, &[0x400, 0x401, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407, 0x409]);
++        dev.inflate(
++            0x8000,
++            &[
++                0x400, 0x401, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407, 0x409,
++            ],
++        );
 +        assert!(!dev.balloon.process_ifq());
 +
 +        let WorkerMessage::ReclaimMemory(reply_sender, guest_addr, len) =
@@ -2223,19 +3157,21 @@ index 20a47a1..09bc278 100644
      pub(super) fn report(&self, ranges: &[(u64, u32)]) {
          for (i, &(addr, len)) in ranges.iter().enumerate() {
 diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
-index cd4f4b2..3e84c0a 100644
+index cd4f4b2..7061a44 100644
 --- a/src/devices/src/virtio/block/device.rs
 +++ b/src/devices/src/virtio/block/device.rs
-@@ -26,7 +26,7 @@ use imago::{
+@@ -26,7 +26,9 @@ use imago::{
  use log::{error, warn};
  use utils::eventfd::{EFD_NONBLOCK, EventFd};
  use virtio_bindings::{
 -    virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX,
-+    virtio_blk::*, virtio_config::VIRTIO_F_VERSION_1, virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC},
++    virtio_blk::*,
++    virtio_config::VIRTIO_F_VERSION_1,
++    virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC},
  };
  use vm_memory::{ByteValued, GuestMemoryMmap};
  
-@@ -334,7 +334,10 @@ impl Block {
+@@ -334,7 +336,10 @@ impl Block {
              | (1u64 << VIRTIO_BLK_F_SEG_MAX)
              | (1u64 << VIRTIO_BLK_F_DISCARD)
              | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
@@ -3563,20 +4499,20 @@ index 8505ef4..04ff96f 100644
  pub use self::vhost_user::VhostUserDevice;
  pub use self::vsock::*;
 diff --git a/src/devices/src/virtio/net/device.rs b/src/devices/src/virtio/net/device.rs
-index ec43a65..4791557 100644
+index ec43a65..06e6926 100644
 --- a/src/devices/src/virtio/net/device.rs
 +++ b/src/devices/src/virtio/net/device.rs
-@@ -23,6 +23,10 @@ use std::io::Write;
- use std::mem::size_of;
- #[cfg(unix)]
- use std::os::fd::OwnedFd;
+@@ -26,6 +26,10 @@ use std::os::fd::OwnedFd;
+ #[cfg(windows)]
+ use std::os::windows::io::{AsSocket, OwnedSocket};
+ use std::path::PathBuf;
 +#[cfg(unix)]
 +use std::thread::JoinHandle;
 +#[cfg(unix)]
 +use utils::eventfd::{EFD_NONBLOCK, EventFd};
- #[cfg(windows)]
- use std::os::windows::io::{AsSocket, OwnedSocket};
- use std::path::PathBuf;
+ use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
+ use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+ use vm_memory::{ByteValued, GuestMemoryError, GuestMemoryMmap};
 @@ -97,6 +101,9 @@ pub struct Net {
      worker_socket: Option<OwnedSocket>,
      #[cfg(windows)]
@@ -3595,18 +4531,21 @@ index ec43a65..4791557 100644
              worker: None,
          })
      }
-@@ -253,7 +259,9 @@ impl VirtioDevice for Net {
+@@ -253,7 +259,12 @@ impl VirtioDevice for Net {
                  &self.cfg_backend,
              ) {
                  Ok(worker) => {
 -                    worker.run();
-+                    let stop_evt = EventFd::new(EFD_NONBLOCK).map_err(|_| ActivateError::BadActivate)?;
-+                    let theirs = stop_evt.try_clone().map_err(|_| ActivateError::BadActivate)?;
++                    let stop_evt =
++                        EventFd::new(EFD_NONBLOCK).map_err(|_| ActivateError::BadActivate)?;
++                    let theirs = stop_evt
++                        .try_clone()
++                        .map_err(|_| ActivateError::BadActivate)?;
 +                    self.worker = Some((worker.run(theirs), stop_evt));
                      self.device_state = DeviceState::Activated(mem, interrupt);
                      Ok(())
                  }
-@@ -278,11 +286,63 @@ impl VirtioDevice for Net {
+@@ -278,11 +289,63 @@ impl VirtioDevice for Net {
              if let Some(worker) = self.worker.take() {
                  worker.stop();
              }
@@ -3739,7 +4678,7 @@ index 8e821e9..8016d26 100644
                                  self.process_rx_queue_event();
                              }
 diff --git a/src/devices/src/virtio/pci.rs b/src/devices/src/virtio/pci.rs
-index d73b6f7..818b148 100644
+index d73b6f7..2634dbe 100644
 --- a/src/devices/src/virtio/pci.rs
 +++ b/src/devices/src/virtio/pci.rs
 @@ -77,7 +77,8 @@ const MSIX_TABLE_ENTRY_SIZE: u64 = 16;
@@ -3833,7 +4772,7 @@ index d73b6f7..818b148 100644
          }
      }
  
-@@ -439,33 +454,21 @@ impl PciInterrupt {
+@@ -439,24 +454,11 @@ impl PciInterrupt {
      }
  
      fn set_queue_vector(&self, queue_index: u32, vector: u16) {
@@ -3847,6 +4786,14 @@ index d73b6f7..818b148 100644
 -            .and_then(|msix| msix.queue_vectors.get_mut(queue_index as usize))
 -        {
 -            *slot = Self::validated_vector(vector);
+-        }
+-    }
+-
+-    fn validated_vector(vector: u16) -> u16 {
+-        if vector < MSIX_TABLE_SIZE {
+-            vector
+-        } else {
+-            VIRTIO_MSI_NO_VECTOR
 +        if let Some(msix) = self.0.state.lock().unwrap().msix.as_mut() {
 +            let vector = msix.validated_vector(vector);
 +            if let Some(slot) = msix.queue_vectors.get_mut(queue_index as usize) {
@@ -3855,16 +4802,7 @@ index d73b6f7..818b148 100644
          }
      }
  
--    fn validated_vector(vector: u16) -> u16 {
--        if vector < MSIX_TABLE_SIZE {
--            vector
--        } else {
--            VIRTIO_MSI_NO_VECTOR
--        }
--    }
- 
-     fn read_msix(&self, offset: u64, data: &mut [u8]) -> bool {
-         let state = self.0.state.lock().unwrap();
+@@ -465,7 +467,7 @@ impl PciInterrupt {
          let Some(msix) = state.msix.as_ref() else {
              return false;
          };
@@ -3873,7 +4811,7 @@ index d73b6f7..818b148 100644
              let relative = offset - MSIX_TABLE_OFFSET;
              let (chunks, _) = data.as_chunks_mut::<DWORD_SIZE>();
              for (index, chunk) in chunks.iter_mut().enumerate() {
-@@ -488,7 +491,7 @@ impl PciInterrupt {
+@@ -488,7 +490,7 @@ impl PciInterrupt {
          let Some(msix) = state.msix.as_mut() else {
              return false;
          };
@@ -3882,7 +4820,7 @@ index d73b6f7..818b148 100644
              let relative = offset - MSIX_TABLE_OFFSET;
              let (chunks, _) = data.as_chunks::<DWORD_SIZE>();
              for (index, chunk) in chunks.iter().enumerate() {
-@@ -602,6 +605,21 @@ impl PciQueueRegisters {
+@@ -602,6 +604,21 @@ impl PciQueueRegisters {
      }
  }
  
@@ -3904,7 +4842,7 @@ index d73b6f7..818b148 100644
  struct PciConfigSpace([u8; PCI_CONFIG_SIZE]);
  
  impl Default for PciConfigSpace {
-@@ -731,16 +749,21 @@ impl VirtioPciTransport {
+@@ -731,16 +748,21 @@ impl VirtioPciTransport {
              .iter()
              .map(|queue| PciQueueRegisters::new(queue.size))
              .collect();
@@ -3928,7 +4866,7 @@ index d73b6f7..818b148 100644
  
          Ok(Self {
              state,
-@@ -815,7 +838,7 @@ impl VirtioPciTransport {
+@@ -815,7 +837,7 @@ impl VirtioPciTransport {
          device_type: u32,
          device_config_len: u32,
          interrupt_line: u8,
@@ -3937,7 +4875,7 @@ index d73b6f7..818b148 100644
      ) -> (
          PciConfigSpace,
          Vec<Capability>,
-@@ -875,6 +898,7 @@ impl VirtioPciTransport {
+@@ -875,6 +897,7 @@ impl VirtioPciTransport {
          config.write_u16(pci_config::COMMAND, PCI_COMMAND_MEMORY);
          config.write_u16(pci_config::STATUS, PCI_CAPABILITY_LIST_STATUS);
          config.write_u8(pci_config::REVISION_ID, PCI_REVISION_MODERN);
@@ -3945,7 +4883,7 @@ index d73b6f7..818b148 100644
          config.write_u8(pci_config::HEADER_TYPE, PCI_HEADER_TYPE_ENDPOINT);
          config.write_u16(pci_config::SUBSYSTEM_VENDOR_ID, PCI_VENDOR_ID_VIRTIO);
          config.write_u16(
-@@ -920,25 +944,25 @@ impl VirtioPciTransport {
+@@ -920,25 +943,25 @@ impl VirtioPciTransport {
              }
          }
  
@@ -3975,7 +4913,7 @@ index d73b6f7..818b148 100644
          config.write_u32(
              offset + msix_cap::TABLE,
              MSIX_TABLE_OFFSET as u32 | bar_index,
-@@ -2533,6 +2557,35 @@ mod tests {
+@@ -2533,6 +2556,35 @@ mod tests {
          assert_eq!(isr, [VIRTIO_ISR_CONFIG]);
      }
  
@@ -4012,7 +4950,7 @@ index d73b6f7..818b148 100644
      fn msix_keeps_pending_intx_deasserted_until_disabled() {
          let (mut transport, intx_line, _) = msix_transport();
 diff --git a/src/devices/src/virtio/queue.rs b/src/devices/src/virtio/queue.rs
-index 690a456..cd9fb5a 100644
+index 690a456..b6f7b8f 100644
 --- a/src/devices/src/virtio/queue.rs
 +++ b/src/devices/src/virtio/queue.rs
 @@ -30,6 +30,7 @@ pub(crate) const VIRTQ_AVAIL_ELEMENT_SIZE: u64 = 2;
@@ -4061,7 +4999,7 @@ index 690a456..cd9fb5a 100644
              .inspect(|_| self.next_avail += Wrapping(1))
      }
  
-@@ -1129,6 +1154,42 @@ pub(crate) mod tests {
+@@ -1129,6 +1154,56 @@ pub(crate) mod tests {
          q.used_ring = vq.used_start();
      }
  
@@ -4077,8 +5015,14 @@ index 690a456..cd9fb5a 100644
 +            (0x3000, 1, VIRTQ_DESC_F_WRITE, 0),
 +        ];
 +        for (k, (addr, len, flags, next)) in entries.into_iter().enumerate() {
-+            let entry = Descriptor { addr, len, flags, next };
-+            m.write_obj(entry, table.unchecked_add(k as u64 * 16)).unwrap();
++            let entry = Descriptor {
++                addr,
++                len,
++                flags,
++                next,
++            };
++            m.write_obj(entry, table.unchecked_add(k as u64 * 16))
++                .unwrap();
 +        }
 +        let pop = |len, flags| {
 +            vq.dtable[5].set(table.0, len, flags, 0);
@@ -4087,11 +5031,19 @@ index 690a456..cd9fb5a 100644
 +            let mut q = vq.create_queue();
 +            let chain = q.pop(m)?;
 +            assert_eq!(chain.index, 5);
-+            Some(chain.into_iter().map(|d| (d.addr.0, d.len, d.is_write_only())).collect::<Vec<_>>())
++            Some(
++                chain
++                    .into_iter()
++                    .map(|d| (d.addr.0, d.len, d.is_write_only()))
++                    .collect::<Vec<_>>(),
++            )
 +        };
 +
 +        let chain = pop(64, VIRTQ_DESC_F_INDIRECT).unwrap();
-+        assert_eq!(chain, [(0x1000, 16, false), (0x2000, 512, true), (0x3000, 1, true)]);
++        assert_eq!(
++            chain,
++            [(0x1000, 16, false), (0x2000, 512, true), (0x3000, 1, true)]
++        );
 +        // Not a table: no entries, part of one, more than the queue has, or one followed by more.
 +        assert!(pop(0, VIRTQ_DESC_F_INDIRECT).is_none());
 +        assert!(pop(60, VIRTQ_DESC_F_INDIRECT).is_none());
@@ -4134,14 +5086,14 @@ index c410f13..bb3270b 100644
      assert_eq!(AVAIL_FEATURES & (1 << 24), 0);
 diff --git a/src/devices/src/virtio/snd/audio_backends.rs b/src/devices/src/virtio/snd/audio_backends.rs
 new file mode 100644
-index 0000000..cd15ae8
+index 0000000..8527e62
 --- /dev/null
 +++ b/src/devices/src/virtio/snd/audio_backends.rs
 @@ -0,0 +1,46 @@
 +// Manos Pitsidianakis <manos.pitsidianakis@linaro.org>
 +// SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
 +
-+mod coreaudio;
++pub(crate) mod coreaudio;
 +
 +use std::sync::{Arc, RwLock};
 +
@@ -4186,10 +5138,10 @@ index 0000000..cd15ae8
 +}
 diff --git a/src/devices/src/virtio/snd/audio_backends/coreaudio.rs b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
 new file mode 100644
-index 0000000..72701c7
+index 0000000..b93f975
 --- /dev/null
 +++ b/src/devices/src/virtio/snd/audio_backends/coreaudio.rs
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,340 @@
 +// Plays the guest's sound on macOS, through an Audio Queue.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -4232,8 +5184,11 @@ index 0000000..72701c7
 +type Callback = extern "C" fn(*mut c_void, AudioQueueRef, *mut AudioQueueBuffer);
 +
 +const FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
-+const FLAG_SIGNED_INTEGER: u32 = 1 << 2;
-+const FLAG_PACKED: u32 = 1 << 3;
++pub(crate) const FLAG_SIGNED_INTEGER: u32 = 1 << 2;
++pub(crate) const FLAG_PACKED: u32 = 1 << 3;
++
++/// Writes the sound that's played next; the queue's own thread calls it.
++pub(crate) type Fill = Box<dyn Fn(&mut [u8]) + Send + Sync>;
 +
 +#[link(name = "AudioToolbox", kind = "framework")]
 +unsafe extern "C" {
@@ -4261,7 +5216,7 @@ index 0000000..72701c7
 +    fn AudioQueueDispose(queue: AudioQueueRef, immediately: u8) -> i32;
 +}
 +
-+/// What the queue's own thread needs to fill a buffer.
++/// What fills a buffer from a virtio stream.
 +struct Source {
 +    streams: Arc<RwLock<Vec<Stream>>>,
 +    stream_id: usize,
@@ -4295,31 +5250,35 @@ index 0000000..72701c7
 +    }
 +}
 +
-+extern "C" fn refill(source: *mut c_void, queue: AudioQueueRef, buffer: *mut AudioQueueBuffer) {
-+    // SAFETY: the source lives as long as the queue, which owns the buffer.
++extern "C" fn refill(fill: *mut c_void, queue: AudioQueueRef, buffer: *mut AudioQueueBuffer) {
++    // SAFETY: what fills it lives as long as the queue, which owns the buffer.
 +    unsafe {
-+        let source = &*(source as *const Source);
++        let fill = &*(fill as *const Fill);
 +        let (data, capacity) = ((*buffer).data as *mut u8, (*buffer).capacity);
-+        source.fill(std::slice::from_raw_parts_mut(data, capacity as usize));
++        fill(std::slice::from_raw_parts_mut(data, capacity as usize));
 +        (*buffer).size = capacity;
 +        AudioQueueEnqueueBuffer(queue, buffer, 0, null());
 +    }
 +}
 +
 +/// A playing queue. It stops when dropped.
-+struct Playback {
++pub(crate) struct Playback {
 +    queue: AudioQueueRef,
-+    source: *mut Source,
++    fill: *mut Fill,
 +}
 +
-+// SAFETY: Audio Queue functions can be called from any thread, and Source is Send and Sync.
++// SAFETY: Audio Queue functions can be called from any thread, and Fill is Send and Sync.
 +unsafe impl Send for Playback {}
 +
 +impl Playback {
 +    /// Two or three of these are ahead of the speaker.
 +    const BUFFERS_PER_SECOND: u32 = 100;
 +
-+    fn start(streams: Arc<RwLock<Vec<Stream>>>, stream_id: u32) -> std::result::Result<Self, i32> {
++    /// Plays a virtio stream as the guest set it up.
++    fn start_stream(
++        streams: Arc<RwLock<Vec<Stream>>>,
++        stream_id: u32,
++    ) -> std::result::Result<Self, i32> {
 +        let (format, rate, channels) = {
 +            let params = &streams.read().unwrap()[stream_id as usize].params;
 +            (params.format, params.rate, u32::from(params.channels))
@@ -4340,6 +5299,24 @@ index 0000000..72701c7
 +            VIRTIO_SND_PCM_RATE_44100 => 44100,
 +            _ => 48000,
 +        };
++        let source = Source {
++            streams,
++            stream_id: stream_id as usize,
++            silence: if bits == 8 { 0x80 } else { 0 },
++        };
++        let fill = Box::new(move |out: &mut [u8]| source.fill(out));
++        Self::start(rate, channels, bits, bytes, flags, fill)
++    }
++
++    /// Plays what `fill` writes: samples of `bits` bits in `bytes` bytes each.
++    pub(crate) fn start(
++        rate: u32,
++        channels: u32,
++        bits: u32,
++        bytes: u32,
++        flags: u32,
++        fill: Fill,
++    ) -> std::result::Result<Self, i32> {
 +        let frame = bytes * channels;
 +        let description = AudioStreamBasicDescription {
 +            sample_rate: rate.into(),
@@ -4356,18 +5333,14 @@ index 0000000..72701c7
 +        let silence = if bits == 8 { 0x80 } else { 0 };
 +        let mut playback = Self {
 +            queue: null_mut(),
-+            source: Box::into_raw(Box::new(Source {
-+                streams,
-+                stream_id: stream_id as usize,
-+                silence,
-+            })),
++            fill: Box::into_raw(Box::new(fill)),
 +        };
-+        // SAFETY: the pointers are valid for the calls, and the source until the queue is disposed of.
++        // SAFETY: the pointers are valid for the calls, and `fill` until the queue is disposed of.
 +        unsafe {
 +            check(AudioQueueNewOutput(
 +                &description,
 +                refill,
-+                playback.source.cast(),
++                playback.fill.cast(),
 +                null(),
 +                null(),
 +                0,
@@ -4390,12 +5363,12 @@ index 0000000..72701c7
 +
 +impl Drop for Playback {
 +    fn drop(&mut self) {
-+        // SAFETY: once the queue is disposed of immediately, nothing calls refill with the source.
++        // SAFETY: once the queue is disposed of immediately, nothing calls refill with `fill`.
 +        unsafe {
 +            if !self.queue.is_null() {
 +                AudioQueueDispose(self.queue, 1);
 +            }
-+            drop(Box::from_raw(self.source));
++            drop(Box::from_raw(self.fill));
 +        }
 +    }
 +}
@@ -4418,7 +5391,7 @@ index 0000000..72701c7
 +                for (stream_id, play) in changes {
 +                    playing.remove(&stream_id);
 +                    if play {
-+                        match Playback::start(for_thread.clone(), stream_id) {
++                        match Playback::start_stream(for_thread.clone(), stream_id) {
 +                            Ok(playback) => {
 +                                playing.insert(stream_id, playback);
 +                            }
@@ -4670,7 +5643,7 @@ index 0000000..5224fd0
 +}
 diff --git a/src/devices/src/virtio/snd/mod.rs b/src/devices/src/virtio/snd/mod.rs
 new file mode 100644
-index 0000000..b66684b
+index 0000000..23e29d5
 --- /dev/null
 +++ b/src/devices/src/virtio/snd/mod.rs
 @@ -0,0 +1,315 @@
@@ -4679,7 +5652,7 @@ index 0000000..b66684b
 +    sync::{Arc, Mutex},
 +};
 +
-+mod audio_backends;
++pub(crate) mod audio_backends;
 +mod device;
 +pub mod stream;
 +#[allow(dead_code)]
@@ -6813,7 +7786,7 @@ index ae0a6a6..da5c0ca 100644
  vhost-user = ["devices/vhost-user", "dep:krun_display"]
  timesync = ["devices/timesync"]
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 2f9dd87..89a8186 100644
+index 2f9dd87..18d7b04 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -20,9 +20,12 @@ use std::sync::atomic::AtomicI32;
@@ -6968,7 +7941,7 @@ index 2f9dd87..89a8186 100644
              device.attach(&mut ctx)?;
          }
          Ok(())
-@@ -1568,6 +1597,40 @@ impl<'vmm> AttachDevice<'vmm> for RngDevice {
+@@ -1568,6 +1597,95 @@ impl<'vmm> AttachDevice<'vmm> for RngDevice {
      }
  }
  
@@ -7006,10 +7979,65 @@ index 2f9dd87..89a8186 100644
 +    }
 +}
 +
++/// Harbor: an Intel HD Audio card that plays on the Mac, for a guest without a virtio sound driver, as Windows is.
++/// It needs a PCI device manager.
++#[cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))]
++pub struct HdaDevice {
++    _private: (),
++}
++
++#[cfg_attr(
++    feature = "ffi",
++    ffier::export(
++        send,
++        cfg = "all(feature = \"snd\", target_os = \"macos\", target_arch = \"aarch64\")"
++    )
++)]
++#[cfg_attr(
++    not(feature = "ffi"),
++    cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))
++)]
++impl HdaDevice {
++    pub fn new() -> Result<Self, ConfigurationError> {
++        Ok(Self { _private: () })
++    }
++}
++
++#[cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))]
++impl sealed::Device for HdaDevice {}
++
++#[cfg_attr(
++    feature = "ffi",
++    ffier::export(
++        cfg = "all(feature = \"snd\", target_os = \"macos\", target_arch = \"aarch64\")"
++    )
++)]
++#[cfg_attr(
++    not(feature = "ffi"),
++    cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))
++)]
++impl<'vmm> AttachDevice<'vmm> for HdaDevice {
++    #[cfg_attr(feature = "ffi", ffier(skip))]
++    fn attach(
++        self: Box<Self>,
++        ctx: &mut AttachContext<'_, 'vmm>,
++    ) -> Result<(), ConfigurationError> {
++        let memory = ctx.vmm.guest_memory.clone();
++        let Some(pci) = ctx.vmm.pci_device_manager.as_mut() else {
++            return Err(ConfigurationError::Internal(
++                "an HD Audio card needs a PCI device manager".into(),
++            ));
++        };
++        pci.register_hda(ctx.intc.clone(), memory).map_err(|e| {
++            ConfigurationError::Internal(format!("cannot add the HD Audio card: {e}").into())
++        })
++    }
++}
++
  /// A virtio RTC providing UTC, TAI and monotonic clocks on Linux hosts.
  ///
  /// Adding this device disables the legacy RTC. The guest kernel must have a
-@@ -2366,7 +2429,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
+@@ -2366,7 +2484,7 @@ impl<'vmm> AttachDevice<'vmm> for GpuDevice {
      #[cfg_attr(feature = "ffi", ffier(skip))]
      fn requirements(&self) -> DeviceRequirements {
          DeviceRequirements {
@@ -7019,10 +8047,18 @@ index 2f9dd87..89a8186 100644
          }
      }
 diff --git a/src/libkrun/src/api/mod.rs b/src/libkrun/src/api/mod.rs
-index 817273c..aaa831e 100644
+index 817273c..0f32c4e 100644
 --- a/src/libkrun/src/api/mod.rs
 +++ b/src/libkrun/src/api/mod.rs
-@@ -35,9 +35,12 @@ pub use device_builders::InputDevice;
+@@ -29,15 +29,20 @@ pub use device_builders::CachePolicy;
+ pub use device_builders::FsDevice;
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+ pub use device_builders::FsOverlay;
++#[cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))]
++pub use device_builders::HdaDevice;
+ #[cfg(all(unix, feature = "input"))]
+ pub use device_builders::InputDevice;
+ #[cfg(feature = "net")]
  pub use device_builders::NetDevice;
  #[cfg(feature = "net")]
  pub use device_builders::NetFlags;
@@ -7038,7 +8074,7 @@ index 817273c..aaa831e 100644
  ))]
  pub use device_builders::PciDeviceManager;
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-@@ -46,6 +49,8 @@ pub use device_builders::PermissionSemantics;
+@@ -46,6 +51,8 @@ pub use device_builders::PermissionSemantics;
  pub use device_builders::RngDevice;
  #[cfg(target_os = "linux")]
  pub use device_builders::RtcDevice;
@@ -7047,7 +8083,7 @@ index 817273c..aaa831e 100644
  #[cfg(all(feature = "vhost-user", target_os = "linux"))]
  pub use device_builders::VhostUserDevice;
  pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFlags, VsockDevice};
-@@ -97,12 +102,12 @@ ffier::library_definition!("krun", library_tag = 1,
+@@ -97,12 +104,12 @@ ffier::library_definition!("krun", library_tag = 1,
      crate::api::error::VmControlError = 35,
      crate::api::error::LogError = 36,
      crate::api::device_builders::MmioDeviceManager<'_> = 2,
@@ -7062,7 +8098,7 @@ index 817273c..aaa831e 100644
      crate::api::device_builders::DeviceManager
          for crate::api::device_builders::PciDeviceManager,
      #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-@@ -124,6 +129,10 @@ ffier::library_definition!("krun", library_tag = 1,
+@@ -124,6 +131,14 @@ ffier::library_definition!("krun", library_tag = 1,
      crate::api::device_builders::RngDevice = 15,
      #[cfg(target_os = "linux")]
      crate::api::device_builders::RtcDevice = 27,
@@ -7070,6 +8106,10 @@ index 817273c..aaa831e 100644
 +    crate::api::device_builders::SndDevice = 63,
 +    #[cfg(feature = "snd")]
 +    crate::api::device_builders::AttachDevice for crate::api::device_builders::SndDevice,
++    #[cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))]
++    crate::api::device_builders::HdaDevice = 64,
++    #[cfg(all(feature = "snd", target_os = "macos", target_arch = "aarch64"))]
++    crate::api::device_builders::AttachDevice for crate::api::device_builders::HdaDevice,
      #[cfg(target_os = "linux")]
      crate::api::device_builders::AttachDevice for crate::api::device_builders::RtcDevice,
      #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -7554,10 +8594,10 @@ index a17106e..b0308a2 100644
 +pub mod pci;
 diff --git a/src/libkrun/src/vmm/device_manager/hvf/pci.rs b/src/libkrun/src/vmm/device_manager/hvf/pci.rs
 new file mode 100644
-index 0000000..7170d31
+index 0000000..ba32d24
 --- /dev/null
 +++ b/src/libkrun/src/vmm/device_manager/hvf/pci.rs
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,179 @@
 +// Copyright 2026 The libkrun Authors.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -7673,13 +8713,7 @@ index 0000000..7170d31
 +        guest_memory: GuestMemoryMmap,
 +        device: Arc<Mutex<dyn VirtioDevice>>,
 +    ) -> Result<()> {
-+        // Number 0 is left to the host bridge.
-+        let number = self.functions.len() as u8 + 1;
-+        if number > LAST_DEVICE {
-+            return Err(Error::IrqsExhausted);
-+        }
-+        let intid = self.irqs.alloc().map_err(|_| Error::IrqsExhausted)?;
-+        let bar_base = PCI_BAR_START + u64::from(number - 1) * VIRTIO_PCI_BAR0_SIZE;
++        let (number, intid, bar_base) = self.next_function()?;
 +        let transport = VirtioPciTransport::new(
 +            guest_memory,
 +            device,
@@ -7692,7 +8726,41 @@ index 0000000..7170d31
 +            bar_base as u32,
 +        )
 +        .map_err(Error::CreateTransport)?;
-+        let function: Arc<Mutex<dyn PciFunction>> = Arc::new(Mutex::new(transport));
++        self.insert(number, intid, Arc::new(Mutex::new(transport)))
++    }
++
++    /// Harbor: an Intel HD Audio card, which plays on the Mac.
++    #[cfg(feature = "snd")]
++    pub fn register_hda(&mut self, intc: IrqChip, guest_memory: GuestMemoryMmap) -> Result<()> {
++        let (number, intid, bar_base) = self.next_function()?;
++        let line = Arc::new(IntxLine {
++            intc: intc.clone(),
++            intid,
++        });
++        let messages = Arc::new(MsiSender { intc });
++        let hda =
++            devices::hda::Hda::new(guest_memory, intid as u8, line, messages, bar_base as u32);
++        self.insert(number, intid, hda)
++    }
++
++    /// The next function's device number, interrupt, and where its registers are until the guest moves them.
++    fn next_function(&mut self) -> Result<(u8, u32, u64)> {
++        // Number 0 is left to the host bridge.
++        let number = self.functions.len() as u8 + 1;
++        if number > LAST_DEVICE {
++            return Err(Error::IrqsExhausted);
++        }
++        let intid = self.irqs.alloc().map_err(|_| Error::IrqsExhausted)?;
++        let bar_base = PCI_BAR_START + u64::from(number - 1) * VIRTIO_PCI_BAR0_SIZE;
++        Ok((number, intid, bar_base))
++    }
++
++    fn insert(
++        &mut self,
++        number: u8,
++        intid: u32,
++        function: Arc<Mutex<dyn PciFunction>>,
++    ) -> Result<()> {
 +        self.root
 +            .lock()
 +            .expect("Poisoned PCI root lock")
