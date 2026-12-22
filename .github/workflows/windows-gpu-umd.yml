@@ -1,6 +1,6 @@
 # Builds Harbor's Windows GPU user-mode driver (neptune_umd.dll) from the Mesa neptune fork.
 # The Mac can't build it; this compiles it on a Windows runner with MSVC + the Windows SDK.
-# First milestone: compile the Triton UMD for x64 (source/dep issues transfer to ARM64), then do ARM64.
+# ARM64 is what Harbor's Windows runs; x64 is for the x64 programs it emulates.
 name: windows-gpu-umd
 
 on:
@@ -16,7 +16,13 @@ env:
 
 jobs:
   neptune-umd:
-    runs-on: windows-2022  # VS2022 + Windows SDK; MSVC build (not the WDK MSBuild path)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-2022 }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}  # both carry Visual Studio, the Windows SDK and the WDK's headers
     steps:
       - name: Clone Mesa (neptune)
         shell: pwsh
@@ -31,18 +37,14 @@ jobs:
       # Configure + compile in one cmd step so the vcvars environment carries over.
       # Only the Neptune driver is enabled; the rest of Mesa is turned off so this
       # is a small build with no extra deps (flex/bison/llvm/platforms not needed).
-      - name: Build neptune_umd.dll (x64)
+      - name: Build neptune_umd.dll (${{ matrix.arch }})
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
-          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" x64
-          rem Mesa's Windows build wants clang-cl (plain MSVC cl can't enable C11 atomics); it uses the MSVC headers/libs from vcvars.
-          set "PATH=C:\Program Files\LLVM\bin;%PATH%"
-          set "CC=clang-cl"
-          set "CXX=clang-cl"
-          clang-cl --version || exit /b 1
+          call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }}
           cd mesa
-          meson setup build ^
+          rem Visual Studio has <stdatomic.h> in C only with this option.
+          meson setup build -Dbuildtype=release -Dc_args=/experimental:c11atomics ^
             -Dneptune=true -Dnpt_wine=false -Dnpt_umd=ddi -Dnpt_umd_version=%UMD_VERSION% ^
             -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= ^
             -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false ^
@@ -61,6 +63,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: neptune-umd-x64
+          name: neptune-umd-${{ matrix.arch }}
           path: out
           if-no-files-found: warn
