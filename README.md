@@ -1,47 +1,54 @@
+<p align="center"><img src="docs/assets/icon.png" width="96" alt=""></p>
+
 # Harbor
 
-A native macOS Docker app, in the style of OrbStack. One lightweight Linux VM ([libkrun](https://github.com/containers/libkrun)
-on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubernetes (k3s). Written in Swift and SwiftUI.
+Docker, Kubernetes, Linux and Windows on your Mac, in one native app. One small Linux VM runs the real Docker Engine
+and, when you turn it on, Kubernetes. Linux machines, Linux desktops and Windows 11 each open in a window.
 
-**[Homepage](https://harbor.abeldzan.dev/)** · **[Docs](https://harbor.abeldzan.dev/guide/)** · `brew install --cask abeldzan/tap/harbor`
+**[Website](https://harbor.abeldzan.dev/)** · **[Guide](https://harbor.abeldzan.dev/guide/)** · **[Releases](https://github.com/abeldzan/harbor/releases)**
 
-- **docker / docker compose**: the real dockerd, served on `~/.harbor/run/docker.sock`. Builds use its BuildKit.
-- **Domains**: `name.harbor.local`, and `service.project.harbor.local` for compose. Each container has its own IP,
-  reachable from the Mac; unpublished ports work too. Inside containers, compose service names and
-  `host.docker.internal` (the Mac) resolve.
-- **x86 images**: `linux/amd64` and `linux/386` images run and build next to arm64 ones, translated by FEX.
-- **Ports**: published ports (TCP and UDP) answer on localhost, like Docker Desktop. So do Kubernetes LoadBalancer services.
-- **Bind mounts**: `/Users`, `/Volumes` and `/private` are shared into the VM at the same paths (virtiofs). Edits,
-  new files and deletions on the Mac reach file watchers in containers (inotify), so hot reload works.
-- **docker CLI**: the app carries docker, compose and buildx; Settings → General links them in when no Docker is
-  installed. The VM uses the Mac's proxy (a PAC file's too) and the certificate authorities it trusts, and keeps its
-  clock after sleep. Containers and builds get the proxy too, unless they set their own.
-- **From Docker Desktop**: Settings → General copies its images and volumes while it runs.
-- **Kubernetes**: Settings → Kubernetes runs k3s on the same Docker (images you build are usable by pods right away).
-  Pod, service and cluster DNS IPs are reachable from the Mac, and `harbor` becomes the kubectl context. Services are
-  `name.namespace.svc.harbor.local` (a headless one's name answers with its pods, each also `pod.name.namespace…`).
-- **Linux machines**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user (sudo, no password),
-  your Mac's files at /Users, and `name.harbor.local`. A shell from the app's Terminal tab or `hb shell name`.
-  No systemd: they're containers.
-- **Linux desktops**: a machine can have a screen instead: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy
-  (Hyprland), drawn by the Mac's GPU, in the app or in a window of its own (full screen too). Each is a VM of its own
-  with sound, a network, a shared clipboard and the Mac's files at /Users; its screen follows the window's size. It
-  goes on when the window closes. Each comes for ARM or for Intel (x86-64), but CachyOS only for Intel: choose ARM
-  unless a program needs Intel, as FEX translates everything an Intel one runs, which is slower. Debuggers (ptrace) and
-  AppArmor don't work in those.
-- **Windows**: Windows 11 Pro for ARM, as a desktop too. Harbor downloads it from Microsoft (4.5 GB) and installs it by
-  itself; it needs a license of your own. Its screen follows the window's size, and Shut Down presses its power button.
-  Programs made for Intel run through Windows' own translator. Windows *for* Intel can't run: FEX translates Linux
-  programs, not a whole system. No sound, 3D, shared clipboard or shared files yet.
-- **hb command**: `hb MACHINE` opens a shell in a Linux machine (`hb MACHINE CMD` runs one command), `hb shell NAME`
-  in a container or pod too; `hb ls`, `hb run`, `hb logs`,
-  `hb open`, `hb new`, `hb start|stop|restart|rm` do the rest, and `hb mcp` serves all that to AI agents (MCP). `hb` alone explains each. Settings → General installs it.
-- **Memory**: the VM takes memory only as containers use it and gives back what they free within seconds.
-  The memory setting is a ceiling, not a reservation.
-- **App**: containers grouped by compose project, with Info / Stats / Logs / Terminal tabs, plus images, volumes,
-  networks, pods and services.
+![Harbor's window: a compose project's containers, with one container's CPU and memory](docs/assets/media/up.webp)
 
-## Setup
+## Install
+
+```sh
+brew install --cask abeldzan/tap/harbor
+```
+
+Harbor needs a Mac with Apple silicon and macOS 26. Open it from Applications, then press **Use Harbor** in
+**Settings → General** so `docker` talks to it. [The guide](https://harbor.abeldzan.dev/guide/) takes it from there.
+
+The app is ad-hoc signed and not notarized, so install it with Homebrew. macOS blocks a dmg you download by hand until
+you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
+
+## What it does
+
+- **[Docker](https://harbor.abeldzan.dev/guide/containers/)**: the real Docker Engine, so `docker`, `docker compose` and your scripts work
+  unchanged. The app shows containers by compose project, with their info, stats, logs, a terminal and files.
+- **[Names and HTTPS](https://harbor.abeldzan.dev/guide/names/)**: every container answers at `name.harbor.local`, and a compose service at
+  `service.project.harbor.local`, without publishing a port.
+- **[Files and ports](https://harbor.abeldzan.dev/guide/files-and-ports/)**: bind mounts from `/Users`, `/Volumes` and `/private` work at the same
+  paths, file watchers see your edits, and published ports answer on localhost.
+- **[x86 images](https://harbor.abeldzan.dev/guide/intel/)**: `linux/amd64` and `linux/386` images run and build beside arm64 ones.
+- **[Kubernetes](https://harbor.abeldzan.dev/guide/kubernetes/)**: k3s on the same Docker, so pods use the images you build right away. Pods and
+  services are reachable from the Mac.
+- **[Linux machines](https://harbor.abeldzan.dev/guide/machines/)**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user and
+  your Mac's files. They are containers, so they have no systemd.
+- **[Linux desktops](https://harbor.abeldzan.dev/guide/desktops/)**: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy (Hyprland), each a VM of
+  its own, drawn by the Mac's GPU, for ARM or x86.
+- **[Windows 11](https://harbor.abeldzan.dev/guide/desktops/)**: Windows 11 Pro for ARM. Harbor downloads it from Microsoft and installs it by
+  itself. It needs a licence of your own, and has no sound, 3D, shared clipboard or shared files yet.
+- **[AI agents](https://harbor.abeldzan.dev/guide/agents/)**: `hb mcp` lets Claude Code, Cursor, Codex and other agents manage machines and
+  containers, and click, type and read the screen of a desktop. [Every tool](https://harbor.abeldzan.dev/guide/mcp/) is listed in the guide.
+- **[The `hb` command](https://harbor.abeldzan.dev/guide/hb/)**: a shell in a machine, container or pod, and the everyday commands around it.
+- **[Memory](https://harbor.abeldzan.dev/guide/memory-and-disk/)**: the VM takes memory only as containers use it and gives it back within
+  seconds. The memory setting is a ceiling, not a reservation.
+- **[Coming from Docker Desktop](https://harbor.abeldzan.dev/guide/docker-desktop/)**: Harbor copies your images and volumes across and removes
+  nothing.
+
+## Build from source
+
+You need Xcode, Rust, [just](https://github.com/casey/just) and a running `docker` (Harbor or another).
 
 ```sh
 just libkrun                # libkrun with Harbor's patches, into build/lib (needs Rust and Xcode)
@@ -63,14 +70,19 @@ image and keeps everything it writes (images, containers, volumes, k3s) on a spa
 Headless alternative to the app: `swift run harbord` (run one or the other, not both). `harbord stop` powers the VM
 off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` runs a command in the VM.
 
-## Layout
+`just dmg` packages the app as `dist/Harbor.dmg`.
+
+## How it's built
+
+Harbor is written in Swift and SwiftUI. The VM runs on [libkrun](https://github.com/containers/libkrun) and
+Hypervisor.framework, and x86 programs are translated by [FEX](https://github.com/FEX-Emu/FEX).
 
 - `Sources/harbor-vm`: the VM launcher (libkrun, plus a vmnet network for the VM and its containers).
 - `Sources/harbor-desktop`: runs one Linux desktop (a libkrun of its own, with a GPU, sound and input) and draws its
   screen into surfaces the app shows (`Sources/HarborScreen` is the protocol between them). `Desktops.swift` and
   `DesktopSetup.swift` in HarborCore download, install and start them; each is a folder in `~/.harbor/desktops`.
   `vm/desktop` holds the changes to libkrun and virglrenderer, `vm/kernel/desktop.config` the kernel's.
-  An Intel one runs the same arm64 kernel: `vm/desktop/x86-init.c` registers FEX before its own init starts.
+  An x86 one runs the same arm64 kernel: `vm/desktop/x86-init.c` registers FEX before its own init starts.
 - `WindowsSetup.swift` in HarborCore makes the disk that installs Windows; `vm/windows` is what runs inside it, and
   `Sources/harbor-wim` takes Windows out of Microsoft's image. Windows needs a machine like a PC: libkrun starts UEFI
   firmware (EDK2) instead of a kernel, with ACPI tables and the devices on PCI (in `vm/desktop/libkrun.patch`).
@@ -88,7 +100,7 @@ off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` run
 - `Sources/Harbor`: the SwiftUI app.
 - `docs`: the homepage and docs (Jekyll, served by GitHub Pages).
 
-## Networking
+### Networking
 
 The VM sits on its own vmnet network (10.87.0.0/16): the Mac is 10.87.0.1, the VM 10.87.0.2, Docker networks
 10.87.1.0/24 and 10.87.128.0/17, pods 10.87.64.0/18, services 10.87.16.0/20. The VM answers ARP for all of them, so
@@ -101,6 +113,7 @@ the guest, which connects to the target. The protocol frames data both ways and 
 around two libkrun vsock quirks: it drops connections the Mac half-closes, and spins a CPU core on ones the guest
 closes first.
 
-## Not yet
+## Licence
 
-systemd in Linux machines.
+Harbor is under the [Apache License 2.0](LICENSE). The app also carries other projects' work, the Linux kernel
+(GPL-2.0) among them; their licences are in the app's `Contents/Resources/licenses` folder.
