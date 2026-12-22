@@ -1,4 +1,5 @@
-# Builds Harbor's Windows GPU user-mode driver (neptune_umd.dll) from the Mesa neptune fork.
+# Builds the user-mode half of Harbor's Windows GPU driver from the Mesa neptune fork, Direct3D (neptune_umd.dll) and
+# Vulkan (vulkan_virtio.dll), and puts it with the kernel half (vm/windows-gpu) into a test-signed package.
 # Compiled with Visual Studio on a Windows runner, which has the WDK headers it needs.
 # ARM64 is what Harbor's Windows runs; x64 is for the x64 programs it emulates.
 name: windows-gpu-umd
@@ -8,6 +9,7 @@ on:
   push:
     paths:
       - .github/workflows/windows-gpu-umd.yml
+      - vm/windows-gpu/**
 
 env:
   MESA_REF: 68b837cda82b83e4778f60dc40b471b0545ea9c3  # utmapp/mesa neptune
@@ -35,18 +37,18 @@ jobs:
         run: python -m pip install --upgrade meson ninja mako pyyaml
 
       # Configure + compile in one cmd step so the vcvars environment carries over.
-      # Only the Neptune driver is enabled; the rest of Mesa is turned off so this
+      # Only Neptune and Venus are enabled; the rest of Mesa is turned off so this
       # is a small build with no extra deps (flex/bison/llvm/platforms not needed).
-      - name: Build neptune_umd.dll (${{ matrix.arch }})
+      - name: Build the user-mode drivers (${{ matrix.arch }})
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
           call "%VSPATH%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }}
           cd mesa
-          rem Visual Studio has <stdatomic.h> in C only with this option.
-          meson setup build -Dbuildtype=release -Dc_args=/experimental:c11atomics ^
+          rem Visual Studio has <stdatomic.h> in C only with c11atomics. b_vscrt: a new Windows doesn't have the C++ runtime's DLL.
+          meson setup build -Dbuildtype=release -Db_vscrt=mt -Dc_args=/experimental:c11atomics ^
             -Dneptune=true -Dnpt_wine=false -Dnpt_umd=ddi -Dnpt_umd_version=%UMD_VERSION% ^
-            -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= ^
+            -Dgallium-drivers= -Dvulkan-drivers=virtio -Dplatforms=windows ^
             -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false ^
             -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled ^
             -Dbuild-tests=false || exit /b 1
@@ -57,7 +59,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          Get-ChildItem -Path mesa -Recurse -Include neptune_umd.dll,meson-log.txt -ErrorAction SilentlyContinue |
+          Get-ChildItem -Path mesa -Recurse -Include neptune_umd.dll,vulkan_virtio.dll,meson-log.txt -ErrorAction SilentlyContinue |
             ForEach-Object { Write-Host $_.FullName; Copy-Item $_.FullName out/ -Force }
 
       - uses: actions/upload-artifact@v4
@@ -66,3 +68,50 @@ jobs:
           name: neptune-umd-${{ matrix.arch }}
           path: out
           if-no-files-found: warn
+
+  package:
+    needs: neptune-umd
+    runs-on: windows-2022  # as windows-gpu.yml: the ARM64 image's WDK can't build kernel drivers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: neptune-umd-arm64
+          path: umd
+
+      - name: Build the driver package (ARM64, Win11)
+        shell: pwsh
+        env:
+          ApiValidator_Enable: "false"  # as windows-gpu.yml
+          SkipPackageVerification: "true"
+        run: |
+          '{"file_format_version": "1.0.1", "ICD": {"library_path": ".\\vulkan_virtio.dll", "library_arch": "64", "api_version": "1.4.340"}}' | Set-Content umd/virtio_icd.json
+          $env:VIOGPU_UMD_DIR = "$PWD\umd"
+          cmd /c "vm\windows-gpu\build.bat viogpu3d ARM64 Win11 Release"
+          if ($LASTEXITCODE) { exit 1 }
+
+      # For test mode only. The key is made here and goes with this machine.
+      - name: Test-sign it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Get-ChildItem vm/windows-gpu -Recurse -Filter viogpu3d.inf | Where-Object FullName -Match '\\Install\\' | Select-Object -First 1).DirectoryName
+          $bin = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Harbor test driver' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(1)
+          function Sign($f) { & "$bin\x64\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint $f; if ($LASTEXITCODE) { exit 1 } }
+          Remove-Item "$dir\*.cat" -ErrorAction SilentlyContinue
+          Sign "$dir\viogpu3d.sys"
+          # After the driver: the catalog has its hash.
+          & "$bin\x86\Inf2Cat.exe" /driver:$dir /os:10_NI_ARM64,10_GE_ARM64 /uselocaltime; if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem "$dir\*.cat" | ForEach-Object { Sign $_.FullName }
+          Export-Certificate -Cert $cert -FilePath "$dir\harbor-test.cer" | Out-Null
+          Get-ChildItem $dir | Format-Table Name, Length
+          Move-Item $dir package
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viogpu3d-package-arm64
+          path: |
+            package
+            vm/windows-gpu/*.log
