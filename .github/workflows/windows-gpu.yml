@@ -32,6 +32,13 @@ jobs:
       # before the Mesa user-mode half is built.
       - name: Build viogpu3d.sys (ARM64, Win11, Release)
         shell: cmd
+        # The WDK's InfVerif/ApiValidator are x86 tools that fail to load on the
+        # runner (as build.bat already skips them on ARM64 hosts). They're compliance
+        # checks, not needed to produce the .sys. MSBuild reads these as properties.
+        # shortcut: no INF/universal-driver validation in CI; re-enable before shipping.
+        env:
+          ApiValidator_Enable: "false"
+          SkipPackageVerification: "true"
         run: call build.bat viogpu3d ARM64 Win11 Release
 
       - name: Collect outputs
