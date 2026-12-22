@@ -14,7 +14,8 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var net: Int
     /// The Mac's /Users and /Volumes, at the same paths. Only in Linux desktops made before `shares`.
     public let sharesFiles: Bool
-    /// The Mac's folders it was given in Settings, which Linux has in /media/<user>/<tag> (`Desktops.shareTags`).
+    /// The Mac's folders it was given in Settings, which Linux has in /media/<user>/<tag> (`Desktops.shareTags`) and
+    /// Windows as drives.
     public var shares: [String]? = nil
     /// Its programs are x86-64 and run through FEX, on the same arm64 kernel. Missing in those made before there was a choice.
     public var x86: Bool? = nil
@@ -147,13 +148,14 @@ public enum Desktops {
         return Set([4, 6, 8, 12, 16, 24, 32, 64].filter { $0 <= most } + [defaultMemoryGiB]).sorted()
     }
 
-    /// Each folder it shares, with the tag Linux mounts it by: the folder's name, unique, in the 36 bytes a tag can have,
-    /// and without the colon that ends it in harbor-desktop's --share.
+    /// Each folder it shares, with the tag Linux mounts it by and Windows names its drive: the folder's name, unique, in
+    /// the 36 bytes a tag can have, and without the colon that ends it in harbor-desktop's --share or a quote, which
+    /// would end it in Windows' command.
     public static func shareTags(_ d: Desktop) -> [(tag: String, path: String)] {
         var used: Set<String> = ["harbor", "Users", "Volumes"], tags: [(tag: String, path: String)] = []
         for path in d.shares ?? [] {
             var base = ""
-            for c in URL(fileURLWithPath: path).lastPathComponent.precomposedStringWithCanonicalMapping where c != ":" && !c.isNewline {  // Linux composes accents
+            for c in URL(fileURLWithPath: path).lastPathComponent.precomposedStringWithCanonicalMapping where c != ":" && c != "\"" && !c.isNewline {  // Linux composes accents
                 guard base.utf8.count + String(c).utf8.count <= 32 else { break }
                 base.append(c)
             }
@@ -361,6 +363,8 @@ public enum Desktops {
             try VM.copyIfChanged(WindowsSetup.files().appendingPathComponent("firmware.fd"), to: firmware)
             args += ["--firmware", firmware.path, "--firmware-vars", file(d, "firmware-vars.fd").path, image == nil ? "--disk" : "--install-disk", file(d, "disk.img").path]
             if image != nil { args += ["--disk", file(d, "installer.img").path] }
+            // Windows can't ask which folders it's given: vm/windows/shares.ps1 reads their tags from Harbor's own share.
+            else { args += ["--share", "harbor:\(file(d, "setup").path)"] + (try shareArguments(d, list: file(d, "setup/shares.txt"))) }
         } else {
             args += try linuxArguments(d, installing: image)
             // host.harbor.local's ports (DesktopSetup.macNames); without it, only what listens on every address answers.
@@ -389,8 +393,14 @@ public enum Desktops {
         args += boot.installer.flatMap { ["--readonly-disk", $0.path] }
         if let scratch = boot.scratch { args += ["--disk", scratch.path] }
         if d.sharesFiles { args += ["--share", "Users:/Users", "--share", "Volumes:/Volumes"] }
-        for (tag, path) in shareTags(d) where FileManager.default.fileExists(atPath: path) { args += ["--share", "\(tag):\(path)"] }
-        return args
+        return try args + shareArguments(d)
+    }
+
+    /// harbor-desktop's arguments for the folders it shares that are still there, whose tags are also written to `list`.
+    static func shareArguments(_ d: Desktop, list: URL? = nil) throws -> [String] {
+        let shares = shareTags(d).filter { FileManager.default.fileExists(atPath: $0.path) }
+        try list.map { try shares.map { $0.tag + "\n" }.joined().write(to: $0, atomically: true, encoding: .utf8) }
+        return shares.flatMap { ["--share", "\($0.tag):\($0.path)"] }
     }
 
     /// Its main screen's pixels to a point.

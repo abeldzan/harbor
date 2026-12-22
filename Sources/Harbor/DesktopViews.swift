@@ -210,28 +210,26 @@ struct DesktopSettings: View {
             } footer: {
                 if state != .stopped { restartNote }
             }
-            if !d.isWindows {
-                Section {
-                    ForEach(Desktops.shareTags(d), id: \.path) { share in
-                        HStack {
-                            Image(systemName: "folder").foregroundStyle(.secondary)
-                            VStack(alignment: .leading) {
-                                Text(share.path).lineLimit(1).truncationMode(.middle)
-                                Text("/media/\(d.user)/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            }
-                            Spacer()
-                            Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }
-                                .buttonStyle(.borderless)
-                                .help("Stop sharing \(share.path)")
-                                .accessibilityLabel("Stop sharing \(share.path)")
+            Section {
+                ForEach(Desktops.shareTags(d), id: \.path) { share in
+                    HStack {
+                        Image(systemName: "folder").foregroundStyle(.secondary)
+                        VStack(alignment: .leading) {
+                            Text(share.path).lineLimit(1).truncationMode(.middle)
+                            Text(d.isWindows ? "A drive named \(share.tag)" : "/media/\(d.user)/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
+                        Spacer()
+                        Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless)
+                            .help("Stop sharing \(share.path)")
+                            .accessibilityLabel("Stop sharing \(share.path)")
                     }
-                    Button("Share a Folder…") { addFolders() }
-                } header: {
-                    Text("Shared Folders")
-                } footer: {
-                    Text("Only the folders here are shared. Files in Linux shows each as a drive.")
                 }
+                Button("Share a Folder…") { addFolders() }
+            } header: {
+                Text("Shared Folders")
+            } footer: {
+                Text("Only the folders here are shared. \(d.isWindows ? "File Explorer" : "Files in Linux") shows each as a drive.")
             }
             Section {
                 LabeledContent("Status", value: status)

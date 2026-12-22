@@ -613,7 +613,7 @@ func fileBrowserUploads() async throws {
 
 @Test func sharedFoldersGetNamesOfTheirOwn() {
     var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
-    d.shares = ["/Users/ada/Code", "/Volumes/Code", "/Users/ada/harbor", "/Users/ada/a:b", "/Users/ada/" + String(repeating: "é", count: 20), "/"]
+    d.shares = ["/Users/ada/Code", "/Volumes/Code", "/Users/ada/harbor", "/Users/ada/a:\"b", "/Users/ada/" + String(repeating: "é", count: 20), "/"]
     #expect(Desktops.shareTags(d).map(\.tag) == ["Code", "Code 2", "harbor 2", "ab", String(repeating: "é", count: 16), "Mac"])
     #expect(Desktops.shareTags(d).map(\.path) == d.shares)
     #expect(DesktopSetup.mounts(d).contains("/media/ada/$tag") && !DesktopSetup.mounts(d).contains("/Users virtiofs"))
@@ -911,4 +911,16 @@ func fileBrowserUploads() async throws {
     #expect(Desktops.list().contains { $0.name == new && $0.memoryMiB == 1024 } && !Desktops.list().contains { $0.name == old })
     try FileManager.default.createDirectory(at: Desktops.dir(old), withIntermediateDirectories: true)
     await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
+}
+
+@Test func desktopsListTheFoldersTheyShare() throws {
+    // Windows reads the tags from the list; a folder that's gone is in neither.
+    let here = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: here.appendingPathComponent("My Code"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: here) }
+    var d = Desktop(name: "box", system: "windows", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
+    d.shares = [here.path + "/My Code", here.path + "/gone"]
+    let list = here.appendingPathComponent("shares.txt")
+    #expect(try Desktops.shareArguments(d, list: list) == ["--share", "My Code:\(here.path)/My Code"])
+    #expect(try String(contentsOf: list, encoding: .utf8) == "My Code\n")
 }

@@ -38,7 +38,7 @@ Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** 
 - It opens inside Harbor. **Open in Window** gives it a window of its own, which can go full screen.
 - The Linux screen follows the size of the window.
 - Copy on one side and paste on the other.
-- Your Mac's files are at `/Users`, unless you turn off **Share the Mac's files** when you make it.
+- It sees none of your Mac's files until you share a folder: **Settings**, then **Share a Folder…**. It takes the change when it restarts. Linux has each folder in `/media/<user>`, and Windows as a drive.
 - In Linux, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
 - The command button sends every shortcut to Linux, even the ones macOS would take.
 - **Control** decides whether your mouse and keyboard reach it. Turn it off to watch: moving or scrolling over the screen then does nothing there. An AI agent acting on it turns it off, so you don't get in its way; turn it on to take over.

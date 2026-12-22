@@ -37,7 +37,7 @@ you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
 - **[Linux desktops](https://harbor.abeldzan.dev/guide/desktops/)**: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy (Hyprland), each a VM of
   its own, drawn by the Mac's GPU, for ARM or x86.
 - **[Windows 11](https://harbor.abeldzan.dev/guide/desktops/)**: Windows 11 Pro for ARM. Harbor downloads it from Microsoft and installs it by
-  itself. It needs a licence of your own, and has no sound, 3D, shared clipboard or shared files yet.
+  itself. It needs a licence of your own, and has sound, a shared clipboard and shared folders, but no 3D yet.
 - **[AI agents](https://harbor.abeldzan.dev/guide/agents/)**: `hb mcp` lets Claude Code, Cursor, Codex and other agents manage machines and
   containers, and click, type and read the screen of a desktop. [Every tool](https://harbor.abeldzan.dev/guide/mcp/) is listed in the guide.
 - **[The `hb` command](https://harbor.abeldzan.dev/guide/hb/)**: a shell in a machine, container or pod, and the everyday commands around it.

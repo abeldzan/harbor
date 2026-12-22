@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds build/vm/windows: what the app needs to install and run Windows (WindowsSetup.swift), besides Windows itself,
 # which each user's app downloads from Microsoft. UEFI firmware (EDK2, as Ubuntu builds it), the virtio drivers for
-# Windows on ARM that Red Hat builds and Microsoft signs, and Harbor's own files (vm/windows).
+# Windows on ARM that Red Hat builds and Microsoft signs, WinFsp, and Harbor's own files (vm/windows).
 set -eu
 cd "$(dirname "$0")/.."
 OUT=build/vm/windows CACHE=build/windows-downloads
@@ -14,6 +14,11 @@ get https://launchpad.net/ubuntu/+archive/primary/+files/qemu-efi-aarch64_2025.1
     fff3b064b429b0c5f84d896dda60ec96e5747b206b4012b8f870cf994789e792 firmware.deb
 get https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso \
     303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d virtio-win.iso
+# What virtiofs.exe, from the drivers, shows the Mac's folders as drives through.
+get https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi \
+    36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19 winfsp.msi
+get https://raw.githubusercontent.com/winfsp/winfsp/v2.2/License.txt \
+    68ae2fa9d8e6110ebdc9a236beecf118e279f8a26530daf09c9e682c231f7879 winfsp-license.txt
 
 [ ! -d "$OUT.part" ] || chmod -R u+w "$OUT.part"  # the disc's files are read-only
 rm -rf "$OUT.part"
@@ -32,7 +37,8 @@ for d in Balloon NetKVM viofs viogpudo vioinput viorng vioserial viostor; do
     cp -R "$TMP/$d/w11/ARM64" "$OUT.part/drivers/$d"
 done
 tar -xOf "$CACHE/virtio-win.iso" virtio-win_license.txt > "$OUT.part/licenses/virtio-win"
-cp vm/windows/* "$OUT.part/guest/"
+cp vm/windows/* "$CACHE/winfsp.msi" "$OUT.part/guest/"
+cp "$CACHE/winfsp-license.txt" "$OUT.part/licenses/winfsp"
 (cd "$OUT.part/guest" && perl -pi -e 's/\r?\n/\r\n/' *.cmd *.ini *.ps1 *.txt)  # Windows' line ends
 chmod -R u+w "$OUT.part"
 rm -rf "$OUT"
