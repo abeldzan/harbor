@@ -4,7 +4,7 @@ public enum Harbor {
     public static let name = "harbor"
     /// Every container gets `<name>.harbor.local`; compose services also get `<service>.<project>.harbor.local`.
     public static let domain = "harbor.local"
-    public static let version = "0.1.1"
+    public static let version = "0.1.3"
 
     /// The app's Resources folder. Bundle.main has none for hb, which runs as /usr/local/bin/hb, a link into the app.
     static var resources: URL {
