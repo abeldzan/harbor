@@ -3,7 +3,7 @@
 A native macOS Docker app, in the style of OrbStack. One lightweight Linux VM ([libkrun](https://github.com/containers/libkrun)
 on Hypervisor.framework) runs the real Docker Engine and, when turned on, Kubernetes (k3s). Written in Swift and SwiftUI.
 
-**[Homepage](https://abeldzan.github.io/harbor/)** · **[Docs](https://abeldzan.github.io/harbor/guide/)** · `brew install --cask abeldzan/tap/harbor`
+**[Homepage](https://harbor.abeldzan.dev/)** · **[Docs](https://harbor.abeldzan.dev/guide/)** · `brew install --cask abeldzan/tap/harbor`
 
 - **docker / docker compose**: the real dockerd, served on `~/.harbor/run/docker.sock`. Builds use its BuildKit.
 - **Domains**: `name.harbor.local`, and `service.project.harbor.local` for compose. Each container has its own IP,
