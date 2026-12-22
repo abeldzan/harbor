@@ -1,5 +1,5 @@
 # Builds Harbor's Windows GPU user-mode driver (neptune_umd.dll) from the Mesa neptune fork.
-# The Mac can't build it; this compiles it on a Windows runner with MSVC + the Windows SDK.
+# Compiled with Visual Studio on a Windows runner, which has the WDK headers it needs.
 # ARM64 is what Harbor's Windows runs; x64 is for the x64 programs it emulates.
 name: windows-gpu-umd
 
@@ -11,8 +11,8 @@ on:
 
 env:
   MESA_REF: 68b837cda82b83e4778f60dc40b471b0545ea9c3  # utmapp/mesa neptune
-  # Must equal the kernel driver's INF DriverVer when the package is assembled; placeholder for the compile.
-  UMD_VERSION: 1.6.101.58000
+  # Windows requires the kernel driver's DriverVer here: STAMPINF_VERSION in vm/windows-gpu/build/Driver.RHEL.props.
+  UMD_VERSION: 100.6.101.58000
 
 jobs:
   neptune-umd:
