@@ -429,7 +429,10 @@ static KrunDisplayContext context(void *i, KrunError *err) {
 static void add_gpu(void *devices, bool pci, bool direct3d) {
     krun_gpu_set_host_screen((struct host_screen){present_memory, release_memory, set_cursor});
     KrunError err = NULL;
-    if (direct3d) setenv("NPT_BACKEND", "dxmt", 1);  // what virglrenderer draws it with
+    if (direct3d) {
+        setenv("NPT_BACKEND", "dxmt", 1);  // what virglrenderer draws it with
+        setenv("DXMT_LOG_PATH", "none", 0);  // vm.log has it; otherwise also a file in the current folder
+    }
     KrunGpuDevice card = krun_gpu_device_new(direct3d ? KRUN_GPU_CAPSET_NEPTUNE : KRUN_GPU_CAPSET_VENUS, &err);
     check("gpu", err);
     // Only the 3D driver uses shared memory, which makes all of Windows' memory be mapped in 4 KiB pages.
