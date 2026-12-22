@@ -194,7 +194,7 @@ public enum Desktops {
             for p in [dir(name), file(d, "setup")] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: p.path) }
             // Before anything slow: it takes the network's number.
             try save(d)
-            try writeSSH(d)
+            try makeKey(d)
             progress("Making the disk")
             try await Task.detached { try prepareDisk(d, image: image, gib: max(diskGiB, system.minimumDiskGiB), password: password) }.value
         } catch {
@@ -358,6 +358,7 @@ public enum Desktops {
 
     private static func launchOnce(_ d: Desktop, installing image: URL?) async throws {
         let bin = try installPrograms()
+        try writeSSH(d)
         for socket in ["screen.sock", "ssh.sock"] { try? FileManager.default.removeItem(at: file(d, socket)) }
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
         var args = ["--name", d.name, "--dir", dir(d.name).path, "--cpus", "\(d.cpus)", "--memory", "\(d.memoryMiB)",
@@ -450,12 +451,12 @@ public enum Desktops {
             try fm.copyItem(at: from, to: part)
             if name == "harbor-desktop", !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", part.path]).contains("com.apple.security.hypervisor") {
                 // A development build: app bundling signs it.
-                let entitlements = try find("harbor-vm.entitlements", [Bundle.main.resourceURL, source.appendingPathComponent("../../Resources").standardized].compactMap { $0 }, "the source tree")
+                let entitlements = try find("harbor-vm.entitlements", [Harbor.resources, source.appendingPathComponent("../../Resources").standardized], "the source tree")
                 Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.desktop", "--entitlements", entitlements.path, part.path])
             }
             guard Darwin.rename(part.path, to.path) == 0 else { throw VM.Failure("Could not write \(to.path)") }
         }
-        let resources = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0 }
+        let resources = [Harbor.resources.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized]
         try VM.copyIfChanged(find("kernel-desktop", resources, "just desktop"), to: root.appendingPathComponent("kernel"))
         try VM.copyIfChanged(find("initrd-x86", resources, "just desktop"), to: root.appendingPathComponent("initrd-x86"))
         return bin
@@ -464,21 +465,25 @@ public enum Desktops {
     /// A file of the app's that desktops run (scripts/bundle.sh), built by `just rootfs` and `just desktop`.
     static func shared(_ name: String) -> URL? {
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        return [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].compactMap { $0?.appendingPathComponent(name) }
+        return [Harbor.resources.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized].map { $0.appendingPathComponent(name) }
             .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     // MARK: Inside it
 
-    /// A key for this machine alone, and `ssh`, the command that uses it: root's shell over the VM's own socket, so it
-    /// works whatever its network does. harbor-desktop runs it too.
-    static func writeSSH(_ d: Desktop) throws {
+    /// A key for this machine alone.
+    static func makeKey(_ d: Desktop) throws {
         let key = file(d, "key")
         let out = Daemon.shell("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "harbor", "-f", key.path])
         guard FileManager.default.fileExists(atPath: key.path) else { throw VM.Failure("Could not make a key: \(out)") }
+    }
+
+    /// `ssh`, the command that uses its key: root's shell over the VM's own socket, so it works whatever its network
+    /// does. harbor-desktop runs it too. Written at each start: it holds the folder's path, which a rename changes.
+    static func writeSSH(_ d: Desktop) throws {
         let proxy = "/usr/bin/nc -U \(VM.quote(file(d, "ssh.sock").path))"
         let options = ["IdentitiesOnly=yes", "ProxyCommand=\(proxy)", "StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "LogLevel=ERROR", "ConnectTimeout=5"]
-        let command = (["/usr/bin/ssh", "-F", "/dev/null", "-i", key.path] + options.flatMap { ["-o", $0] }).map(VM.quote).joined(separator: " ")
+        let command = (["/usr/bin/ssh", "-F", "/dev/null", "-i", file(d, "key").path] + options.flatMap { ["-o", $0] }).map(VM.quote).joined(separator: " ")
         try "exec \(command) \"$@\"\n".write(to: file(d, "ssh"), atomically: true, encoding: .utf8)
     }
 

@@ -911,10 +911,16 @@ func fileBrowserUploads() async throws {
     try FileManager.default.createDirectory(at: Desktops.dir(old), withIntermediateDirectories: true)
     defer { for n in [old, new] { try? FileManager.default.removeItem(at: Desktops.dir(n)) } }
     try Desktops.save(d)
+    try Desktops.writeSSH(d)
     await #expect(throws: (any Error).self) { try await Desktops.rename(d, to: "Bad Name") }
     try await Desktops.rename(d, to: new)
     #expect(!FileManager.default.fileExists(atPath: Desktops.dir(old).path))
     #expect(Desktops.list().contains { $0.name == new && $0.memoryMiB == 1024 } && !Desktops.list().contains { $0.name == old })
+    // What each start does: the command it's reached with follows the folder.
+    let renamed = Desktops.list().first { $0.name == new }!
+    try Desktops.writeSSH(renamed)
+    let ssh = try String(contentsOf: Desktops.file(renamed, "ssh"), encoding: .utf8)
+    #expect(ssh.contains("\(new)/key") && ssh.contains("\(new)/ssh.sock") && !ssh.contains("\(old)/"))
     try FileManager.default.createDirectory(at: Desktops.dir(old), withIntermediateDirectories: true)
     await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
 }

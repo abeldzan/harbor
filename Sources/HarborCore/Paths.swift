@@ -6,6 +6,11 @@ public enum Harbor {
     public static let domain = "harbor.local"
     public static let version = "0.1.1"
 
+    /// The app's Resources folder. Bundle.main has none for hb, which runs as /usr/local/bin/hb, a link into the app.
+    static var resources: URL {
+        Bundle.main.executableURL!.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
+    }
+
     public static var root: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".harbor")
     }

@@ -14,8 +14,8 @@ enum WindowsSetup {
     /// What `just windows` builds: the firmware, the drivers, and vm/windows.
     static func files() throws -> URL {
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let places = [Bundle.main.resourceURL?.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized]
-        guard let found = places.compactMap({ $0?.appendingPathComponent("windows") }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+        let places = [Harbor.resources.appendingPathComponent("vm"), source.appendingPathComponent("../../build/vm").standardized]
+        guard let found = places.map({ $0.appendingPathComponent("windows") }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
             throw VM.Failure("What installs Windows is missing from the app (just windows builds it).")
         }
         return found

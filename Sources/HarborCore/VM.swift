@@ -186,8 +186,8 @@ public enum VM {
 
     /// Resources/vm in the app bundle (bundle.sh), else build/vm in the source tree (swift run).
     static var resources: URL? {
-        let bundled = Bundle.main.resourceURL?.appendingPathComponent("vm")
-        if let bundled, FileManager.default.fileExists(atPath: bundled.appendingPathComponent("root.erofs").path) { return bundled }
+        let bundled = Harbor.resources.appendingPathComponent("vm")
+        if FileManager.default.fileExists(atPath: bundled.appendingPathComponent("root.erofs").path) { return bundled }
         let built = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../build/vm").standardized
         return FileManager.default.fileExists(atPath: built.appendingPathComponent("root.erofs").path) ? built : nil
     }
@@ -211,9 +211,9 @@ public enum VM {
             // A development build isn't signed with the hypervisor and vmnet entitlements that app bundling adds.
             if !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", copy.path]).contains("com.apple.security.hypervisor"),
                 let ent = [
-                    Bundle.main.resourceURL?.appendingPathComponent("harbor-vm.entitlements"),
+                    Harbor.resources.appendingPathComponent("harbor-vm.entitlements"),
                     URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources/harbor-vm.entitlements").standardized,
-                ].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0.path) })
+                ].first(where: { fm.fileExists(atPath: $0.path) })
             {
                 Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.vm", "--entitlements", ent.path, copy.path])
             }
