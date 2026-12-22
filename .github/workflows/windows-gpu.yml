@@ -11,7 +11,10 @@ on:
 
 jobs:
   viogpu3d:
-    runs-on: windows-11-arm  # VS 2026 + Windows Driver Kit, ARM64 native
+    # Cross-build the ARM64 driver on x64 VS2022. The ARM64 image ships a preview WDK
+    # for VS2026 whose MSBuild task (Microsoft.DriverKit.Build.Tasks.18.0.dll) is broken;
+    # windows-2022 has a stable WDK and the ARM64 cross tools.
+    runs-on: windows-2022
     defaults:
       run:
         working-directory: vm/windows-gpu
