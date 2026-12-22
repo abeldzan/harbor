@@ -46,6 +46,15 @@ done
 cp -R build/vm/windows "$APP/Contents/Resources/vm/windows"
 mv "$APP/Contents/Resources/vm/windows/licenses"/* "$APP/Contents/Resources/licenses/"
 rmdir "$APP/Contents/Resources/vm/windows/licenses"
+# The Linux kernels are GPL-2.0: the licence, and where the source they were built from is.
+set -- $(grep -o '^ *VERSION=[0-9.]*' scripts/build-kernel.sh | cut -d= -f2)
+{
+  echo "Harbor's Linux kernels are Linux $1 (containers and machines) and Linux $2 (desktops), from"
+  echo "https://cdn.kernel.org/pub/linux/kernel/, built by scripts/build-kernel.sh with the configuration and patches in"
+  echo "vm/kernel of https://github.com/abeldzan/harbor. Linux is under the GNU General Public License, version 2:"
+  echo
+  tar -xOf "build/kernel/linux-$1.tar.xz" "linux-$1/LICENSES/preferred/GPL-2.0"
+} > "$APP/Contents/Resources/licenses/linux"
 cp Resources/harbor-vm.entitlements "$APP/Contents/Resources/harbor-vm.entitlements"
 # Asset catalog: app icon and the accent color system controls (selection, sidebar icons) use.
 xcrun actool Resources/Assets.xcassets --compile "$APP/Contents/Resources" --platform macosx \
