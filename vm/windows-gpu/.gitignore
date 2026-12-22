@@ -1,0 +1,14 @@
+# WDK/MSBuild build outputs (the drivers are built in CI, see .github/workflows/windows-gpu.yml).
+*.log
+[Ii]nstall/
+[Ii]nstall_[Dd]ebug/
+# Per-project OutDir/IntDir, e.g. viogpu3d/ARM64/Win11 Release/.
+ARM64/
+x64/
+x86/
+Win32/
+Win10 Debug/
+Win10 Release/
+Win11 Debug/
+Win11 Release/
+*.user

@@ -1,0 +1,49 @@
+# Builds Harbor's Windows GPU driver (vm/windows-gpu) on a Windows-on-Arm runner, which carries the WDK.
+# The Mac can't build Windows drivers, so this is where viogpu3d.sys is compiled.
+name: windows-gpu
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - vm/windows-gpu/**
+      - .github/workflows/windows-gpu.yml
+
+jobs:
+  viogpu3d:
+    runs-on: windows-11-arm  # VS 2026 + Windows Driver Kit, ARM64 native
+    defaults:
+      run:
+        working-directory: vm/windows-gpu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show the toolchain
+        shell: pwsh
+        run: |
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Name
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+
+      # Kernel driver only: without VIOGPU_UMD_DIR the project warns and still
+      # compiles and links viogpu3d.sys (see README.md). That proves the pipeline
+      # before the Mesa user-mode half is built.
+      - name: Build viogpu3d.sys (ARM64, Win11, Release)
+        shell: cmd
+        run: call build.bat viogpu3d ARM64 Win11 Release
+
+      - name: Collect outputs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Get-ChildItem -Recurse -Include viogpu3d.sys,*.log | ForEach-Object {
+            Write-Host $_.FullName
+            Copy-Item $_.FullName out/
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viogpu3d-arm64
+          path: vm/windows-gpu/out
+          if-no-files-found: error
