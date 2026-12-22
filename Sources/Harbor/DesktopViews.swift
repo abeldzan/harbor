@@ -229,7 +229,11 @@ struct DesktopSettings: View {
             } header: {
                 Text("Shared Folders")
             } footer: {
-                Text("Only the folders here are shared. \(d.isWindows ? "File Explorer" : "Files in Linux") shows each as a drive.")
+                VStack(alignment: .leading) {
+                    Text("Only the folders here are shared. \(d.isWindows ? "File Explorer shows each as a drive, in This PC" : "Files in Linux shows each as a drive").")
+                    // A running desktop can't be given another folder.
+                    if state != .stopped { restartNote }
+                }
             }
             Section {
                 LabeledContent("Status", value: status)
