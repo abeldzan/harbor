@@ -68,18 +68,27 @@ static void raise_priority(void) {
 }
 
 // Windows' balloon driver gives memory back only when asked, unlike Linux's, which says what it frees: so this asks
-// it for what it doesn't use, keeping some of that, and lets it have memory again as soon as it runs short of it.
+// it for what it doesn't use, except a little, and lets it have a lot at once as soon as it runs short of it.
 static void size_balloon(uint64_t ram) {
     enum { memfree = 4 };  // VIRTIO_BALLOON_S_MEMFREE: Windows' available memory, its standby cache included
-    const int64_t page = 4096, keep = MAX(1ll << 30, (int64_t)ram / 8), most = (int64_t)ram - (2ll << 30), step = 512ll << 20;
+    // Windows' driver takes 400 MB a second out of its balloon, so this has to last while a program starts: with 512 MB,
+    // Edge took twice as long to open.
+    const int64_t keep = 768ll << 20, low = 512ll << 20;
+    const int64_t page = 4096, most = (int64_t)ram - (2ll << 30), step = 512ll << 20, burst = 2ll << 30;
     int64_t target = 0;
-    for (;; sleep(1)) {
+    for (int calm = 0;; usleep(250000)) {
         uint64_t stats[memfree + 1];
         uint32_t pages;
         if (!krun_balloon_stats(stats, memfree + 1, &pages) || stats[memfree] == UINT64_MAX) continue;
-        int64_t had = (int64_t)pages * page, want = had + (int64_t)stats[memfree] - keep;
-        want = MAX(0, MIN(MIN(want, most), had + step));  // a little at a time, so its cache goes gradually
-        if (want < had || llabs(want - target) >= 64ll << 20) {  // short of memory, or a change worth the work
+        int64_t had = (int64_t)pages * page, spare = (int64_t)stats[memfree], want = target;
+        if (spare < low) {
+            want = MIN(target, had - burst);
+            calm = 0;
+        } else if (++calm > 20) {  // 5 seconds after it last ran short, or what a program is about to use would go back and forth
+            want = MIN(had + spare - keep, had + step);  // a little at a time, so its cache goes gradually
+        }
+        want = MAX(0, MIN(want, most));
+        if (llabs(want - target) >= 64ll << 20) {  // a change worth the work
             target = want;
             krun_balloon_set_target((uint32_t)(target / page));
         }
