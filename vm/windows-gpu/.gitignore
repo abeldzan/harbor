@@ -12,3 +12,8 @@ Win10 Release/
 Win11 Debug/
 Win11 Release/
 *.user
+
+# build/ holds the shared MSBuild props the projects import; the root .gitignore's build/ rule would otherwise hide it.
+!build/
+build/*.pfx
+build/*.cer
