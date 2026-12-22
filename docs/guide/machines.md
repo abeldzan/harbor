@@ -31,7 +31,7 @@ hb dev uname -a
 | `alpine` | Alpine 3.22 |
 | `rocky` | Rocky Linux 9 |
 | `opensuse` | openSUSE Tumbleweed |
-| `arch` | Arch Linux, Intel only |
+| `arch` | Arch Linux, x86 only |
 
 Add `--intel` to make an x86-64 one. It runs [through translation]({{ '/guide/intel/' | relative_url }}), so it is slower.
 

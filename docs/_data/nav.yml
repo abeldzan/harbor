@@ -2,12 +2,17 @@
   pages:
     - {title: Install Harbor, url: /guide/}
     - {title: Move from Docker Desktop, url: /guide/docker-desktop/}
+- title: AI agents
+  pages:
+    - {title: Connect an agent, url: /guide/agents/}
+    - {title: MCP tools, url: /guide/mcp/}
+    - {title: Agents on a desktop, url: /guide/agent-desktops/}
 - title: Docker
   pages:
     - {title: Containers, url: /guide/containers/}
     - {title: Names and HTTPS, url: /guide/names/}
     - {title: Files and ports, url: /guide/files-and-ports/}
-    - {title: Intel images, url: /guide/intel/}
+    - {title: x86 images, url: /guide/intel/}
 - title: Kubernetes
   pages:
     - {title: Run a cluster, url: /guide/kubernetes/}

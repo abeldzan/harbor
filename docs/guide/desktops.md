@@ -16,10 +16,10 @@ A desktop is a Linux machine with a screen. Each one is a full VM with its own d
 
 | System | Desktop | Processor | Download |
 |---|---|---|---|
-| Ubuntu 26.04 | GNOME | ARM or Intel | 0.9 GB |
-| Fedora 45 | GNOME | ARM or Intel | 0.6 GB |
-| CachyOS | KDE Plasma | Intel | 0.6 GB |
-| Omarchy 4.6 | Hyprland | ARM or Intel | 6 to 6.4 GB |
+| Ubuntu 26.04 | GNOME | ARM or x86 | 0.9 GB |
+| Fedora 45 | GNOME | ARM or x86 | 0.6 GB |
+| CachyOS | KDE Plasma | x86 | 0.6 GB |
+| Omarchy 4.6 | Hyprland | ARM or x86 | 6 to 6.4 GB |
 
 The download is kept, so a second one of the same system skips it. Installing also fetches packages, so keep your Mac online until it is done.
 
@@ -29,9 +29,9 @@ From the terminal:
 hb new work fedora --desktop
 ```
 
-## ARM or Intel
+## ARM or x86
 
-Choose ARM. It runs at your Mac's own speed. Choose Intel only for a program that has no ARM version: everything in an Intel desktop is translated, which is slower, and debuggers and AppArmor don't work there. CachyOS exists only for Intel.
+Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** switch, only for a program that has no ARM version: everything in an x86 desktop is translated, which is slower, and debuggers and AppArmor don't work there. CachyOS exists only for Intel.
 
 ## Use it
 

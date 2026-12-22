@@ -59,4 +59,4 @@ Choose **Restart Linux VM…** from the menu bar icon. Running containers stop, 
 
 - Machines have no systemd. [Desktops]({{ '/guide/desktops/' | relative_url }}) do.
 - Intel Macs aren't supported.
-- Debuggers can't follow translated Intel programs.
+- Debuggers can't follow translated x86 programs.

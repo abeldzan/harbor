@@ -1,0 +1,17 @@
+{% assign f = site.data.films[include.name] %}{% assign src = '/assets/media/' | append: include.name | relative_url %}<figure class="film" data-cam="{{ f.cam | jsonify | escape }}">
+  <div class="screen">
+    <div class="lens"><video muted playsinline{% unless include.once %} loop{% endunless %} preload="{% if include.eager %}auto{% else %}metadata{% endif %}" width="1600" height="{{ f.height }}" poster="{{ src }}.webp" aria-label="{{ f.label | escape }}"><source src="{{ src }}.mp4" type="video/mp4"></video></div>
+  </div>
+  <div class="film-bar">
+    {% unless include.chapters == false %}<ol class="steps">{% for s in f.steps %}<li><button type="button" data-at="{{ s[0] }}">{{ s[1] }}</button></li>{% endfor %}</ol>{% endunless %}
+    <div class="controls">
+      <button type="button" class="ctl play" aria-label="Pause">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path class="i-pause" d="M4 3h3v10H4zM9 3h3v10H9z"/><path class="i-play" d="M4 2.5v11l9.5-5.5z"/></svg>
+      </button>
+      <button type="button" class="ctl zoom" aria-pressed="true" title="Follow the action">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span>Follow</span>
+      </button>
+    </div>
+  </div>
+</figure>

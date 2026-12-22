@@ -79,40 +79,4 @@ hb screen win --wait 10 shot screen.png     # its window, once drawn
 
 ## AI agents
 
-`hb mcp` lets an AI agent (Claude Code, Cursor, Codex, Claude Desktop) use Harbor through
-[MCP](https://modelcontextprotocol.io). It can list what there is, run commands in a machine, container or pod, read
-logs, start, stop and restart them, make machines (sandboxes too), take snapshots and roll back, delete machines and containers, and see and use desktops' screens. Each of those is an `hb` command,
-and the agent sees what you would see.
-
-In Claude Code:
-
-```sh
-claude mcp add harbor -- /usr/local/bin/hb mcp
-```
-
-`hb mcp` also serves a skill on Harbor: how machines, sandboxes, addresses and desktops work, and the `hb` command
-for each tool. Agents that take skills from MCP servers, such as Claude Code 2.1.331 and later, load it by
-themselves, as `harbor:harbor`. For others, `hb skill install` puts it in `~/.claude/skills`, and
-`hb skill install FOLDER` in another agent's skills folder. `hb skill` prints it, and the MCP tool `guide` returns it.
-
-Elsewhere, add this to the agent's MCP settings:
-
-```json
-{ "mcpServers": { "harbor": { "command": "/usr/local/bin/hb", "args": ["mcp"] } } }
-```
-
-In OpenCode, in `~/.config/opencode/opencode.jsonc`, and its skill in OpenCode's skills folder:
-
-```json
-{ "mcp": { "servers": { "harbor": { "type": "local", "command": ["/usr/local/bin/hb", "mcp"] } } } }
-```
-
-```sh
-hb skill install ~/.config/opencode/skills
-```
-
-An agent keeps the `hb mcp` it started with: after updating Harbor, restart the agent (for OpenCode, its server too)
-to get the new tools.
-
-A machine has your Mac's `/Users`, so a command an agent runs there can change your files. Agents ask you before they
-run a tool unless you've told them not to; Harbor marks `run` and `delete` as ones that can destroy something.
+`hb mcp` serves all of this to an AI agent through MCP, and `hb skill` prints the guide agents read. [Connect an agent]({{ '/guide/agents/' | relative_url }}) has the setup for each agent, and [MCP tools]({{ '/guide/mcp/' | relative_url }}) lists every tool.
