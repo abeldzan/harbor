@@ -154,7 +154,8 @@ public enum MCP {
              properties: folderProperties, required: ["name", "folder"], annotations: changes) { (["unshare", try name($0), try folder($0)], 30) },
         Tool(name: "desktop_screenshot",
              description: "A picture of a desktop's screen, Linux's or Windows', at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height)). "
-                 + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture.",
+                 + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture. "
+                 + "It takes a fraction of a second, but a client may hold it until commands sent in the same message end: call it by itself, or run a slow command in the background.",
              properties: ["name": placeProperties["name"]!,
                           "region": ["type": "array", "items": ["type": "integer"], "minItems": 4, "maxItems": 4,
                                      "description": "x, y, width, height in the whole picture."],

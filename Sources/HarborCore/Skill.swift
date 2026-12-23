@@ -158,7 +158,8 @@ public enum Skill {
 
         1. **Look**: `desktop_screenshot`, once at the start. Places are pixels of that picture, at most 1024×768.
            For text too small to read, `region: [x, y, width, height]` shows that part up close; places stay
-           those of the whole picture.
+           those of the whole picture. A picture takes a fraction of a second, but your client may hold it until
+           commands sent in the same message end: ask for it by itself, or run a slow command in the background.
         2. **Act** once: click, type or press keys where the picture shows the target.
         3. **Look at what it answers**: each action returns a picture of the screen once it stops changing, or says
            it didn't change, as after a move: the pointer isn't in pictures. Act on that picture; windows open, focus moves and
