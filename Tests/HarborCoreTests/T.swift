@@ -625,6 +625,43 @@ func fileBrowserUploads() async throws {
     #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
 }
 
+@Test func foldersAreSharedAndUnsharedByPathOrName() throws {
+    let here = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-share-\(UUID().uuidString)")
+    let one = here.appendingPathComponent("a/Code").path, two = here.appendingPathComponent("b/Code").path
+    for p in [one, two] { try FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true) }
+    defer { try? FileManager.default.removeItem(at: here) }
+    var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
+    #expect(try d.share([one + "/", two]).count == 2 && d.shares?.count == 2)
+    _ = try d.share([one])
+    #expect(d.shares?.count == 2)  // once each
+    #expect(throws: VM.Failure.self) { try d.share([here.appendingPathComponent("nope").path]) }
+    #expect(throws: VM.Failure.self) { try d.unshare([one, "nope"]) }
+    #expect(d.shares?.count == 2)
+    // A folder that's gone from the Mac still goes from the list.
+    try FileManager.default.removeItem(atPath: one)
+    #expect(try d.unshare(["Code 2"]) == [two])
+    _ = try d.unshare([one])
+    #expect(d.shares == nil && Desktops.sharePlace(d, "Code") == "/media/ada/Mac/Code")
+}
+
+@Test func urlsAreWhatAnswersFromTheMac() {
+    var web = summary("shop-web-1", labels: ["com.docker.compose.project": "shop", "com.docker.compose.service": "web", "dev.harbor.domains": "shop,admin@9000"],
+                      ports: [["IP": "0.0.0.0", "PrivatePort": 3000, "PublicPort": 8080, "Type": "tcp"], ["PrivatePort": 5432, "Type": "tcp"]])
+    web.webPort = 3000
+    let rows = web.urls(closed: [])
+    #expect(rows.map(\.port) == ["3000/tcp", "5432/tcp", "9000/tcp"])
+    #expect(rows[0].urls == ["https://web.shop.harbor.local", "http://web.shop.harbor.local", "http://web.shop.harbor.local:3000", "http://localhost:8080", "http://shop.harbor.local"])
+    #expect(rows[1].urls == ["web.shop.harbor.local:5432", "shop.harbor.local:5432"] && rows[2].urls == ["http://admin.harbor.local"])
+    #expect(web.urls(closed: ["bridge"]).isEmpty && summary("off", state: "exited").urls(closed: []).isEmpty)
+    #expect(summary("tls", ports: [["PrivatePort": 443, "Type": "tcp"]]).urls(closed: []).map(\.urls) == [["https://tls.harbor.local:443"]])
+    #expect(summary("dev").urls(closed: []).map(\.urls) == [["dev.harbor.local"]])
+
+    let api = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"api","namespace":"shop"},"spec":{"type":"NodePort","clusterIP":"10.87.17.1","ports":[{"port":8000,"nodePort":30080},{"port":53,"protocol":"UDP"}]}}]}"#)![0])
+    let k = api.urls(webPorts: [api.webKey: 8000])
+    #expect(k.map(\.port) == ["8000/tcp", "53/udp"] && k[1].urls == ["api.shop.svc.harbor.local:53"])
+    #expect(k[0].urls == ["https://api.shop.svc.harbor.local", "http://api.shop.svc.harbor.local:8000", "http://localhost:30080"])
+}
+
 @Test func sharedFoldersGetNamesOfTheirOwn() {
     var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
     d.shares = ["/Users/ada/Code", "/Volumes/Code", "/Users/ada/harbor", "/Users/ada/a:\"b", "/Users/ada/" + String(repeating: "é", count: 20), "/"]
@@ -715,6 +752,11 @@ func fileBrowserUploads() async throws {
     #expect(ran.last == ["new", "box", "alpine", "--temp", "--no-files", "--offline"])
     _ = send(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rollback","arguments":{"name":"box"}}}"#)
     #expect(ran.last == ["rollback", "box"])
+
+    _ = send(#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"share_folder","arguments":{"name":"box","folder":"/Users/ada/Code"}}}"#)
+    #expect(ran.removeLast() == ["share", "box", "/Users/ada/Code"])
+    #expect(send(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"share_folder","arguments":{"name":"box","folder":"Code"}}}"#)!
+        .dict("result")["isError"] as? Bool == true && ran.count == 4)
 
     // A name that looks like a flag never reaches hb.
     let flag = send(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete","arguments":{"name":"-f"}}}"#)!

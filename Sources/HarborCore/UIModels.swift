@@ -96,6 +96,20 @@ public struct ContainerView: Sendable, Identifiable {
         return (web ? ["https://\(domain)", domain] : []) + ["\(domain):\(e.port)"] + e.hostPorts.map { "localhost:\($0)" }
     }
 
+    /// What reaches it from the Mac, a row a port: `http://` and `https://` on the port it serves web pages on, else
+    /// host:port. "any" when it declares no port, as its name reaches every one. Empty when nothing does: it's stopped,
+    /// or only on internal networks (`closed`).
+    public func urls(closed: Set<String>) -> [(port: String, urls: [String])] {
+        guard isRunning, !Aliases.open(self, closed: closed).isEmpty else { return [] }
+        let own = customDomains.filter { $0.port == nil }.map(\.name)
+        var rows = endpoints.map { e in
+            let web = e.proto == "tcp" && (e.port == webPort || e.port == 443), scheme = e.port == 443 ? "https" : "http"
+            return (port: "\(e.port)/\(e.proto)", urls: (addresses(e) + own.map { web ? $0 : "\($0):\(e.port)" }).map { web && !$0.contains("://") ? "\(scheme)://\($0)" : $0 })
+        }
+        if rows.isEmpty { rows = [("any", [domain] + own)] }
+        return rows + customDomains.compactMap { d in d.port.map { ("\($0)/tcp", ["http://\(d.name)"]) } }
+    }
+
     public var attachmentRows: [AttachmentRow] { networks.map { AttachmentRow(network: $0.name, ip: $0.ip) } }
 
     init(_ j: [String: Any]) {

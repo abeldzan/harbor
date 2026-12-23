@@ -32,6 +32,37 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var systemName: String { Desktops.systems.first { $0.id == system }?.name ?? system }
 }
 
+extension Desktop {
+    private static func full(_ folder: String) -> String { URL(fileURLWithPath: (folder as NSString).expandingTildeInPath).standardizedFileURL.path }
+
+    /// Adds folders of the Mac to `shares` (`Desktops.save` gives them to it). Returns their paths there.
+    public mutating func share(_ folders: [String]) throws -> [String] {
+        var all = shares ?? [], paths: [String] = []
+        for path in folders.map(Self.full) {
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue else { throw VM.Failure("There is no folder \(path).") }
+            let had = all.first { Self.full($0) == path }
+            if had == nil { all.append(path) }
+            paths.append(had ?? path)
+        }
+        shares = all
+        return paths
+    }
+
+    /// Takes folders out of `shares`, each by its path or by the name the desktop has it by. Returns their paths.
+    public mutating func unshare(_ folders: [String]) throws -> [String] {
+        let tags = Desktops.shareTags(self)
+        let paths = try folders.map { folder in
+            guard let share = tags.first(where: { Self.full($0.path) == Self.full(folder) }) ?? tags.first(where: { $0.tag == folder }) else {
+                throw VM.Failure("\(name) doesn't share \(folder).")
+            }
+            return share.path
+        }
+        shares = tags.map(\.path).filter { !paths.contains($0) }.nilIfEmpty
+        return paths
+    }
+}
+
 /// Desktops. Each runs in a harbor-desktop process (Sources/harbor-desktop), which goes on without the app, like
 /// the Docker VM; the app shows its screen. Everything of one is in ~/.harbor/desktops/<name>.
 public enum Desktops {
@@ -175,6 +206,9 @@ public enum Desktops {
         }
         return tags
     }
+
+    /// Where the desktop has a shared folder.
+    public static func sharePlace(_ d: Desktop, _ tag: String) -> String { d.isWindows ? "Z:\\\(tag)" : "/media/\(d.user)/Mac/\(tag)" }
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.

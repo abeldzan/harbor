@@ -216,7 +216,7 @@ struct DesktopSettings: View {
                         Image(systemName: "folder").foregroundStyle(.secondary)
                         VStack(alignment: .leading) {
                             Text(share.path).lineLimit(1).truncationMode(.middle)
-                            Text(d.isWindows ? "Z:\\\(share.tag)" : "/media/\(d.user)/Mac/\(share.tag)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(Desktops.sharePlace(d, share.tag)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                         Spacer()
                         Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }

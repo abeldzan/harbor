@@ -35,6 +35,7 @@ public enum MCP {
         For an app that is still opening or a page still loading, desktop_screenshot with wait answers once it has, rather than sleeping. \
         In a Linux desktop, run \
         is quicker than clicking for anything a command does.
+        urls gives the addresses of what runs, and share_folder gives a desktop a folder of the Mac.
         guide returns the whole guide to Harbor: read it before working with desktops, sandboxes, or addresses and ports.
         """
 
@@ -69,6 +70,13 @@ public enum MCP {
         Tool(name: verb, description: what, annotations: changes) { ([verb, try name($0)], 120) }
     }
 
+    static func folder(_ a: [String: Any]) throws -> String {
+        // hb takes a relative path from its own folder, which an agent doesn't know.
+        guard let f = a["folder"] as? String, f.hasPrefix("/") || f.hasPrefix("~") else { throw Bad(message: "folder: give its whole path on the Mac.") }
+        return f
+    }
+    static let folderProperties: [String: Any] = ["name": placeProperties["name"]!, "folder": ["type": "string", "description": "Its whole path on the Mac."]]
+
     static let tools: [Tool] = [
         Tool(name: "guide", description: "How Harbor works and how to use these tools well: machines, sandboxes and snapshots, addresses and ports (the Mac's included), and desktops' screens.",
              properties: [:], required: [], annotations: readOnly) { _ in (["skill"], 10) },
@@ -91,6 +99,12 @@ public enum MCP {
              annotations: readOnly) { a in
             let lines = max((a["lines"] as? NSNumber)?.intValue ?? 200, 1)
             return (["logs", try name(a), "-n", "\(lines)"], 60)
+        },
+        Tool(name: "urls",
+             description: "The addresses that containers, Kubernetes services, machines and desktops answer on from the Mac, a line a port: URLs for the port that serves web pages, host:port for the others. Only what runs.",
+             properties: ["name": ["type": "string", "description": "Only this one: a name from list, or a service, also as namespace/name."],
+                          "all": ["type": "boolean", "description": "Include Kubernetes' own services."]], required: [], annotations: readOnly) { a in
+            (["urls"] + (a["name"] == nil ? [] : [try name(a)]) + (a["all"] as? Bool == true ? ["-a"] : []), 60)
         },
         power("start", "Start a machine or container."),
         power("stop", "Stop a machine or container."),
@@ -129,6 +143,15 @@ public enum MCP {
              properties: ["name": nameProperty], required: [], annotations: readOnly) { a in
             (["snapshots"] + (a["name"] == nil ? [] : [try name(a)]), 60)
         },
+        Tool(name: "share_folder",
+             description: "Share a folder of the Mac with a desktop, and say where the desktop has it. It has it at once, also while it runs, and can change what's in it.",
+             properties: folderProperties, required: ["name", "folder"], annotations: changes) { (["share", try name($0), try folder($0)], 30) },
+        Tool(name: "shared_folders", description: "The Mac's folders a desktop has, or every desktop's, and where it has each.",
+             properties: ["name": placeProperties["name"]!], required: [], annotations: readOnly) { a in
+            (["shares"] + (a["name"] == nil ? [] : [try name(a)]), 30)
+        },
+        Tool(name: "unshare_folder", description: "Stop sharing a folder of the Mac with a desktop. Nothing in it is deleted.",
+             properties: folderProperties, required: ["name", "folder"], annotations: changes) { (["unshare", try name($0), try folder($0)], 30) },
         Tool(name: "desktop_screenshot",
              description: "A picture of a desktop's screen, Linux's or Windows', at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height)). "
                  + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture.",
@@ -218,7 +241,7 @@ public enum MCP {
             return result(["protocolVersion": versions.contains(asked) ? asked : versions[0], "capabilities": capabilities,
                            "serverInfo": serverInfo, "instructions": instructions])
         // The guide as a skill (MCP's Skills extension, io.modelcontextprotocol/skills): clients that take skills
-        // from servers load it by themselves. Others have the guide tool, and `hb skill install`.
+        // from servers load it by themselves. Others have the guide tool.
         case "skills/list":
             return result(["skills": [Skill.entry]])
         case "skills/get":

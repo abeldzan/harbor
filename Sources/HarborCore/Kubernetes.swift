@@ -397,6 +397,15 @@ public struct ServiceRow: Sendable, Identifiable, Hashable {
         return out
     }
 
+    /// What reaches it from the Mac, a row a port, as `ContainerView.urls`. `webPorts` is `Harbor.readWebPorts()`.
+    public func urls(webPorts: [String: Int]) -> [(port: String, urls: [String])] {
+        ports.map { p in
+            let web = p.proto == "TCP" && (webPorts[webKey] == p.port || p.port == 443), scheme = p.port == 443 ? "https" : "http"
+            let https = web && HTTPS.served(self, webPorts: webPorts) ? domain.map { ["https://\($0)"] } ?? [] : []
+            return ("\(p.port)/\(p.proto.lowercased())", https + addresses(p).map { web ? "\(scheme)://\($0)" : $0 })
+        }.filter { !$0.urls.isEmpty }
+    }
+
     public var isSystem: Bool { Kubernetes.isSystemNamespace(namespace) || (namespace == "default" && name == "kubernetes") }
 
     /// The pods this service sends traffic to.

@@ -14,6 +14,8 @@ let usage = """
       hb run NAME COMMAND...           run a command in it
       hb logs NAME [-n LINES]          follow its logs; -n: print the last LINES and stop
       hb open NAME                     open its web page in your browser
+      hb urls [NAME] [-a]              the addresses containers, Kubernetes services, machines and desktops
+                                       answer on (-a: Kubernetes' own too)
       hb start | stop | restart NAME
       hb rm NAME                       delete a machine or container (a machine's snapshots too)
       hb rename NAME NEW               rename a machine (a desktop once shut down)
@@ -35,6 +37,11 @@ let usage = """
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
                                        --no-gpu is for Windows, which runs in test mode to load Harbor's GPU driver
 
+      hb share DESKTOP FOLDER...       share folders of the Mac with a desktop, which can change what's in them;
+                                       it has them at once, also while it runs
+      hb shares [DESKTOP]              list them, and where the desktop has each
+      hb unshare DESKTOP FOLDER...     stop sharing them; nothing in them is deleted
+
       hb screen DESKTOP [--intent WORDS] [--shot FILE.png] [--wait SECONDS] ACTION
                                        see and use a desktop's screen, Windows' too. Places are pixels of
                                        its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). Harbor shows the
@@ -49,8 +56,7 @@ let usage = """
                                          type TEXT                  as a US keyboard types it
                                          key KEYS...                each one pressed, like ctrl+alt+t enter
       hb mcp                           serve Harbor to AI agents (MCP, on stdin and stdout)
-      hb skill [install [FOLDER]]      the guide for AI agents; install puts it in a skills folder, Claude Code's
-                                       (~/.claude/skills) if left out, for harnesses that don't take it from hb mcp
+      hb skill                         print the guide hb mcp gives them
 
     NAME is a name from hb ls; a pod can also be namespace/name.
     With one machine, hb shell alone opens it. hb ssh is hb shell.
@@ -226,6 +232,15 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
     exit(0)
 }
 
+/// The desktop `hb share`, `shares` and `unshare` name.
+func sharing(_ name: String) async -> Desktop {
+    if let d = desktops.first(where: { $0.name == name }) { return d }
+    if Daemon.isSocketLive(), (try? await Engine.shared.containers())?.contains(where: { $0.name == name }) == true {
+        fail("\(name) isn't a desktop. A machine has the Mac's /Users and /Volumes unless made with --no-files; a container gets folders with docker run -v.")
+    }
+    fail("no desktop is named \(name). hb ls shows what there is.")
+}
+
 func newDesktop(_ name: String, _ id: String, x86: Bool, gpu: Bool) async {
     guard let system = Desktops.systems.first(where: { $0.id == id }) else {
         fail("no desktop \(id). Pick one of: \(Desktops.systems.map(\.id).joined(separator: ", "))")
@@ -399,16 +414,8 @@ case "screen":
     } catch { fail("\(error)") }
 
 case "skill":
-    guard args.first == "install" else { print(Skill.text); break }
-    let file = args.count > 1
-        ? URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath).appendingPathComponent("harbor/SKILL.md")
-        : Skill.claudeCode
-    do {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Skill.text.write(to: file, atomically: true, encoding: .utf8)
-    } catch { fail("can't write \(file.path): \(error)") }
-    print("Installed: \(file.path). Sessions started from now on have it.")
-    if args.count == 1 { print("Claude Code 2.1.331 and later also take it from hb mcp, as harbor:harbor: with both, it shows up twice.") }
+    guard args.isEmpty else { fail("there's nothing to install: hb mcp gives agents the skill itself.") }
+    print(Skill.text)
 
 case "mcp":
     guard let hb = Bundle.main.executablePath else { fail("can't find hb itself.") }
@@ -432,6 +439,57 @@ case "open":
     guard let url = c.webURL else { fail("\(t.name) has no web address.") }
     print(url.absoluteString)
     _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: [url.absoluteString])
+
+case "urls":
+    let name = args.first { !$0.hasPrefix("-") }
+    var all = await everything()
+    let web = Harbor.readWebPorts()
+    for k in all.indices { all[k].webPort = web[all[k].id] }
+    let closed: Set<String>
+    do { closed = Set(try await Engine.shared.networkRows().filter(\.internal).map(\.name)) } catch { fail("\(error)") }
+    var services: [ServiceRow] = []
+    if await Kubernetes.status()?.isRunning == true {
+        if let s = await Kubernetes.services() { services = s } else { FileHandle.standardError.write(Data("hb: Kubernetes doesn't answer, so its services are left out.\n".utf8)) }
+    }
+    func rows(_ name: String, _ urls: [(port: String, urls: [String])]) -> [[String]] { urls.map { [name, $0.port, $0.urls.joined(separator: "  ")] } }
+    let own = all.filter { c in !c.isKubernetes && (name.map { c.name == $0 || $0.count >= 4 && c.id.hasPrefix($0) } ?? true) }.sorted { $0.name < $1.name }
+    let on = desktops.filter { (name == nil || $0.name == name) && Desktops.runningPID($0) != nil }
+    let asked = services.filter { s in name.map { s.name == $0 || s.id == $0 } ?? (!s.isSystem || args.contains("-a")) }.sorted { $0.id < $1.id }
+    let groups = [
+        ("MACHINES", own.filter { $0.machine != nil }.flatMap { rows($0.name, $0.urls(closed: closed)) } + on.flatMap { rows($0.name, [("any", [$0.domain])]) }),
+        ("CONTAINERS", own.filter { $0.machine == nil }.flatMap { rows($0.name, $0.urls(closed: closed)) }),
+        ("SERVICES", asked.flatMap { rows($0.id, $0.urls(webPorts: web)) }),
+    ].filter { !$0.1.isEmpty }
+    if groups.isEmpty {
+        if let name { fail("nothing that answers is named \(name): it's stopped, has no network, or isn't there. hb urls shows what answers.") }
+        print("Nothing answers: no container, service, machine or desktop is running.")
+    }
+    for (k, g) in groups.enumerated() {
+        if k > 0 { print() }
+        table(g.0, g.1)
+    }
+
+case "share", "unshare":
+    guard args.count >= 2 else { fail("hb \(command) DESKTOP FOLDER...") }
+    var d = await sharing(args[0])
+    do {
+        let folders = Array(args.dropFirst())
+        let paths = try command == "share" ? d.share(folders) : d.unshare(folders)
+        try Desktops.save(d)
+        for path in paths {
+            if command == "unshare" { print("\(path): no longer shared with \(d.name)") }
+            else if let tag = Desktops.shareTags(d).first(where: { $0.path == path })?.tag { print("\(path): \(Desktops.sharePlace(d, tag)) in \(d.name)") }
+        }
+    } catch { fail("\(error)") }
+
+case "shares":
+    var of = desktops
+    if let name = args.first { of = [await sharing(name)] }
+    let rows = of.flatMap { d in
+        (d.sharesFiles ? ["/Users", "/Volumes"].map { [d.name, $0, $0] } : []) + Desktops.shareTags(d).map { [d.name, $0.path, Desktops.sharePlace(d, $0.tag)] }
+    }
+    if rows.isEmpty { print("No shared folders: hb share \(args.first ?? "DESKTOP") FOLDER shares one.") }
+    table("SHARED FOLDERS", rows)
 
 case "start", "stop", "restart":
     guard let name = args.first else { fail("hb \(command) NAME") }

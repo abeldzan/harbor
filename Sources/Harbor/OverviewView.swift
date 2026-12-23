@@ -87,8 +87,8 @@ struct OverviewView: View {
         """
         Set up Harbor for yourself. Harbor runs Docker, Kubernetes, Linux machines and desktops on this Mac, and its \
         command is \(hb). Add an MCP server named harbor to your own configuration, for all my projects, that runs \
-        `\(hb) mcp` over stdio. If you load skills from a folder rather than from MCP servers, also run \
-        `\(hb) skill install` with your skills folder. Then check that it works: run `\(hb) ls` and tell me what's running.
+        `\(hb) mcp` over stdio. Its guide tool says how to use the others. Then check that \
+        it works: run `\(hb) ls` and tell me what's running.
         """
     }
 }

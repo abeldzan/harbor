@@ -24,12 +24,6 @@ In `~/.config/opencode/opencode.jsonc`:
 { "mcp": { "servers": { "harbor": { "type": "local", "command": ["/usr/local/bin/hb", "mcp"] } } } }
 ```
 
-Then give it the skill:
-
-```sh
-hb skill install ~/.config/opencode/skills
-```
-
 ## Cursor, Codex, Claude Desktop and others
 
 Add this to the agent's MCP settings:
@@ -40,14 +34,7 @@ Add this to the agent's MCP settings:
 
 ## The skill
 
-`hb mcp` also serves a skill: a guide for the agent on how machines, sandboxes, addresses and desktops work, with the `hb` command behind each tool. An agent that reads it makes fewer wrong turns.
-
-| How the agent gets it | What to do |
-|---|---|
-| From the MCP server | Nothing, in agents that take skills from servers |
-| As a Claude Code skill | `hb skill install` puts it in `~/.claude/skills` |
-| In another agent's skills folder | `hb skill install FOLDER` |
-| As a tool | The MCP tool `guide` returns it |
+`hb mcp` also serves a skill: a guide for the agent on which tool to use, how to use each well, and how machines, sandboxes, addresses and desktops work. An agent that reads it makes fewer wrong turns. There is nothing to install: agents that take skills from MCP servers load it by themselves, and the others read it with the tool `guide`.
 
 `hb skill` prints it, if you want to read what your agent reads.
 
@@ -55,10 +42,11 @@ Add this to the agent's MCP settings:
 
 | To | Tools |
 |---|---|
-| See what there is | `list`, `logs` |
+| See what there is | `list`, `logs`, `urls` |
 | Run a command | `run`, in a machine, container or pod |
 | Turn things on and off | `start`, `stop`, `restart`, `delete` |
 | Work in a sandbox | `create_machine`, `snapshot`, `rollback`, `snapshots` |
+| Give a desktop your files | `share_folder`, `shared_folders`, `unshare_folder` |
 | Use a desktop | `desktop_screenshot`, `desktop_click`, `desktop_type`, `desktop_key` and more |
 
 [MCP tools]({{ '/guide/mcp/' | relative_url }}) lists each one. [Agents on a desktop]({{ '/guide/agent-desktops/' | relative_url }}) shows how an agent works a screen.
