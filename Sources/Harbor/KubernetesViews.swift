@@ -37,7 +37,7 @@ struct PodsList: View {
                     ContentUnavailableView {
                         Label("No pods", systemImage: "cube")
                     } description: {
-                        Text("Deploy something with kubectl and it appears here:\n`kubectl create deployment web --image=nginx`")
+                        Text("Deploy something with kubectl and it appears here:\n`kubectl --context \(Kubernetes.cluster) create deployment web --image=nginx`")
                     }
                 } else if rows.isEmpty {
                     ContentUnavailableView.search(text: search)
@@ -189,7 +189,7 @@ struct ServicesList: View {
                     ContentUnavailableView {
                         Label("No services", systemImage: "dot.radiowaves.left.and.right")
                     } description: {
-                        Text("Expose a deployment and it appears here:\n`kubectl expose deployment web --type=NodePort --port=80`")
+                        Text("Expose a deployment and it appears here:\n`kubectl --context \(Kubernetes.cluster) expose deployment web --type=NodePort --port=80`")
                     }
                 } else if rows.isEmpty {
                     ContentUnavailableView.search(text: search)
@@ -356,7 +356,7 @@ private struct KubernetesState<Content: View>: View {
                 ContentUnavailableView {
                     Label("Kubernetes is off", systemImage: "cube.transparent")
                 } description: {
-                    Text("Run a local cluster in Harbor's Linux VM. kubectl uses the `\(Kubernetes.cluster)` context.")
+                    Text("Run a local cluster in Harbor's Linux VM. Its kubectl context is `\(Kubernetes.cluster)`.")
                 } actions: {
                     Button("Turn On Kubernetes") { model.setKubernetes(true) }.buttonStyle(.borderedProminent)
                 }

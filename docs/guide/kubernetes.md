@@ -4,10 +4,13 @@ description: Turn on Harbor's Kubernetes and use it with the images you build.
 ---
 Harbor can run Kubernetes in the same VM as your containers. Turn it on in **Settings → Kubernetes**. The first time, it downloads k3s, about 70 MB.
 
-When the switch settles, `harbor` is your `kubectl` context. Harbor doesn't include `kubectl` itself, so install it if you don't have it:
+When the switch settles, your kubeconfig has a `harbor` context. If you already had a context selected, it stays selected, so your commands don't move to another cluster by surprise. If you had none, `harbor` is selected.
+
+Select it before you follow this page, here or in Harbor's menu bar menu, under **Kubernetes Context**. Harbor doesn't include `kubectl` itself, so install it if you don't have it:
 
 ```sh
 brew install kubectl
+kubectl config use-context harbor
 kubectl get nodes
 ```
 

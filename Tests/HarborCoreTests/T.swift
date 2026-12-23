@@ -188,12 +188,18 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(clusters.compactMap { $0["name"] as? String } == ["other", "harbor"])
     #expect((clusters[1]["cluster"] as? [String: Any])?["server"] as? String == "https://10.87.0.2:6443")
     #expect((clusters[1]["cluster"] as? [String: Any])?["certificate-authority-data"] as? String == "Q0E=")
-    #expect(m["current-context"] as? String == "harbor")
+    #expect(m["current-context"] as? String == "other")  // the user's own stays
     #expect(((m["users"] as? [[String: Any]])?.last?["user"] as? [String: Any])?["client-key-data"] as? String == "S0VZ")
 
     let removed = try #require(try Yams.load(yaml: try Kubernetes.removeFromKubeconfig(merged)) as? [String: Any])
     #expect((removed["contexts"] as? [[String: Any]])?.compactMap { $0["name"] as? String } == ["other"])
-    #expect(removed["current-context"] as? String == "")
+    #expect(removed["current-context"] as? String == "other")
+    // Harbor's own stays current when it's turned on again, and when a reset deletes it and adds it back.
+    let onHarbor = Kubernetes.withCurrentContext("harbor", in: merged)
+    #expect(try Kubernetes.mergeKubeconfig(existing: onHarbor, k3s: k3s).contains("current-context: harbor"))
+    let deleted = try Kubernetes.removeFromKubeconfig(onHarbor)
+    #expect((try Yams.load(yaml: deleted) as? [String: Any])?["current-context"] as? String == "")
+    #expect(try Kubernetes.mergeKubeconfig(existing: deleted, k3s: k3s).contains("current-context: harbor"))
     // No kubeconfig yet: Harbor writes a whole one.
     #expect(try Kubernetes.mergeKubeconfig(existing: "", k3s: k3s).contains("current-context: harbor"))
 }

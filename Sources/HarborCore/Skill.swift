@@ -34,7 +34,8 @@ public enum Skill {
 
         Harbor runs one Linux VM on this Mac with the real Docker Engine (and k3s when Kubernetes is on), plus Linux
         machines and desktops. Its MCP tools are how you work with all of it. Building images, `docker compose` and
-        Kubernetes resources stay with `docker` and `kubectl`, which work as usual against it.
+        Kubernetes resources stay with `docker` and `kubectl`, which work as usual against it. Pass
+        `--context harbor` to `kubectl` every time: the current context may be another cluster of the user's.
 
         ## Which tool
 

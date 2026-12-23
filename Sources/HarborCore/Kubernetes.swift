@@ -35,8 +35,8 @@ public enum Kubernetes {
         return Status(state: state, ip: state == "running" ? VM.guestIP : nil)
     }
 
-    /// Starts k3s (downloading it the first time, ~70 MB), waits for the node to be Ready and makes `harbor` the
-    /// current kubectl context.
+    /// Starts k3s (downloading it the first time, ~70 MB), waits for the node to be Ready and adds the
+    /// `harbor` kubectl context, current only when no other is.
     public static func enable() async throws {
         let out = try await VM.run("harbor-k3s start", timeout: 600)
         if out.contains("failed") { throw Failure(description: out.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -264,7 +264,8 @@ public enum Kubernetes {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kubeconfigURL.path)
     }
 
-    /// Adds (or replaces) Harbor's cluster, user and context, pointed at the VM's API server, and makes it current.
+    /// Adds (or replaces) Harbor's cluster, user and context, pointed at the VM's API server. A context that's
+    /// already current stays so: switching it would send the user's next `kubectl apply` to the wrong cluster.
     static func mergeKubeconfig(existing: String, k3s: String) throws -> String {
         guard let k = try Yams.load(yaml: k3s) as? [String: Any],
             var cluster = ((k["clusters"] as? [[String: Any]])?.first?["cluster"]) as? [String: Any],
@@ -281,7 +282,7 @@ public enum Kubernetes {
             list.append(entry.merging(["name": Self.cluster]) { a, _ in a })
             config[key] = list
         }
-        config["current-context"] = Self.cluster
+        if (config["current-context"] as? String ?? "").isEmpty { config["current-context"] = Self.cluster }
         return try Yams.dump(object: config)
     }
 
