@@ -381,6 +381,19 @@ func transfersRoundTripThroughTheMac() async throws {
     #expect(script.contains("\nCONF\n") && script.contains("\nEXT\n"))
 }
 
+@Test func httpsServesKubernetesServices() {
+    func service(_ name: String, ip: String, ports: String) -> ServiceRow {
+        ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"\#(name)","namespace":"shop"},"spec":{"clusterIP":"\#(ip)","ports":[\#(ports)]}}]}"#)![0])
+    }
+    let api = service("api", ip: "10.87.17.1", ports: #"{"port":8000},{"port":4455}"#)
+    let own = service("own", ip: "10.87.17.2", ports: #"{"port":80},{"port":443}"#)  // serves 443 itself, and keeps it
+    let db = service("db", ip: "10.87.17.3", ports: #"{"port":5432}"#)
+    let headless = service("pods", ip: "None", ports: #"{"port":80}"#)
+    let all = [api, own, db, headless], ports = [api.webKey: 8000, own.webKey: 80, headless.webKey: 80]
+    #expect(HTTPS.routes([], closed: [], webPorts: ports, services: all) == ["api.shop.svc.harbor.local": "10.87.17.1:8000"])
+    #expect(Aliases.httpsAddresses([], aliases: [:], closed: [], webPorts: ports, services: all) == ["10.87.17.1"])
+}
+
 /// Writes the HTTPS script for a dry run: HARBOR_DUMP=dir swift test --filter dumpHTTPSScript
 @Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_DUMP"] != nil))
 func dumpHTTPSScript() throws {
@@ -788,8 +801,10 @@ func fileBrowserUploads() async throws {
     let unit = String(decoding: Data(base64Encoded: String(arg.split(separator: ":").last!))!, as: UTF8.self)
     #expect(arg.hasPrefix("systemd.wants=harbor-mac.service systemd.set_credential_binary=systemd.extra-unit.harbor-mac.service:"))
     #expect(unit.contains("10.88.7.1 host.docker.internal host.harbor.local # harbor"))
+    #expect(unit.contains(#"'[Resolve]\nDNS=10.88.7.1\nDomains=~harbor.local\n'"#))  // harbor.local's names are asked of Harbor
     #expect(unit.contains("'/ # harbor$$/d'"))  // $$ is systemd's way to write $
     #expect(unit.contains("&& sh /run/harbor-mac/video.sh"))  // puts the video driver in place
+    #expect(unit.contains("; sh /run/harbor-mac/trust.sh"))
     // Linux cuts off what's past 2048 bytes, without a word. The longest is an installed x86-64 one's.
     let longest = Desktop(name: "box", system: "fedora", user: "me", cpus: 2, memoryMiB: 4096, net: 250, sharesFiles: false, x86: true)
     let file = URL(fileURLWithPath: "/tmp")

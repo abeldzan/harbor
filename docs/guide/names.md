@@ -41,11 +41,15 @@ services:
 
 ## HTTPS
 
-Names that serve web pages also answer on `https://`. The certificate comes from an authority Harbor makes on your Mac, so browsers warn until you trust it.
+Names that serve web pages also answer on `https://`, those of Kubernetes services included. The certificate comes from an authority Harbor makes on your Mac, so browsers warn until you trust it.
 
 Press **Trust…** in **Settings → Domains** to do that once. The authority can only vouch for `harbor.local` names, and its key never leaves Harbor's VM.
 
 {% include shot.html name="set-domains" height="1272" alt="The Domains settings, with names enabled and the HTTPS certificate" %}
+
+## From inside a desktop
+
+The same names work in a [desktop]({{ '/guide/desktops/' | relative_url }}), with the same ports: `http://api.shop.svc.harbor.local:8000` opens port 8000 of a Kubernetes service in its browser. Containers can't open connections to a desktop. Desktops trust Harbor's certificate by themselves: Linux ones from their next start, Windows ones made with Harbor 0.1.4 or later. In Linux that covers Firefox, Chrome, Chromium, Edge and Brave, also when you install them later; they may say they're managed by your organization, which is Harbor's setting. Flatpak and other browsers need the certificate imported in their settings. Windows' own `curl` needs `--ssl-no-revoke`.
 
 ## From inside a container
 

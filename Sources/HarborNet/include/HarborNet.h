@@ -9,6 +9,7 @@
 struct vm_network {
     struct in_addr host, mask;  // the Mac's address on the network
     const struct ether_addr *mac;  // if set, macOS's DHCP and DNS servers serve the network, and give this MAC the address after the Mac's
+    const char *peers;  // if set, a folder of sockets through which the container VM's network and the desktops' reach each other
     char *const *restart;  // if set, the command this process becomes when the VM exits with VM_RESTART
 };
 

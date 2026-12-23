@@ -365,6 +365,8 @@ public struct ServiceRow: Sendable, Identifiable, Hashable {
     }
 
     public var id: String { "\(namespace)/\(name)" }
+    /// Its key among containers' IDs in `WebPorts`.
+    var webKey: String { "service:\(id)" }
     public let namespace: String
     public let name: String
     public let type: String

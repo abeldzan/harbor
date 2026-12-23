@@ -14,6 +14,7 @@ public enum Harbor {
     public static var root: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".harbor")
     }
+    static var run: URL { root.appendingPathComponent("run") }
     public static var socketPath: String { root.appendingPathComponent("run/docker.sock").path }
     public static var logFile: URL { root.appendingPathComponent("harbord.log") }
 

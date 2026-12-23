@@ -65,8 +65,8 @@ public enum Aliases {
 
     /// Addresses whose port 443 goes to Harbor's HTTPS proxy: those the names of a served container answer with.
     static func httpsAddresses(_ containers: [ContainerView], aliases: [String: (alias: String, target: String)],
-                               closed: Set<String>, webPorts: [String: Int]) -> [String] {
-        var out: [String] = []
+                               closed: Set<String>, webPorts: [String: Int], services: [ServiceRow] = []) -> [String] {
+        var out = services.filter { HTTPS.served($0, webPorts: webPorts) }.compactMap(\.clusterIP)
         for c in containers where c.isRunning && !c.isKubernetes && HTTPS.served(c, webPorts: webPorts) {
             out += nameIPs(c, aliases: aliases.mapValues(\.alias), closed: closed)
             for d in c.customDomains where d.port != nil { if let a = aliases["\(c.id)@\(d.name)"] { out.append(a.alias) } }
@@ -120,47 +120,58 @@ final class AliasSync: @unchecked Sendable {
     }
 }
 
-/// Finds the port each container serves web pages on: a `dev.harbor.http-port` label, else 80 when it listens
+/// Finds the port each container or Kubernetes service serves web pages on: a `dev.harbor.http-port` label, else 80 when it listens
 /// there, else the first of its TCP ports that answers an HTTP request (asked from inside the VM).
 final class WebPorts: @unchecked Sendable {
-    /// Container ID → (its ports, the web port found or nil, first and last try, where the next try starts).
-    private var known: [String: (ports: [Int], port: Int?, first: Date, last: Date, next: Int)] = [:]
+    /// Container ID, or service's webKey → (its ports, a service's ready pods, the web port found or nil, first and last
+    /// try, where the next try starts).
+    private var known: [String: (ports: [Int], pods: [String], port: Int?, first: Date, last: Date, next: Int)] = [:]
     /// Web servers often start a few seconds after their container: keep asking for this long, and until every port
     /// was asked once.
     static let patience: TimeInterval = 180
     /// Ports asked a container each try: a container exposing a range is asked it over several tries.
     static let batch = 16
 
-    /// Container ID → web port, for every running container that has one.
-    func detect(_ containers: [ContainerView], closed: Set<String>) async -> [String: Int] {
+    /// Container ID or service's webKey → web port, for every running container and Kubernetes service that has one.
+    func detect(_ containers: [ContainerView], closed: Set<String>, services: [ServiceRow] = [], pods: [PodRow] = []) async -> [String: Int] {
         var out: [String: Int] = [:]
         var probes: [(id: String, ip: String, port: Int)] = []
         let now = Date()
-        let running = containers.filter { $0.isRunning && !$0.isKubernetes }
-        for c in running {
-            let ports = Self.order(Array(Set(c.ports.filter { $0.proto == "tcp" }.map(\.privatePort))))
-            if let p = Self.labelled(c) { out[c.id] = p; continue }
-            if ports.contains(80) { out[c.id] = 80; continue }
-            guard let ip = Aliases.open(c, closed: closed).first, !ports.isEmpty else { continue }
+        var asked: Set<String> = []
+        func ask(_ id: String, _ ip: String?, _ all: [Int], pods: [String] = []) {
+            asked.insert(id)
+            let ports = Self.order(Array(Set(all)))
+            if ports.contains(80) { out[id] = 80; return }
+            guard let ip, !ports.isEmpty else { return }
             var start = 0
-            if let k = known[c.id], k.ports == ports {
-                if let p = k.port { out[c.id] = p; continue }
+            if let k = known[id], k.ports == ports, k.port != nil || k.pods == pods {
+                if let p = k.port { out[id] = p; return }
                 // next is 0 again once every port was asked.
-                guard now.timeIntervalSince(k.first) < Self.patience || k.next != 0, now.timeIntervalSince(k.last) > 15 else { continue }
+                guard now.timeIntervalSince(k.first) < Self.patience || k.next != 0, now.timeIntervalSince(k.last) > 15 else { return }
                 start = k.next
-                known[c.id]?.last = now
+                known[id]?.last = now
             } else {
-                known[c.id] = (ports, nil, now, now, 0)
+                known[id] = (ports, pods, nil, now, now, 0)
             }
             let chunk = ports[start..<min(start + Self.batch, ports.count)]
-            known[c.id]?.next = chunk.endIndex == ports.count ? 0 : chunk.endIndex
-            for p in chunk { probes.append((c.id, ip, p)) }
+            known[id]?.next = chunk.endIndex == ports.count ? 0 : chunk.endIndex
+            for p in chunk { probes.append((id, ip, p)) }
         }
-        known = known.filter { k in running.contains { $0.id == k.key } }
+        for c in containers where c.isRunning && !c.isKubernetes {
+            if let p = Self.labelled(c) { out[c.id] = p; continue }
+            ask(c.id, Aliases.open(c, closed: closed).first, c.ports.filter { $0.proto == "tcp" }.map(\.privatePort))
+        }
+        for s in services where !s.isSystem && s.clusterIP != nil {
+            // A service whose pods aren't ready doesn't answer yet; it's asked anew when that changes.
+            let ready = pods.filter { s.selects($0) && $0.readyCount > 0 && $0.readyCount == $0.containerCount }.map(\.name).sorted()
+            ask(s.webKey, ready.isEmpty && !s.selector.isEmpty ? nil : s.clusterIP, s.ports.filter { $0.proto == "TCP" }.map(\.port), pods: ready)
+        }
+        known = known.filter { asked.contains($0.key) }
         guard !probes.isEmpty else { return out }
 
         // One VM call asks them all at once; each prints "id port" when it answers with an HTTP status line.
-        var script = #"p(){ r=$(printf 'GET / HTTP/1.0\r\nHost: harbor\r\nUser-Agent: Harbor-Server-Detection\r\n\r\n' | timeout 2 nc "$2" "$3" 2>/dev/null | head -c 5); [ "$r" = "HTTP/" ] && echo "$1 $3"; }"# + "\n"
+        // The sleep keeps the connection open: nginx and Node don't answer a client that closed its end after asking.
+        var script = #"p(){ r=$({ printf 'GET / HTTP/1.0\r\nHost: harbor\r\nUser-Agent: Harbor-Server-Detection\r\n\r\n'; sleep 2; } | timeout 2 nc "$2" "$3" 2>/dev/null | head -c 5); [ "$r" = "HTTP/" ] && echo "$1 $3"; }"# + "\n"
         for p in probes { script += "p \(p.id) \(p.ip) \(p.port) &\n" }
         script += "wait\n"
         let answer = (try? await VM.run(script, timeout: 20)) ?? ""

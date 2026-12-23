@@ -1,11 +1,15 @@
 #include "HarborNet.h"
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vmnet/vmnet.h>
@@ -18,12 +22,86 @@ static interface_ref vmnet_iface;
 static int vmnet_fd = -1;
 static pid_t vm_pid;
 
+// macOS passes nothing between two vmnet networks, so frames between a desktop (10.88.N.2) and the container VM's network
+// (10.87.0.0/16: containers, pods and services) go straight from one's process to the other's. Each has a datagram
+// socket in net.peers, named after the Mac's address on its network.
+enum { CONTAINERS = 0x0a57, DESKTOPS = 0x0a58 };  // the first half of their addresses: 10.87 (VM.swift), 10.88 (Desktops.swift)
+static struct vm_network own;
+static int peer_fd = -1;
+static uint8_t guest_mac[ETHER_ADDR_LEN];
+
+static struct sockaddr_un peer_address(uint32_t host) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    struct in_addr ip = {htonl(host)};
+    snprintf(a.sun_path, sizeof a.sun_path, "%s/net-%s", own.peers, inet_ntoa(ip));
+    return a;
+}
+
+static uint32_t address_at(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+// Whether a frame of the guest's is for the other side, which then has it, unless it may not.
+static bool sent_to_peer(const uint8_t *frame, size_t n) {
+    const uint8_t *ip = frame + ETHER_HDR_LEN;
+    if (peer_fd < 0 || n < ETHER_HDR_LEN + 20 || frame[12] != 8 || frame[13] != 0) return false;
+    uint32_t from = address_at(ip + 12), to = address_at(ip + 16), host = ntohl(own.host.s_addr), mask = ntohl(own.mask.s_addr), peer;
+    if (host >> 16 == DESKTOPS) {
+        peer = CONTAINERS << 16 | 1;
+        if (to >> 16 != CONTAINERS || to == peer) return false;
+        if (from != host + 1) return true;
+    } else {
+        peer = (to & ~0xffu) | 1;
+        if (to >> 16 != DESKTOPS || to == peer) return false;
+        if ((from & mask) != (host & mask)) return true;
+        // Containers answer desktops but don't open connections to them, as before there was this way.
+        size_t tcp = ETHER_HDR_LEN + (ip[0] & 15) * 4;
+        if (ip[9] == IPPROTO_TCP && ((ip[6] & 0x1f) || ip[7] || n < tcp + 20 || (frame[tcp + 13] & 0x12) == 0x02)) return true;
+    }
+    struct sockaddr_un a = peer_address(peer);
+    sendto(peer_fd, frame, n, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof a);  // lost if it isn't running, as on any network
+    return true;
+}
+
+static void *peers_to_vm(void *arg) {
+    (void)arg;
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = recv(peer_fd, buf, sizeof buf, 0);
+        if (n < ETHER_HDR_LEN) continue;
+        memcpy(buf, guest_mac, sizeof guest_mac);
+        send(vmnet_fd, buf, (size_t)n, 0);
+    }
+    return NULL;
+}
+
+static void open_peers(void) {
+    struct sockaddr_un a = peer_address(ntohl(own.host.s_addr));
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0), size = 4 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
+    unlink(a.sun_path);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a)) {
+        fprintf(stderr, "harbor: desktops and containers can't reach each other: %s: %s\n", a.sun_path, strerror(errno));
+        if (fd >= 0) close(fd);
+        return;
+    }
+    peer_fd = fd;
+    pthread_t t;
+    pthread_create(&t, NULL, peers_to_vm, NULL);
+}
+
 static void *vmnet_from_vm(void *arg) {
     (void)arg;
     char buf[65536];
+    bool known = !own.peers;
     for (;;) {
         ssize_t n = recv(vmnet_fd, buf, sizeof buf, 0);
         if (n <= 0) continue;
+        if (!known && n >= ETHER_HDR_LEN) {  // its first frame has the address that peers' frames are for
+            memcpy(guest_mac, buf + ETHER_ADDR_LEN, sizeof guest_mac);
+            open_peers();
+            known = true;
+        }
+        if (sent_to_peer((uint8_t *)buf, (size_t)n)) continue;
         struct iovec iov = {buf, (size_t)n};
         struct vmpktdesc pkt = {(size_t)n, &iov, 1, 0};
         int count = 1;
@@ -53,6 +131,7 @@ static void forward_signal(int sig) { kill(vm_pid, sig); }
 // Runs in the parent: starts the network on fd, waits for the VM to exit, stops the network, exits like the VM.
 static int vmnet_serve(struct vm_network net, int fd) {
     vmnet_fd = fd;
+    own = net;
     signal(SIGTERM, forward_signal);
     signal(SIGINT, forward_signal);
     signal(SIGHUP, forward_signal);

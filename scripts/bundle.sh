@@ -45,6 +45,7 @@ for f in kernel root.erofs kernel-desktop initrd-x86 harbor-mac video-arm64.so v
   cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
 done
 cp vm/desktop/video/install.sh "$APP/Contents/Resources/vm/video.sh"
+cp vm/desktop/trust.sh "$APP/Contents/Resources/vm/trust.sh"
 # What installs Windows: built by `just windows` (not in git).
 [ -d build/vm/windows ] || { echo "build/vm/windows is missing: run \`just windows\` first" >&2; exit 1; }
 cp -R build/vm/windows "$APP/Contents/Resources/vm/windows"

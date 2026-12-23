@@ -3,7 +3,7 @@
 //
 //   harbor-desktop --name NAME --dir DIR --cpus N --memory MiB --kernel IMAGE --cmdline TEXT --disk PATH
 //                  [--initrd FILE] [--disk PATH]... [--readonly-disk PATH]... [--install-disk PATH]... [--share TAG:PATH]... [--links DIR]
-//                  [--network HOST_IP/PREFIX] [--mac MAC] [--size WIDTHxHEIGHT] [--dpi N] [--refresh HZ]
+//                  [--network HOST_IP/PREFIX] [--peers DIR] [--mac MAC] [--size WIDTHxHEIGHT] [--dpi N] [--refresh HZ]
 //
 // For Windows, --firmware FILE --firmware-vars FILE take the place of --kernel: UEFI firmware, and its own copy of the
 // variables, which it writes to. The devices are then on a PCI bus, and there's no ssh.sock.
@@ -11,7 +11,7 @@
 // DIR gets screen.sock (the app connects to it), ssh.sock (the guest's SSH server, on vsock port 22), and console.log.
 // The disks are /dev/vda, /dev/vdb and so on, in order. What's written to an --install-disk may be lost if the Mac stops,
 // which makes installing much faster: the installation then starts over. --network makes a vmnet network with the Mac at HOST_IP; macOS's
-// DHCP server gives the guest the address after it.
+// DHCP server gives the guest the address after it. --peers is where it and the container VM's network find each other (HarborNet.h).
 // The caller sets DYLD_LIBRARY_PATH to the folder of libMoltenVK.dylib, which virglrenderer loads by name.
 #import "desktop.h"
 #include <arpa/inet.h>
@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
         signal(SIGPIPE, SIG_IGN);
         signal(SIGUSR1, SIG_IGN);  // the power button
         int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0;
-        const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL;
+        const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL, *peers = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
         const char *disk[8], *share[24], *links = NULL;
         bool readonly[8], install[8];
@@ -143,6 +143,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--share") && shares < 24) share[shares++] = value;
             else if (!strcmp(flag, "--links")) links = value;
             else if (!strcmp(flag, "--network")) network = value;
+            else if (!strcmp(flag, "--peers")) peers = value;
             else if (!strcmp(flag, "--mac")) { struct ether_addr *m = ether_aton(value); if (!m) return fail(flag, -1); mac = *m; }
             else if (!strcmp(flag, "--size")) { if (sscanf(value, "%dx%d", &width, &height) != 2) return fail(flag, -1); }
             else if (!strcmp(flag, "--dpi")) dpi = atoi(value);
@@ -173,7 +174,7 @@ int main(int argc, char **argv) {
             char **restart = calloc(argc + 1, sizeof *restart);
             memcpy(restart, argv, argc * sizeof *restart);
             restart[0] = path;
-            struct vm_network net = {.restart = restart, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
+            struct vm_network net = {.restart = restart, .peers = peers, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
             if (!net.mask.s_addr || inet_pton(AF_INET, host, &net.host) != 1) return fail("--network", -1);
             if ((net_fd = vm_network_fork(net)) < 0) return fail("network", errno);
             // The VM starts over as a program of its own: Apple's frameworks don't work in a forked child.

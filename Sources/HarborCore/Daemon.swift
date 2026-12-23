@@ -49,18 +49,18 @@ public enum Daemon {
             }
             let closed = Set((try? await Engine.shared.networkRows())?.filter(\.internal).map(\.name) ?? [])
             let alias = Aliases.assign(all, closed: closed)
-            let webPorts = await web.detect(all, closed: closed)
+            let kubeUp = await Kubernetes.status()?.isRunning == true
+            let k8s = kubeUp ? await Kubernetes.services() ?? [] : []
+            let pods = kubeUp ? await Kubernetes.pods() ?? [] : []
+            let webPorts = await web.detect(all, closed: closed, services: k8s, pods: pods)
             await aliases.apply(alias, web: Aliases.webRedirects(all, aliases: alias, closed: closed, webPorts: webPorts),
-                                https: Aliases.httpsAddresses(all, aliases: alias, closed: closed, webPorts: webPorts))
-            await https.apply(HTTPS.routes(all, closed: closed, webPorts: webPorts))
+                                https: Aliases.httpsAddresses(all, aliases: alias, closed: closed, webPorts: webPorts, services: k8s))
+            await https.apply(HTTPS.routes(all, closed: closed, webPorts: webPorts, services: k8s))
             if webPorts != published {
                 published = webPorts
                 Harbor.writeWebPorts(webPorts)
             }
-            let kubeUp = await Kubernetes.status()?.isRunning == true
-            let k8s = kubeUp ? await Kubernetes.services() ?? [] : []
-            let pods = kubeUp && k8s.contains { $0.clusterIP == nil } ? await Kubernetes.pods() ?? [] : []
-            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods).merging(Desktops.dnsRecords()) { own, _ in own }, networks: network)
+            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods).merging(Desktops.dnsRecords()) { own, _ in own }, networks: network + Desktops.networks())
             ports.sync(all, services: k8s)
             macPorts.sandboxes = Set(all.filter { !Machines.Options(labels: $0.labels).files }.flatMap { $0.networks.map(\.ip) })
             files.watch(FileEvents.sources(all))

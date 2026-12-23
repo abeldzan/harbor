@@ -363,7 +363,7 @@ public enum VM {
         writeHostConfig()
         var args = [
             "--cpus", "\(cpus)", "--memory", "\(memoryMiB)", "--kernel", kernel.path, "--root", rootImage.path, "--disk", disk.path,
-            "--vmnet", "\(hostIP)/\(prefix)", "--vsock", "2377:\(relaySocket)",
+            "--vmnet", "\(hostIP)/\(prefix)", "--peers", Harbor.run.path, "--vsock", "2377:\(relaySocket)",
         ]
         if let agent = sshAgent { args += ["--vsock-connect", "2378:\(agent)"] }
         args += shares.flatMap { ["--share", "\($0.tag):\($0.path)"] }

@@ -36,6 +36,7 @@ copy /y drivers\viogpudo\v*.exe "W:\Program Files\Harbor" || goto fail
 copy /y drivers\Balloon\blnsvr.exe "W:\Program Files\Harbor" || goto fail
 copy /y drivers\viofs\virtiofs.exe "W:\Program Files\Harbor" || goto fail
 copy /y winfsp.msi "W:\Program Files\Harbor" || goto fail
+if exist harbor-ca.crt copy /y harbor-ca.crt "W:\Program Files\Harbor" || goto fail
 if exist gpu xcopy /y /i /q gpu "W:\Program Files\Harbor\gpu" || goto fail
 rem The clock Harbor gives Windows is UTC
 reg load HKLM\installed W:\Windows\System32\config\SYSTEM || goto fail
