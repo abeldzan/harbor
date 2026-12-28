@@ -110,7 +110,8 @@ Hypervisor.framework, and x86 programs are translated by [FEX](https://github.co
   Free guest memory goes back to macOS in 16 KiB pieces, not only whole 2 MiB blocks: a piece is freed and its
   guest access revoked, and the guest's next touch takes it back. And libkrun drops its own mapping of
   guest RAM every 5 seconds, which macOS would otherwise count a second time for every page libkrun touched for
-  I/O.
+  I/O. Links and names with `..` don't lead out of a shared folder: the Mac's side doesn't follow them, only the guest
+  does. Both libraries get these patches.
 - `Sources/HarborCore`: the VM manager, the Docker API client, relays, DNS, Kubernetes.
 - `Sources/Harbor`: the SwiftUI app.
 - `docs`: the homepage and docs (Jekyll, served by GitHub Pages).
