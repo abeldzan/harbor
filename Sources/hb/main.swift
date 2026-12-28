@@ -14,6 +14,8 @@ let usage = """
       hb run NAME COMMAND...           run a command in it
       hb logs NAME [-n LINES]          follow its logs; -n: print the last LINES and stop
       hb open NAME                     open its web page in your browser
+      hb urls [NAME] [-a] [--json]     the addresses containers, Kubernetes services, machines and desktops
+                                       answer on (-a: Kubernetes' own too)
       hb start | stop | restart NAME
       hb rm NAME                       delete a machine or container (a machine's snapshots too)
       hb rename NAME NEW               rename a machine (a desktop once shut down)
@@ -35,6 +37,11 @@ let usage = """
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
                                        --no-gpu is for Windows, which runs in test mode to load Harbor's GPU driver
 
+      hb share DESKTOP FOLDER...       share folders of the Mac with a desktop, which can change what's in them;
+                                       it has them at once, also while it runs
+      hb shares [DESKTOP]              list them, and where the desktop has each
+      hb unshare DESKTOP FOLDER...     stop sharing them; nothing in them is deleted
+
       hb screen DESKTOP [--intent WORDS] [--shot FILE.png] [--wait SECONDS] ACTION
                                        see and use a desktop's screen, Windows' too. Places are pixels of
                                        its picture (at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height))). Harbor shows the
@@ -49,8 +56,8 @@ let usage = """
                                          type TEXT                  as a US keyboard types it
                                          key KEYS...                each one pressed, like ctrl+alt+t enter
       hb mcp                           serve Harbor to AI agents (MCP, on stdin and stdout)
-      hb skill [install [FOLDER]]      the guide for AI agents; install puts it in a skills folder, Claude Code's
-                                       (~/.claude/skills) if left out, for harnesses that don't take it from hb mcp
+      hb skill                         print the guide hb mcp gives them
+      hb version                       which version this is
 
     NAME is a name from hb ls; a pod can also be namespace/name.
     With one machine, hb shell alone opens it. hb ssh is hb shell.
@@ -77,17 +84,18 @@ func docker(_ args: [String]) -> Never {
     fail("can't run \(exe): \(String(cString: strerror(errno)))")
 }
 
-/// The docker CLI against Harbor, quietly, for its exit status.
-@discardableResult
-func dockerStatus(_ args: [String]) -> Int32 {
+/// The docker CLI against Harbor, quietly: its exit status, and what it says went wrong.
+func dockerResult(_ args: [String]) -> (status: Int32, problem: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: Daemon.dockerCLI)
     p.arguments = ["-H", "unix://\(Harbor.socketPath)"] + args
     p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    guard (try? p.run()) != nil else { return -1 }
+    let pipe = Pipe()
+    p.standardError = pipe
+    do { try p.run() } catch { return (-1, "can't run \(Daemon.dockerCLI): \(error)") }
+    let problem = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     p.waitUntilExit()
-    return p.terminationStatus
+    return (p.terminationStatus, problem.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 func everything() async -> [ContainerView] {
@@ -111,37 +119,52 @@ func find(_ name: String, in all: [ContainerView]) -> Target {
     fail("nothing is named \(name). hb ls shows what there is.")
 }
 
-/// Waits for a machine's first-start setup (its user) to finish, starting it if it's stopped.
-func ready(_ t: Target) {
+/// Waits for a machine's first-start setup (its user) to finish, starting it if it's stopped. An offline one leaves its
+/// network then, also when the `hb new` that made it was stopped before.
+func ready(_ t: Target) async {
     if !t.c.isRunning {
         FileHandle.standardError.write(Data("Starting \(t.name)…\n".utf8))
-        guard dockerStatus(["start", t.c.id]) == 0 else { fail("\(t.name) didn't start: hb logs \(t.name) shows why.") }
+        let r = dockerResult(["start", t.c.id])
+        guard r.status == 0 else { fail("\(t.name) didn't start: \(r.problem)") }
     }
-    var said = false
+    let options = Machines.Options(labels: t.c.labels)
+    // Set up (3: not yet); then, where systemd runs it, a moment more at each start until systemctl works. At most half a
+    // minute: where a unit hangs, a shell is what it takes to repair it.
+    let check = #"[ -e /etc/harbor-machine ] || exit 3; [ -z "$HARBOR_SYSTEMD" ] || { end=$(($(date +%s) + 30)); while [ "$(date +%s)" -lt $end ] && case "$(timeout 2 systemctl is-system-running 2>/dev/null)" in ""|offline|unknown|initializing) ;; *) false ;; esac; do sleep 0.1; done; }"#
+    var said = false, down = 0
     for _ in 0..<600 {
-        if dockerStatus(["exec", t.c.id, "test", "-e", "/etc/harbor-machine"]) == 0 { return }
-        if !said { FileHandle.standardError.write(Data("Setting up \(t.name)…\n".utf8)); said = true }
-        sleep(1)
+        let r = dockerResult(["exec", t.c.id, "sh", "-c", check])
+        if r.status == 0 {
+            if !options.network { do { try await Machines.disconnect(t.c.name) } catch { fail("\(t.name) is still on its network: \(error)") } }
+            return
+        }
+        // Docker can't run the check: the machine is down, or paused while it's copied for a snapshot. Down for a moment is
+        // a restart.
+        down = r.status == 3 || r.problem.contains("is paused") ? 0 : down + 1
+        if down == 10 { fail("\(t.name) isn't running any more: \(r.problem)\(options.temporary ? "" : "\nhb logs \(t.name) shows what happened.")") }
+        if r.status == 3, !said { FileHandle.standardError.write(Data("Setting up \(t.name)… (hb logs \(t.name) shows how it goes)\n".utf8)); said = true }
+        try? await Task.sleep(for: .seconds(1))
     }
     fail("\(t.name) is still setting up: hb logs \(t.name) shows how far it got.")
 }
 
 /// A shell in it: a machine's as the user, in their home; else bash, or sh.
-func shell(_ t: Target) -> Never {
+func shell(_ t: Target) async -> Never {
+    let terminal = isatty(0) == 1  // hb dev < setup.sh runs the script
     if t.kind == .machine {
-        ready(t)
-        docker(Machines.shell(t.c.name))
+        await ready(t)
+        docker(Machines.shell(t.c.name, terminal: terminal))
     }
     guard t.c.isRunning else { fail("\(t.name) isn't running: hb start \(t.name)") }
     // An image with no sh (distroless) can't open a shell; `hb debug NAME` brings one along.
-    docker(["exec", "-it", "-e", "TERM=xterm-256color", t.c.id, "sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"])
+    docker(["exec", terminal ? "-it" : "-i", "-e", "TERM=xterm-256color", t.c.id, "sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"])
 }
 
 /// A command in it: in a machine as the user, from their home.
-func run(_ t: Target, _ command: [String]) -> Never {
+func run(_ t: Target, _ command: [String]) async -> Never {
     var exec = ["exec", isatty(0) == 1 && isatty(1) == 1 ? "-it" : "-i"]
     if t.kind == .machine {
-        ready(t)
+        await ready(t)
         exec += ["-u", NSUserName(), "-w", "/home/\(NSUserName())"]
     } else if !t.c.isRunning {
         fail("\(t.name) isn't running: hb start \(t.name)")
@@ -149,11 +172,23 @@ func run(_ t: Target, _ command: [String]) -> Never {
     docker(exec + [t.c.id] + command)
 }
 
-/// `-n LINES` in args: logs print the last LINES and stop instead of following.
-func lines(_ args: [String]) -> Int? {
-    guard let k = args.firstIndex(of: "-n"), k + 1 < args.count, let n = Int(args[k + 1]), n > 0 else { return nil }
-    return n
+/// Takes `flag VALUE` out of args.
+func take(_ flag: String, from args: inout [String]) -> String? {
+    guard let k = args.firstIndex(of: flag) else { return nil }
+    guard k + 1 < args.count else { fail("\(flag) needs a value after it: hb help shows it.") }
+    defer { args.removeSubrange(k...k + 1) }
+    return args[k + 1]
 }
+
+/// The flags each command takes, and how many names. Any other is a mistake that would do something else than asked: a
+/// misspelled --no-files makes a machine with the Mac's files. Not run, debug, screen or mcp, which read their own.
+let takes: [String: (flags: Set<String>, names: Int)] = [
+    "ls": (["-a", "--json"], 0), "urls": (["-a", "--json"], 1), "shell": ([], 1), "logs": ([], 1), "open": ([], 1),
+    "start": ([], 1), "stop": ([], 1), "restart": ([], 1), "rm": (["-f", "--force"], 1), "rename": ([], 2),
+    "snapshot": ([], 2), "snapshots": ([], 1), "rollback": ([], 2), "new": (["--intel", "--temp", "--no-files", "--offline"], 2),
+    "new --desktop": (["--desktop", "--intel", "--no-gpu"], 2), "share": ([], .max), "unshare": ([], .max), "shares": ([], 1),
+    "skill": ([], 0), "version": ([], 0),
+]
 
 /// A machine's options in words: temporary, no files, offline.
 func describe(_ o: Machines.Options) -> [String] {
@@ -192,12 +227,12 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
     switch command {
     case "shell":
         await ready()
-        become(Desktops.shell(d))
+        become(Desktops.shell(d, terminal: isatty(0) == 1))
     case "run":
         await ready()
         become(Desktops.shell(d, command: args, terminal: isatty(0) == 1 && isatty(1) == 1))
     case "logs":
-        become(("/usr/bin/tail", (lines(args).map { ["-n", "\($0)"] } ?? ["-n", "200", "-F"]) + [Desktops.log(d).path]))
+        become(("/usr/bin/tail", (tail.map { ["-n", "\($0)"] } ?? ["-n", "200", "-F"]) + [Desktops.log(d).path]))
     case "start":
         await start()
         print("\(d.name): started")
@@ -208,7 +243,10 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         await Desktops.stop(d)
         await start()
         print("\(d.name): restarted")
+    case "snapshot", "snapshots", "rollback":
+        fail("\(d.name) is a desktop: only machines have snapshots.")
     case "rm":
+        if snapshot != nil { fail("\(d.name) is a desktop: only machines have snapshots. Nothing was deleted.") }
         if !args.contains("-f"), !args.contains("--force") {
             guard isatty(0) == 1 else { fail("deleting a machine asks first; hb rm -f \(d.name) doesn't.") }
             print("Delete the machine \(d.name)? Its disk, with everything on it, is deleted. [y/N] ", terminator: "")
@@ -224,6 +262,15 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         fail("\(d.name) is a desktop: open it in Harbor.")
     }
     exit(0)
+}
+
+/// The desktop `hb share`, `shares` and `unshare` name.
+func sharing(_ name: String) async -> Desktop {
+    if let d = desktops.first(where: { $0.name == name }) { return d }
+    if Daemon.isSocketLive(), (try? await Engine.shared.containers())?.contains(where: { $0.name == name }) == true {
+        fail("\(name) isn't a desktop. A machine has the Mac's /Users and /Volumes unless made with --no-files; a container gets folders with docker run -v.")
+    }
+    fail("no desktop is named \(name). hb ls shows what there is.")
 }
 
 func newDesktop(_ name: String, _ id: String, x86: Bool, gpu: Bool) async {
@@ -247,12 +294,29 @@ setlinebuf(stdout)  // progress lines in order with stderr's, through a pipe too
 var args = Array(CommandLine.arguments.dropFirst())
 let command = args.isEmpty ? "help" : args.removeFirst()
 
-let verbs = ["ssh": "shell", "sh": "shell", "exec": "run", "log": "logs", "delete": "rm"]
+let verbs = ["ssh": "shell", "sh": "shell", "exec": "run", "log": "logs", "delete": "rm", "list": "ls", "ps": "ls", "create": "new", "--version": "version"]
+let verb = verbs[command] ?? command
+if takes[verb] != nil || ["run", "debug", "screen", "mcp"].contains(verb), ["--help", "-h"].contains(args.first) {
+    print(usage)
+    exit(0)
+}
+/// `hb logs -n LINES`: print the last LINES and stop instead of following.
+let tail: Int? = (verb == "logs" ? take("-n", from: &args) : nil).map {
+    guard let n = Int($0), n > 0 else { fail("-n takes a number of lines, like -n 50.") }
+    return n
+}
+/// `hb rm NAME --snapshot SNAPSHOT`
+let snapshot = verb == "rm" ? take("--snapshot", from: &args) : nil
+if let ok = takes[verb == "new" && args.contains("--desktop") ? "new --desktop" : verb] {
+    if let flag = args.first(where: { $0.hasPrefix("-") && !ok.flags.contains($0) }) { fail("hb \(command) has no \(flag) here: hb help shows what it takes.") }
+    let names = args.filter { !$0.hasPrefix("-") }
+    if names.count > ok.names { fail("hb \(command) doesn't take \(names[ok.names]): hb help shows what it takes.") }
+}
 let desktops = Desktops.list()
 if let name = args.first(where: { !$0.hasPrefix("-") }), let d = desktops.first(where: { $0.name == name }),
-   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete", "rename"].contains(command) {
+   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete", "rename", "snapshot", "snapshots", "rollback"].contains(command) {
     if command == "run" || command == "exec", args.count < 2 { fail("hb run NAME COMMAND...") }
-    await desktop(d, verbs[command] ?? command, Array(args.drop { $0 != name }.dropFirst()) + args.prefix { $0 != name })
+    await desktop(d, verb, Array(args.drop { $0 != name }.dropFirst()) + args.prefix { $0 != name })
 } else if let d = desktops.first(where: { $0.name == command }) {
     await desktop(d, args.isEmpty ? "shell" : "run", args)
 }
@@ -260,6 +324,9 @@ if let name = args.first(where: { !$0.hasPrefix("-") }), let d = desktops.first(
 switch command {
 case "help", "-h", "--help":
     print(usage)
+
+case "version", "--version":
+    print("hb \(Harbor.version)")
 
 case "ls", "list", "ps":
     let all = await everything()
@@ -310,7 +377,7 @@ case "shell", "ssh", "sh":
         }
         t = Target(c: machines[0], kind: .machine)
     }
-    shell(t)
+    await shell(t)
 
 case "debug":
     var context: String?
@@ -399,16 +466,8 @@ case "screen":
     } catch { fail("\(error)") }
 
 case "skill":
-    guard args.first == "install" else { print(Skill.text); break }
-    let file = args.count > 1
-        ? URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath).appendingPathComponent("harbor/SKILL.md")
-        : Skill.claudeCode
-    do {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Skill.text.write(to: file, atomically: true, encoding: .utf8)
-    } catch { fail("can't write \(file.path): \(error)") }
-    print("Installed: \(file.path). Sessions started from now on have it.")
-    if args.count == 1 { print("Claude Code 2.1.331 and later also take it from hb mcp, as harbor:harbor: with both, it shows up twice.") }
+    guard args.isEmpty else { fail("there's nothing to install: hb mcp gives agents the skill itself.") }
+    print(Skill.text)
 
 case "mcp":
     guard let hb = Bundle.main.executablePath else { fail("can't find hb itself.") }
@@ -416,12 +475,12 @@ case "mcp":
 
 case "run", "exec":
     guard args.count >= 2 else { fail("hb run NAME COMMAND...") }
-    run(find(args[0], in: await everything()), Array(args.dropFirst()))
+    await run(find(args[0], in: await everything()), Array(args.dropFirst()))
 
 case "logs", "log":
     guard let name = args.first else { fail("hb logs NAME") }
     let id = find(name, in: await everything()).c.id
-    docker(lines(args).map { ["logs", "--tail", "\($0)", id] } ?? ["logs", "-f", "--tail", "200", id])
+    docker(tail.map { ["logs", "--tail", "\($0)", id] } ?? ["logs", "-f", "--tail", "200", id])
 
 case "open":
     guard let name = args.first else { fail("hb open NAME") }
@@ -433,6 +492,64 @@ case "open":
     print(url.absoluteString)
     _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: [url.absoluteString])
 
+case "urls":
+    let name = args.first { !$0.hasPrefix("-") }
+    var all = await everything()
+    let web = Harbor.readWebPorts()
+    for k in all.indices { all[k].webPort = web[all[k].id] }
+    let closed: Set<String>
+    do { closed = Set(try await Engine.shared.networkRows().filter(\.internal).map(\.name)) } catch { fail("\(error)") }
+    var services: [ServiceRow] = []
+    if await Kubernetes.status()?.isRunning == true {
+        if let s = await Kubernetes.services() { services = s } else { FileHandle.standardError.write(Data("hb: Kubernetes doesn't answer, so its services are left out.\n".utf8)) }
+    }
+    typealias Row = (name: String, port: String, urls: [String])
+    func rows(_ name: String, _ urls: [(port: String, urls: [String])]) -> [Row] { urls.map { (name, $0.port, $0.urls) } }
+    let own = all.filter { c in !c.isKubernetes && (name.map { c.name == $0 || $0.count >= 4 && c.id.hasPrefix($0) } ?? true) }.sorted { $0.name < $1.name }
+    let on = desktops.filter { (name == nil || $0.name == name) && Desktops.runningPID($0) != nil }
+    let asked = services.filter { s in name.map { s.name == $0 || s.id == $0 } ?? (!s.isSystem || args.contains("-a")) }.sorted { $0.id < $1.id }
+    let groups: [(title: String, kind: String, rows: [Row])] = [
+        ("MACHINES", "machine", own.filter { $0.machine != nil }.flatMap { rows($0.name, $0.urls(closed: closed)) } + on.flatMap { rows($0.name, [("any", [$0.domain])]) }),
+        ("CONTAINERS", "container", own.filter { $0.machine == nil }.flatMap { rows($0.name, $0.urls(closed: closed)) }),
+        ("SERVICES", "service", asked.flatMap { rows($0.id, $0.urls(webPorts: web)) }),
+    ].filter { !$0.rows.isEmpty }
+    if groups.isEmpty {
+        if let name { fail("nothing that answers is named \(name): it's stopped, has no network, or isn't there. hb urls shows what answers.") }
+        if !args.contains("--json") { print("Nothing answers: no container, service, machine or desktop is running.") }
+    }
+    if args.contains("--json") {
+        print(String(decoding: JSON.encode(groups.flatMap { g in
+            g.rows.map { ["kind": g.kind, "name": $0.name, "port": $0.port, "urls": $0.urls] as [String: Any] }
+        }), as: UTF8.self))
+        break
+    }
+    for (k, g) in groups.enumerated() {
+        if k > 0 { print() }
+        table(g.title, g.rows.map { [$0.name, $0.port, $0.urls.joined(separator: "  ")] })
+    }
+
+case "share", "unshare":
+    guard args.count >= 2 else { fail("hb \(command) DESKTOP FOLDER...") }
+    var d = await sharing(args[0])
+    do {
+        let folders = Array(args.dropFirst())
+        let paths = try command == "share" ? d.share(folders) : d.unshare(folders)
+        try Desktops.save(d)
+        for path in paths {
+            if command == "unshare" { print("\(path): no longer shared with \(d.name)") }
+            else if let tag = Desktops.shareTags(d).first(where: { $0.path == path })?.tag { print("\(path): \(Desktops.sharePlace(d, tag)) in \(d.name)") }
+        }
+    } catch { fail("\(error)") }
+
+case "shares":
+    var of = desktops
+    if let name = args.first { of = [await sharing(name)] }
+    let rows = of.flatMap { d in
+        (d.sharesFiles ? ["/Users", "/Volumes"].map { [d.name, $0, $0] } : []) + Desktops.shareTags(d).map { [d.name, $0.path, Desktops.sharePlace(d, $0.tag)] }
+    }
+    if rows.isEmpty { print("No shared folders: hb share \(args.first ?? "DESKTOP") FOLDER shares one.") }
+    table("SHARED FOLDERS", rows)
+
 case "start", "stop", "restart":
     guard let name = args.first else { fail("hb \(command) NAME") }
     let t = find(name, in: await everything())
@@ -443,18 +560,18 @@ case "start", "stop", "restart":
         // shortcut: one stopped another way (docker stop, the VM's) leaves that image; clean up in remove's way if that shows up.
         do { try await Machines.remove(t.name) } catch { fail("\(t.name) didn't stop: \(error)") }
     } else {
-        guard dockerStatus([command, t.c.id]) == 0 else { fail("\(t.name) didn't \(command): hb logs \(t.name) shows why.") }
+        let r = dockerResult([command, t.c.id])
+        guard r.status == 0 else { fail("\(t.name) didn't \(command): \(r.problem)") }
     }
     print("\(t.name): \(temporary ? "stopped and deleted, as it was temporary" : command == "stop" ? "stopped" : command == "start" ? "started" : "restarted")")
 
 case "rm", "delete":
-    if let k = args.firstIndex(of: "--snapshot") {
-        guard k > 0, k + 1 < args.count else { fail("hb rm NAME --snapshot SNAPSHOT") }
-        do { try await Machines.deleteSnapshots(args[0], tag: args[k + 1]) } catch { fail("\(error)") }
-        print("\(args[0]): snapshot \(args[k + 1]) deleted")
+    guard let name = args.first(where: { !$0.hasPrefix("-") }) else { fail("hb rm NAME [--snapshot SNAPSHOT]") }
+    if let snapshot {
+        do { try await Machines.deleteSnapshots(name, tag: snapshot) } catch { fail("\(error)") }
+        print("\(name): snapshot \(snapshot) deleted")
         break
     }
-    guard let name = args.first(where: { !$0.hasPrefix("-") }) else { fail("hb rm NAME") }
     let all = await everything()
     // A temporary machine is gone once it stops; its snapshots stay until this.
     if !all.contains(where: { $0.name == name }), let s = try? await Machines.snapshots(name), !s.isEmpty {
@@ -466,14 +583,15 @@ case "rm", "delete":
     notForPods(t, "delete")
     if t.kind == .machine, !args.contains("-f"), !args.contains("--force") {
         guard isatty(0) == 1 else { fail("deleting a machine asks first; hb rm -f \(t.name) doesn't.") }
-        print("Delete the machine \(t.name)? Everything in it outside /Users and /Volumes is deleted. [y/N] ", terminator: "")
+        print("Delete the machine \(t.name)? Everything in it outside /Users and /Volumes is deleted, and its snapshots. [y/N] ", terminator: "")
         guard readLine()?.lowercased().hasPrefix("y") == true else { exit(1) }
     }
     if t.kind == .machine {
         do { try await Machines.remove(t.name) } catch { fail("couldn't delete \(t.name): \(error)") }
         do { try await Machines.deleteSnapshots(t.name) } catch { fail("\(t.name) is deleted, but not its snapshots: \(error)") }
     } else {
-        guard dockerStatus(["rm", "-f", t.c.id]) == 0 else { fail("couldn't delete \(t.name).") }
+        let r = dockerResult(["rm", "-f", t.c.id])
+        guard r.status == 0 else { fail("couldn't delete \(t.name): \(r.problem)") }
     }
     print("\(t.name): deleted")
 
@@ -500,7 +618,7 @@ case "rollback":
     guard let name = args.first else { fail("hb rollback NAME [SNAPSHOT]") }
     if let c = await everything().first(where: { $0.name == name }), c.machine == nil { fail("\(name) isn't a machine: only machines have snapshots.") }
     do { print("\(name): back to snapshot \(try await Machines.rollback(name, to: args.dropFirst().first))") } catch { fail("\(error)") }
-    ready(find(name, in: await everything()))
+    await ready(find(name, in: await everything()))
 
 case "new", "create":
     guard let name = args.first, !name.hasPrefix("-") else { fail("hb new NAME [DISTRO] [--intel] [--temp] [--no-files] [--offline]") }
@@ -518,15 +636,15 @@ case "new", "create":
     let what = ((intel || distro.x86Only ? ["Intel"] : []) + describe(options)).joined(separator: ", ")
     print("Making \(name), \(distro.name)\(what.isEmpty ? "" : " (\(what))")…")
     do { try await Machines.create(name: name, distro: distro, x86: intel, options: options) } catch { fail("\(error)") }
-    ready(find(name, in: await everything()))
-    if !options.network { do { try await Machines.disconnect(name) } catch { fail("\(name) is still on its network: \(error)") } }
+    await ready(find(name, in: await everything()))
     print("Ready. hb shell \(name) opens it\(options.network ? "; it's also \(name).\(Harbor.domain)" : "")\(options.temporary ? ". hb stop \(name) deletes it" : "").")
 
 default:
     // hb MACHINE [COMMAND...]: a machine's name works as a command of its own.
+    guard Daemon.isSocketLive() else { fail("there's no \(command) command, and Harbor isn't running, so no machine either. hb help shows the commands.") }
     if let m = await everything().first(where: { $0.machine != nil && $0.name == command }) {
         let t = Target(c: m, kind: .machine)
-        if args.isEmpty { shell(t) } else { run(t, args) }
+        if args.isEmpty { await shell(t) } else { await run(t, args) }
     }
     FileHandle.standardError.write(Data("hb: there's no \(command) command.\n\n\(usage)\n".utf8))
     exit(2)

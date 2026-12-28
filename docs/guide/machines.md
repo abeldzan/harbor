@@ -39,6 +39,23 @@ Add `--intel` to make an x86-64 one. It runs [through translation]({{ '/guide/in
 
 A web server in a machine called `dev` is at `dev.harbor.local`, on the port it listens on.
 
+## Services
+
+systemd runs a machine, so `systemctl` works and the services you enable start with it. In a machine called `dev`:
+
+```sh
+sudo apt install -y nginx
+sudo systemctl enable --now nginx
+```
+
+nginx is at `dev.harbor.local`, and is back after `hb stop dev` and `hb start dev`. `hb logs dev` shows the machine start; `sudo journalctl -u nginx` shows what a service says.
+
+These have no systemd, so start services by hand in them:
+
+- Alpine machines, as Alpine doesn't use it.
+- [Sandboxes](#sandboxes) made with `--no-files`: systemd needs a permission they don't get, to write to its own cgroups (Linux's groups of processes).
+- Machines made before Harbor had it, and their snapshots. Make a new machine to get it.
+
 ## Sandboxes
 
 For code you don't trust, from a download or an AI agent, a machine can be kept apart from your Mac:
@@ -50,7 +67,7 @@ hb new try alpine --temp --no-files --offline
 | Option | What it does |
 |---|---|
 | `--temp` | It's deleted when it stops |
-| `--no-files` | Your Mac's `/Users` and `/Volumes` aren't in it, and its servers that listen only on `127.0.0.1` don't answer it |
+| `--no-files` | Your Mac's `/Users` and `/Volumes` aren't in it, and its servers that listen only on `127.0.0.1` don't answer it. It has no systemd |
 | `--offline` | Once it's set up, it has no network: it reaches nothing, and nothing reaches it. Install what it needs before, in a machine without this |
 
 `hb ls` shows which a machine has.
@@ -71,6 +88,6 @@ and deleting the machine deletes them all.
 
 ## What it is not
 
-Machines are containers underneath, so they have no systemd. When you need services or a screen, make [a desktop]({{ '/guide/desktops/' | relative_url }}), which is a VM of its own.
+Machines are containers underneath: they share one Linux kernel, and can't mount disks or load kernel modules. When you need that or a screen, make [a desktop]({{ '/guide/desktops/' | relative_url }}), which is a VM of its own.
 
 Deleting a machine deletes everything in it except what lives in `/Users` and `/Volumes`, which is on your Mac.

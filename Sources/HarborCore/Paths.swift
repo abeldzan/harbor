@@ -4,7 +4,7 @@ public enum Harbor {
     public static let name = "harbor"
     /// Every container gets `<name>.harbor.local`; compose services also get `<service>.<project>.harbor.local`.
     public static let domain = "harbor.local"
-    public static let version = "0.1.3"
+    public static let version = "0.1.4"
 
     /// The app's Resources folder. Bundle.main has none for hb, which runs as /usr/local/bin/hb, a link into the app.
     static var resources: URL {
@@ -14,6 +14,7 @@ public enum Harbor {
     public static var root: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".harbor")
     }
+    static var run: URL { root.appendingPathComponent("run") }
     public static var socketPath: String { root.appendingPathComponent("run/docker.sock").path }
     public static var logFile: URL { root.appendingPathComponent("harbord.log") }
 

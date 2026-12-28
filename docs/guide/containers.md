@@ -41,3 +41,16 @@ Point at a project's heading to start, stop or delete all its containers. Right-
 Press <kbd>⌥⌘A</kbd> for the Activity window: everything running, and what it uses.
 
 {% include shot.html name="activity" height="784" alt="The Activity window listing running containers with their CPU and memory" %}
+
+## From the keyboard
+
+| Keys | What they do |
+| --- | --- |
+| <kbd>⌘1</kbd> to <kbd>⌘9</kbd> | Go to a section, in the sidebar's order |
+| <kbd>⌥⌘F</kbd> | Search the list |
+| <kbd>⌥⌘1</kbd> to <kbd>⌥⌘5</kbd> | Info, Stats, Logs, Terminal and Files of the container shown |
+| <kbd>⌥⌘R</kbd> | Restart it |
+| <kbd>⌥⌘O</kbd> | Open it in the browser |
+| <kbd>⌫</kbd> | Delete what is selected, after asking |
+
+In Logs, scrolling up pauses following so that you can read, and scrolling back to the end resumes it.

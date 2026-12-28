@@ -39,6 +39,8 @@ Another program has it, often a second Docker app. Find it:
 lsof -nP -iTCP:8080 -sTCP:LISTEN
 ```
 
+Once that program is gone, the port answers within half a minute, without restarting the container.
+
 You can also use [the container's name]({{ '/guide/names/' | relative_url }}), which needs no published port.
 
 ## A container is killed with code 137
@@ -57,6 +59,7 @@ Choose **Restart Linux VM…** from the menu bar icon. Running containers stop, 
 
 ## Known limits
 
-- Machines have no systemd. [Desktops]({{ '/guide/desktops/' | relative_url }}) do.
+- Alpine machines, [sandboxes]({{ '/guide/machines/' | relative_url }}#sandboxes) without your files, and machines made before Harbor had it have no systemd: `systemctl` doesn't work in them. Make a new machine to get it.
+- In a machine, `systemd-resolved` is off, because Harbor does the names.
 - Intel Macs aren't supported.
 - Debuggers can't follow translated x86 programs.

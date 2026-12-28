@@ -35,6 +35,7 @@ public enum MCP {
         For an app that is still opening or a page still loading, desktop_screenshot with wait answers once it has, rather than sleeping. \
         In a Linux desktop, run \
         is quicker than clicking for anything a command does.
+        urls gives the addresses of what runs, and share_folder gives a desktop a folder of the Mac.
         guide returns the whole guide to Harbor: read it before working with desktops, sandboxes, or addresses and ports.
         """
 
@@ -42,6 +43,16 @@ public enum MCP {
     static func name(_ a: [String: Any]) throws -> String {
         guard let n = a["name"] as? String, !n.isEmpty, !n.hasPrefix("-") else { throw Bad(message: "name: give a name from list.") }
         return n
+    }
+
+    /// An argument that a tool passed over would be one an agent counts on: a sandbox that has the Mac's files.
+    static func check(_ arguments: [String: Any], for tool: Tool) throws {
+        for (key, value) in arguments {
+            guard let property = tool.properties[key] as? [String: Any] else {
+                throw Bad(message: "\(key): \(tool.name) has no such argument. It takes: \(tool.properties.keys.sorted().joined(separator: ", ")).")
+            }
+            if property["type"] as? String == "boolean", !(value is Bool) { throw Bad(message: "\(key): true or false, without quotes.") }
+        }
     }
 
     static func place(_ a: [String: Any], _ x: String = "x", _ y: String = "y") throws -> [String] {
@@ -66,8 +77,15 @@ public enum MCP {
     }
 
     static func power(_ verb: String, _ what: String) -> Tool {
-        Tool(name: verb, description: what, annotations: changes) { ([verb, try name($0)], 120) }
+        Tool(name: verb, description: what, annotations: changes) { ([verb, try name($0)], 700) }  // Windows gets ten minutes to shut down
     }
+
+    static func folder(_ a: [String: Any]) throws -> String {
+        // hb takes a relative path from its own folder, which an agent doesn't know.
+        guard let f = a["folder"] as? String, f.hasPrefix("/") || f.hasPrefix("~") else { throw Bad(message: "folder: give its whole path on the Mac.") }
+        return f
+    }
+    static let folderProperties: [String: Any] = ["name": placeProperties["name"]!, "folder": ["type": "string", "description": "Its whole path on the Mac."]]
 
     static let tools: [Tool] = [
         Tool(name: "guide", description: "How Harbor works and how to use these tools well: machines, sandboxes and snapshots, addresses and ports (the Mac's included), and desktops' screens.",
@@ -92,6 +110,12 @@ public enum MCP {
             let lines = max((a["lines"] as? NSNumber)?.intValue ?? 200, 1)
             return (["logs", try name(a), "-n", "\(lines)"], 60)
         },
+        Tool(name: "urls",
+             description: "The addresses that containers, Kubernetes services, machines and desktops answer on from the Mac, a line a port: URLs for the port that serves web pages, host:port for the others. Only what runs.",
+             properties: ["name": ["type": "string", "description": "Only this one: a name from list, or a service, also as namespace/name."],
+                          "all": ["type": "boolean", "description": "Include Kubernetes' own services."]], required: [], annotations: readOnly) { a in
+            (["urls"] + (a["name"] == nil ? [] : [try name(a)]) + (a["all"] as? Bool == true ? ["-a"] : []), 60)
+        },
         power("start", "Start a machine or container."),
         power("stop", "Stop a machine or container."),
         power("restart", "Restart a machine, container or pod."),
@@ -103,7 +127,7 @@ public enum MCP {
                           "distro": ["type": "string", "enum": Machines.distros.map(\.id), "description": "ubuntu if left out."],
                           "intel": ["type": "boolean", "description": "Run it as x86-64 (translated, slower)."],
                           "temporary": ["type": "boolean", "description": "Deleted when it stops (its snapshots stay)."],
-                          "files": ["type": "boolean", "description": "The Mac's /Users and /Volumes in it (default true)."],
+                          "files": ["type": "boolean", "description": "The Mac's /Users and /Volumes in it (default true). Without them it has no systemd."],
                           "network": ["type": "boolean", "description": "A network once it's set up (default true). Without, it reaches nothing and nothing reaches it."]],
              annotations: changes) { a in
             var args = ["new", try name(a)]
@@ -129,9 +153,19 @@ public enum MCP {
              properties: ["name": nameProperty], required: [], annotations: readOnly) { a in
             (["snapshots"] + (a["name"] == nil ? [] : [try name(a)]), 60)
         },
+        Tool(name: "share_folder",
+             description: "Share a folder of the Mac with a desktop, and say where the desktop has it. It has it at once, also while it runs, and can change what's in it.",
+             properties: folderProperties, required: ["name", "folder"], annotations: changes) { (["share", try name($0), try folder($0)], 30) },
+        Tool(name: "shared_folders", description: "The Mac's folders a desktop has, or every desktop's, and where it has each.",
+             properties: ["name": placeProperties["name"]!], required: [], annotations: readOnly) { a in
+            (["shares"] + (a["name"] == nil ? [] : [try name(a)]), 30)
+        },
+        Tool(name: "unshare_folder", description: "Stop sharing a folder of the Mac with a desktop. Nothing in it is deleted.",
+             properties: folderProperties, required: ["name", "folder"], annotations: changes) { (["unshare", try name($0), try folder($0)], 30) },
         Tool(name: "desktop_screenshot",
              description: "A picture of a desktop's screen, Linux's or Windows', at most \(Int(DesktopControl.largest.width))×\(Int(DesktopControl.largest.height)). "
-                 + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture.",
+                 + "Places for the other desktop_ tools are its pixels. With region, a part of it up close, from the screen's own pixels, for text too small to read; places stay those of the whole picture. "
+                 + "It takes a fraction of a second, but a client may hold it until commands sent in the same message end: call it by itself, or run a slow command in the background.",
              properties: ["name": placeProperties["name"]!,
                           "region": ["type": "array", "items": ["type": "integer"], "minItems": 4, "maxItems": 4,
                                      "description": "x, y, width, height in the whole picture."],
@@ -218,7 +252,7 @@ public enum MCP {
             return result(["protocolVersion": versions.contains(asked) ? asked : versions[0], "capabilities": capabilities,
                            "serverInfo": serverInfo, "instructions": instructions])
         // The guide as a skill (MCP's Skills extension, io.modelcontextprotocol/skills): clients that take skills
-        // from servers load it by themselves. Others have the guide tool, and `hb skill install`.
+        // from servers load it by themselves. Others have the guide tool.
         case "skills/list":
             return result(["skills": [Skill.entry]])
         case "skills/get":
@@ -239,7 +273,9 @@ public enum MCP {
         case "tools/call":
             guard let tool = tools.first(where: { $0.name == params["name"] as? String }) else { return error(-32602, "no such tool") }
             do {
-                var (args, timeout) = try tool.command(params["arguments"] as? [String: Any] ?? [:])
+                let arguments = (params["arguments"] as? [String: Any] ?? [:]).filter { !($0.value is NSNull) }
+                try check(arguments, for: tool)
+                var (args, timeout) = try tool.command(arguments)
                 let picture = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString).png")
                 args = args.map { $0 == MCP.picture ? picture.path : $0 }
                 defer { try? FileManager.default.removeItem(at: picture) }
@@ -279,7 +315,7 @@ public enum MCP {
         let limit = 60_000
         if out.count > limit { out = "(cut: only the last \(limit) characters)\n" + out.suffix(limit) }
         // The docker CLI can exit 0 when stopped, so the clock says whether it ran out of time; 124 as timeout(1) says it.
-        if Date().timeIntervalSince(started) >= timeout { return (124, out + "\n(stopped after \(Int(timeout)) seconds)") }
+        if Date().timeIntervalSince(started) >= timeout { return (124, out + "\n(cut off after \(Int(timeout)) seconds: what it started may still be going)") }
         return (p.terminationStatus, out)
     }
 

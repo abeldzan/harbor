@@ -49,22 +49,24 @@ public enum Daemon {
             }
             let closed = Set((try? await Engine.shared.networkRows())?.filter(\.internal).map(\.name) ?? [])
             let alias = Aliases.assign(all, closed: closed)
-            let webPorts = await web.detect(all, closed: closed)
+            let kubeUp = await Kubernetes.status()?.isRunning == true
+            let k8s = kubeUp ? await Kubernetes.services() ?? [] : []
+            let pods = kubeUp ? await Kubernetes.pods() ?? [] : []
+            // First, as programs connect right away: what comes after takes seconds.
+            macPorts.sandboxes = Set(all.filter { !Machines.Options(labels: $0.labels).files }.flatMap { $0.networks.map(\.ip) })
+            ports.sync(all, services: k8s)
+            let webPorts = await web.detect(all, closed: closed, services: k8s, pods: pods)
             await aliases.apply(alias, web: Aliases.webRedirects(all, aliases: alias, closed: closed, webPorts: webPorts),
-                                https: Aliases.httpsAddresses(all, aliases: alias, closed: closed, webPorts: webPorts))
-            await https.apply(HTTPS.routes(all, closed: closed, webPorts: webPorts))
+                                https: Aliases.httpsAddresses(all, aliases: alias, closed: closed, webPorts: webPorts, services: k8s))
+            // Once the VM has the rules for them: a connection to an alias without one hangs.
+            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods).merging(Desktops.dnsRecords()) { own, _ in own }, networks: network + Desktops.networks())
+            await https.apply(HTTPS.routes(all, closed: closed, webPorts: webPorts, services: k8s))
             if webPorts != published {
                 published = webPorts
                 Harbor.writeWebPorts(webPorts)
             }
-            let kubeUp = await Kubernetes.status()?.isRunning == true
-            let k8s = kubeUp ? await Kubernetes.services() ?? [] : []
-            let pods = kubeUp && k8s.contains { $0.clusterIP == nil } ? await Kubernetes.pods() ?? [] : []
-            dns.update(records: DNSServer.records(all, aliases: alias.mapValues(\.alias), closed: closed, services: k8s, pods: pods).merging(Desktops.dnsRecords()) { own, _ in own }, networks: network)
-            ports.sync(all, services: k8s)
-            macPorts.sandboxes = Set(all.filter { !Machines.Options(labels: $0.labels).files }.flatMap { $0.networks.map(\.ip) })
             files.watch(FileEvents.sources(all))
-            await https.trust(all)  // last: it copies files, and names and ports matter first
+            await https.trust(all)  // last: it copies files
         }
         withExtendedLifetime(socket) {}
     }

@@ -46,6 +46,8 @@ enum WindowsSetup {
             let to = ["startnet.cmd", "winpeshl.ini"].contains(name) ? "/Windows/System32" : "/harbor"
             added.append("\(guest.appendingPathComponent(name).path)=\(to)/\(name)")
         }
+        // shortcut: it's the authority of now; one made later (Harbor's VM starting over) isn't trusted in this Windows.
+        if fm.fileExists(atPath: HTTPS.authorityFile.path) { added.append("\(HTTPS.authorityFile.path)=/harbor/harbor-ca.crt") }
         let drivers = files.appendingPathComponent("drivers")
         for driver in try fm.contentsOfDirectory(atPath: drivers.path) {
             let from = drivers.appendingPathComponent(driver)

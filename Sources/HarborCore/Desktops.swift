@@ -32,6 +32,37 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var systemName: String { Desktops.systems.first { $0.id == system }?.name ?? system }
 }
 
+extension Desktop {
+    private static func full(_ folder: String) -> String { URL(fileURLWithPath: (folder as NSString).expandingTildeInPath).standardizedFileURL.path }
+
+    /// Adds folders of the Mac to `shares` (`Desktops.save` gives them to it). Returns their paths there.
+    public mutating func share(_ folders: [String]) throws -> [String] {
+        var all = shares ?? [], paths: [String] = []
+        for path in folders.map(Self.full) {
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue else { throw VM.Failure("There is no folder \(path).") }
+            let had = all.first { Self.full($0) == path }
+            if had == nil { all.append(path) }
+            paths.append(had ?? path)
+        }
+        shares = all
+        return paths
+    }
+
+    /// Takes folders out of `shares`, each by its path or by the name the desktop has it by. Returns their paths.
+    public mutating func unshare(_ folders: [String]) throws -> [String] {
+        let tags = Desktops.shareTags(self)
+        let paths = try folders.map { folder in
+            guard let share = tags.first(where: { Self.full($0.path) == Self.full(folder) }) ?? tags.first(where: { $0.tag == folder }) else {
+                throw VM.Failure("\(name) doesn't share \(folder).")
+            }
+            return share.path
+        }
+        shares = tags.map(\.path).filter { !paths.contains($0) }.nilIfEmpty
+        return paths
+    }
+}
+
 /// Desktops. Each runs in a harbor-desktop process (Sources/harbor-desktop), which goes on without the app, like
 /// the Docker VM; the app shows its screen. Everything of one is in ~/.harbor/desktops/<name>.
 public enum Desktops {
@@ -130,6 +161,11 @@ public enum Desktops {
         Dictionary(uniqueKeysWithValues: list().filter { runningPID($0) != nil }.map { ($0.domain.lowercased(), [$0.address]) })
     }
 
+    /// Their networks, for Harbor's DNS.
+    static func networks() -> [(subnet: String, prefix: Int, gateway: String)] {
+        list().map { ("10.88.\($0.net).0", 24, "10.88.\($0.net).1") }
+    }
+
     /// A name also has to fit in a Unix socket's path (104 bytes) and a service name.
     public static func isValidName(_ name: String) -> Bool {
         Machines.isValidName(name) && dir(name).appendingPathComponent("screen.sock").path.utf8.count < 104 && name.count <= 40
@@ -170,6 +206,9 @@ public enum Desktops {
         }
         return tags
     }
+
+    /// Where the desktop has a shared folder.
+    public static func sharePlace(_ d: Desktop, _ tag: String) -> String { d.isWindows ? "Z:\\\(tag)" : "/media/\(d.user)/Mac/\(tag)" }
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
@@ -362,7 +401,7 @@ public enum Desktops {
         for socket in ["screen.sock", "ssh.sock"] { try? FileManager.default.removeItem(at: file(d, socket)) }
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
         var args = ["--name", d.name, "--dir", dir(d.name).path, "--cpus", "\(d.cpus)", "--memory", "\(d.memoryMiB)",
-                    "--network", "10.88.\(d.net).1/24",
+                    "--network", "10.88.\(d.net).1/24", "--peers", Harbor.run.path,
                     "--mac", String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * macScale))",
                     "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))"]
         if d.isWindows {
@@ -373,9 +412,10 @@ public enum Desktops {
             else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)
+            if FileManager.default.fileExists(atPath: HTTPS.authorityFile.path) { try VM.copyIfChanged(HTTPS.authorityFile, to: file(d, "setup/harbor-ca.crt")) }
             // What DesktopSetup.macNames runs: host.harbor.local's ports (vm/guest/harbor-mac.c), without which only what
             // listens on every address answers, and the video driver (vm/desktop/video), without which the CPU does video.
-            for (name, from) in [("harbor-mac", "harbor-mac"), ("video.sh", "video.sh"), ("harbor_drv_video.so", d.isX86 ? "video-x86_64.so" : "video-arm64.so")] {
+            for (name, from) in [("harbor-mac", "harbor-mac"), ("video.sh", "video.sh"), ("trust.sh", "trust.sh"), ("harbor_drv_video.so", d.isX86 ? "video-x86_64.so" : "video-arm64.so")] {
                 guard let from = shared(from) else { trace("desktop \(d.name): \(from) is missing from the app"); continue }
                 let to = file(d, "setup").appendingPathComponent(name)
                 try? VM.copyIfChanged(from, to: to)

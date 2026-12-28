@@ -73,10 +73,82 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(frames.map { String(decoding: $0.data, as: UTF8.self) } == ["out line\n", "err line\n"])
     #expect(buffer.isEmpty)
     let (time, text) = Docker.splitTimestamp("2026-12-17T03:09:36.133819583Z hello world")
-    #expect(text == "hello world" && time == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+    #expect(text == "hello world" && time == JSON.time("2026-12-17T03:09:36.133819583Z"))
+}
+
+@Test func logTimesKeepTheirFraction() throws {
+    // A project's services are put in order by it.
+    let whole = try Date("2026-12-17T03:09:36Z", strategy: .iso8601)
+    #expect(JSON.time("2026-12-17T03:09:36Z") == whole)
+    #expect(abs(try #require(JSON.time("2026-12-17T03:09:36.133819583Z")).timeIntervalSince(whole) - 0.133819583) < 1e-6)
+    #expect(JSON.time("Setting") == nil && JSON.time("") == nil)
+}
+
+@Test func logLinesSplitAcrossChunks() {
+    // A terminal's \r\n, and a character, each cut between two chunks; the last line isn't finished.
+    let all = Data("a\r\nSetting up…\n\nrest".utf8)
+    for cut in 0...all.count {
+        var pending = Data(all.prefix(cut))
+        let first = Docker.lines(&pending)
+        pending.append(all.dropFirst(cut))
+        #expect(first + Docker.lines(&pending) == ["a", "Setting up…", ""] && pending == Data("rest".utf8))
+    }
+}
+
+@Test func pullsOneTag() {
+    #expect(["postgres", "localhost:5000/a", "a:1", "a@sha256:0"].map(Docker.tagged) == ["postgres:latest", "localhost:5000/a:latest", "a:1", "a@sha256:0"])
+}
+
+@Test func relayFramesArriveWhole() {
+    var fds: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+    let (a, b) = (fds[0], fds[1])
+    let sent = (0..<65536).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+    Thread {  // more than the socket holds, so it sends while the test reads
+        var out = [0, 0, 0, 0] + sent
+        _ = Relay.sendFrame(a, &out, sent.count) && Relay.sendFrame(a, &out, 0)
+        _ = write(a, [0, 0, 0, 9, 1] as [UInt8], 5)  // cut short
+        close(a)
+    }.start()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    #expect(Relay.readFrame(b, &buf) == 65536 && buf == sent)
+    #expect(Relay.readFrame(b, &buf) == 0)
+    #expect(Relay.readFrame(b, &buf) == -1)
+    close(b)
+}
+
+@Test func portsOpenOnceTheirHolderLetsGo() throws {
+    let holder = try Relay.tcp("127.0.0.1", 0, to: "tcp:127.0.0.1:1")
+    let web = summary("web", ports: [["IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": Int(holder.port), "Type": "tcp"]])
+    func answers() -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var to = sockaddr_in()
+        to.sin_family = sa_family_t(AF_INET)
+        to.sin_port = holder.port.bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &to.sin_addr)
+        return withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }
+    }
+    // Within a second: a program that another test starts has a copy of this one's sockets for an instant.
+    func closes() -> Bool {
+        for _ in 0..<100 {
+            if !answers() { return true }
+            usleep(10_000)
+        }
+        return false
+    }
+    let ports = PortForwards()
+    ports.sync([web])
+    holder.stop()
+    #expect(closes())
+    ports.sync([web])
+    #expect(answers())
+    ports.sync([])
+    #expect(closes())
 }
 
 @Test func portForwardsFollowPublishedPorts() {
+    #expect(PortForwards.covered(["0.0.0.0:80": "service", "127.0.0.1:80": "container", "127.0.0.1:81": "own"]) == ["0.0.0.0:80": "service", "127.0.0.1:81": "own"])
     let a = summary("a", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"], ["IP": "127.0.0.1", "PrivatePort": 81, "PublicPort": 8080, "Type": "tcp"]])
     let b = summary("b", ports: [["IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"], ["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 53, "Type": "udp"]])
     let stopped = summary("c", state: "exited", status: "Exited (0)", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 9000, "Type": "tcp"]])
@@ -146,7 +218,7 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
 @Test func kubernetesLogLinesSplitTimestamps() {
     let (t, text) = Kubernetes.parseLogLine("2026-12-17T03:09:36.133819583Z 2026/12/17 [notice] start worker")
     #expect(text == "2026/12/17 [notice] start worker")
-    #expect(t == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+    #expect(t == JSON.time("2026-12-17T03:09:36.133819583Z"))
     #expect(Kubernetes.parseLogLine("Error from server: not found") == (nil, "Error from server: not found"))
 }
 
@@ -188,12 +260,18 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(clusters.compactMap { $0["name"] as? String } == ["other", "harbor"])
     #expect((clusters[1]["cluster"] as? [String: Any])?["server"] as? String == "https://10.87.0.2:6443")
     #expect((clusters[1]["cluster"] as? [String: Any])?["certificate-authority-data"] as? String == "Q0E=")
-    #expect(m["current-context"] as? String == "harbor")
+    #expect(m["current-context"] as? String == "other")  // the user's own stays
     #expect(((m["users"] as? [[String: Any]])?.last?["user"] as? [String: Any])?["client-key-data"] as? String == "S0VZ")
 
     let removed = try #require(try Yams.load(yaml: try Kubernetes.removeFromKubeconfig(merged)) as? [String: Any])
     #expect((removed["contexts"] as? [[String: Any]])?.compactMap { $0["name"] as? String } == ["other"])
-    #expect(removed["current-context"] as? String == "")
+    #expect(removed["current-context"] as? String == "other")
+    // Harbor's own stays current when it's turned on again, and when a reset deletes it and adds it back.
+    let onHarbor = Kubernetes.withCurrentContext("harbor", in: merged)
+    #expect(try Kubernetes.mergeKubeconfig(existing: onHarbor, k3s: k3s).contains("current-context: harbor"))
+    let deleted = try Kubernetes.removeFromKubeconfig(onHarbor)
+    #expect((try Yams.load(yaml: deleted) as? [String: Any])?["current-context"] as? String == "")
+    #expect(try Kubernetes.mergeKubeconfig(existing: deleted, k3s: k3s).contains("current-context: harbor"))
     // No kubeconfig yet: Harbor writes a whole one.
     #expect(try Kubernetes.mergeKubeconfig(existing: "", k3s: k3s).contains("current-context: harbor"))
 }
@@ -313,6 +391,9 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     let shop = summary("shop", ports: [["PrivatePort": 3000, "Type": "tcp"]], ip: "10.87.128.2", id: "bbb")
     #expect(web.customDomains.map(\.name) == ["kluff.harbor.local", "admin.kluff.harbor.local", "app.harbor.local"])
     #expect(web.customDomains.map(\.port) == [nil, 8081, nil])
+    // Names go into nginx's configuration: anything else in a label is left out.
+    let odd = summary("odd", labels: ["dev.harbor.domains": "a b, x 1; } server { .y, $h, n\nl, ok_1", "com.docker.compose.project": "p;q"])
+    #expect(odd.customDomains.map(\.name) == ["ok_1.harbor.local"] && odd.names == ["odd.harbor.local"])
 
     let alias = Aliases.assign([web, shop])
     #expect(alias.count == 2 && alias["aaa@admin.kluff.harbor.local"]?.target == "172.30.80.10")
@@ -381,6 +462,19 @@ func transfersRoundTripThroughTheMac() async throws {
     #expect(script.contains("\nCONF\n") && script.contains("\nEXT\n"))
 }
 
+@Test func httpsServesKubernetesServices() {
+    func service(_ name: String, ip: String, ports: String) -> ServiceRow {
+        ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"\#(name)","namespace":"shop"},"spec":{"clusterIP":"\#(ip)","ports":[\#(ports)]}}]}"#)![0])
+    }
+    let api = service("api", ip: "10.87.17.1", ports: #"{"port":8000},{"port":4455}"#)
+    let own = service("own", ip: "10.87.17.2", ports: #"{"port":80},{"port":443}"#)  // serves 443 itself, and keeps it
+    let db = service("db", ip: "10.87.17.3", ports: #"{"port":5432}"#)
+    let headless = service("pods", ip: "None", ports: #"{"port":80}"#)
+    let all = [api, own, db, headless], ports = [api.webKey: 8000, own.webKey: 80, headless.webKey: 80]
+    #expect(HTTPS.routes([], closed: [], webPorts: ports, services: all) == ["api.shop.svc.harbor.local": "10.87.17.1:8000"])
+    #expect(Aliases.httpsAddresses([], aliases: [:], closed: [], webPorts: ports, services: all) == ["10.87.17.1"])
+}
+
 /// Writes the HTTPS script for a dry run: HARBOR_DUMP=dir swift test --filter dumpHTTPSScript
 @Test(.enabled(if: ProcessInfo.processInfo.environment["HARBOR_DUMP"] != nil))
 func dumpHTTPSScript() throws {
@@ -436,7 +530,23 @@ func fileBrowserUploads() async throws {
     #expect(!Relay.isLocal(addr("8.8.8.8")))
     if let mine = Host.current().addresses.first(where: { $0.contains(".") && !$0.hasPrefix("127.") }) {
         #expect(Relay.isLocal(addr(mine)))
+        #expect(!Relay.allows(addr(mine), wildcard: true, loopbackOnly: true))
     }
+    // A low port on 127.0.0.1 listens on every address, and still answers only loopback.
+    #expect(Relay.binding("127.0.0.1", 443) == ("0.0.0.0", true) && Relay.binding("127.0.0.1", 8080) == ("127.0.0.1", false))
+    #expect(Relay.allows(addr("127.0.0.1"), wildcard: true, loopbackOnly: true) && !Relay.allows(addr("192.168.1.9"), wildcard: true, loopbackOnly: true))
+}
+
+@Test func kubeconfigIsWrittenThroughALink() throws {
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let link = dir.appendingPathComponent("config"), file = dir.appendingPathComponent("dotfiles.yaml")
+    try "old".write(to: file, atomically: true, encoding: .utf8)
+    try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "dotfiles.yaml")
+    try Kubernetes.save("new", to: link)
+    #expect(try fm.destinationOfSymbolicLink(atPath: link.path) == "dotfiles.yaml")
+    #expect(try String(contentsOf: file, encoding: .utf8) == "new")
 }
 
 @Test func switchingContextKeepsTheRestOfTheKubeconfig() {
@@ -612,6 +722,43 @@ func fileBrowserUploads() async throws {
     #expect(!Desktops.isValidName("../x") && !Desktops.isValidName(String(repeating: "a", count: 41)) && Desktops.isValidName("my-box"))
 }
 
+@Test func foldersAreSharedAndUnsharedByPathOrName() throws {
+    let here = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-share-\(UUID().uuidString)")
+    let one = here.appendingPathComponent("a/Code").path, two = here.appendingPathComponent("b/Code").path
+    for p in [one, two] { try FileManager.default.createDirectory(atPath: p, withIntermediateDirectories: true) }
+    defer { try? FileManager.default.removeItem(at: here) }
+    var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
+    #expect(try d.share([one + "/", two]).count == 2 && d.shares?.count == 2)
+    _ = try d.share([one])
+    #expect(d.shares?.count == 2)  // once each
+    #expect(throws: VM.Failure.self) { try d.share([here.appendingPathComponent("nope").path]) }
+    #expect(throws: VM.Failure.self) { try d.unshare([one, "nope"]) }
+    #expect(d.shares?.count == 2)
+    // A folder that's gone from the Mac still goes from the list.
+    try FileManager.default.removeItem(atPath: one)
+    #expect(try d.unshare(["Code 2"]) == [two])
+    _ = try d.unshare([one])
+    #expect(d.shares == nil && Desktops.sharePlace(d, "Code") == "/media/ada/Mac/Code")
+}
+
+@Test func urlsAreWhatAnswersFromTheMac() {
+    var web = summary("shop-web-1", labels: ["com.docker.compose.project": "shop", "com.docker.compose.service": "web", "dev.harbor.domains": "shop,admin@9000"],
+                      ports: [["IP": "0.0.0.0", "PrivatePort": 3000, "PublicPort": 8080, "Type": "tcp"], ["PrivatePort": 5432, "Type": "tcp"]])
+    web.webPort = 3000
+    let rows = web.urls(closed: [])
+    #expect(rows.map(\.port) == ["3000/tcp", "5432/tcp", "9000/tcp"])
+    #expect(rows[0].urls == ["https://web.shop.harbor.local", "http://web.shop.harbor.local", "http://web.shop.harbor.local:3000", "http://localhost:8080", "http://shop.harbor.local"])
+    #expect(rows[1].urls == ["web.shop.harbor.local:5432", "shop.harbor.local:5432"] && rows[2].urls == ["http://admin.harbor.local"])
+    #expect(web.urls(closed: ["bridge"]).isEmpty && summary("off", state: "exited").urls(closed: []).isEmpty)
+    #expect(summary("tls", ports: [["PrivatePort": 443, "Type": "tcp"]]).urls(closed: []).map(\.urls) == [["https://tls.harbor.local:443"]])
+    #expect(summary("dev").urls(closed: []).map(\.urls) == [["dev.harbor.local"]])
+
+    let api = ServiceRow(Kubernetes.items(#"{"items":[{"metadata":{"name":"api","namespace":"shop"},"spec":{"type":"NodePort","clusterIP":"10.87.17.1","ports":[{"port":8000,"nodePort":30080},{"port":53,"protocol":"UDP"}]}}]}"#)![0])
+    let k = api.urls(webPorts: [api.webKey: 8000])
+    #expect(k.map(\.port) == ["8000/tcp", "53/udp"] && k[1].urls == ["api.shop.svc.harbor.local:53"])
+    #expect(k[0].urls == ["https://api.shop.svc.harbor.local", "http://api.shop.svc.harbor.local:8000", "http://localhost:30080"])
+}
+
 @Test func sharedFoldersGetNamesOfTheirOwn() {
     var d = Desktop(name: "box", system: "ubuntu", user: "ada", cpus: 4, memoryMiB: 4096, net: 3, sharesFiles: false)
     d.shares = ["/Users/ada/Code", "/Volumes/Code", "/Users/ada/harbor", "/Users/ada/a:\"b", "/Users/ada/" + String(repeating: "é", count: 20), "/"]
@@ -703,6 +850,17 @@ func fileBrowserUploads() async throws {
     _ = send(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rollback","arguments":{"name":"box"}}}"#)
     #expect(ran.last == ["rollback", "box"])
 
+    _ = send(#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"share_folder","arguments":{"name":"box","folder":"/Users/ada/Code"}}}"#)
+    #expect(ran.removeLast() == ["share", "box", "/Users/ada/Code"])
+    #expect(send(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"share_folder","arguments":{"name":"box","folder":"Code"}}}"#)!
+        .dict("result")["isError"] as? Bool == true && ran.count == 4)
+
+    // Nor does a sandbox that would have the Mac's files after all.
+    for wrong in [#""files":"false""#, #""file":false"#] {
+        let r = send(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_machine","arguments":{"name":"box",\#(wrong)}}}"#)!
+        #expect(r.dict("result")["isError"] as? Bool == true && ran.count == 4)
+    }
+
     // A name that looks like a flag never reaches hb.
     let flag = send(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete","arguments":{"name":"-f"}}}"#)!
     #expect(flag.dict("result")["isError"] as? Bool == true && ran.count == 4)
@@ -782,14 +940,37 @@ func fileBrowserUploads() async throws {
     #expect(Machines.isValidSnapshotName("before-upgrade_2.1") && !Machines.isValidSnapshotName("-x") && !Machines.isValidSnapshotName("a b"))
 }
 
+@Test func systemdRunsMachines() {
+    func run(_ distro: String, _ options: Machines.Options = .init(), setUp: Bool = false) -> [String] {
+        Machines.run("box", distro: distro, platform: "linux/arm64", options: options, image: "image", setUp: setUp)
+    }
+    let label = "dev.harbor.machine.systemd"
+    let ubuntu = run("ubuntu")
+    #expect(ubuntu.contains("writable-cgroups=true") && ubuntu.contains("\(label)=1") && ubuntu.contains("HARBOR_SYSTEMD=1"))
+    #expect(ubuntu[ubuntu.firstIndex(of: "--cgroupns")! + 1] == "private" && ubuntu[ubuntu.firstIndex(of: "--stop-signal")! + 1] == "RTMIN+3")
+    #expect(ubuntu.contains("/run") && ubuntu.contains("/run/lock"))
+    #expect(!ubuntu.contains("--init") && !ubuntu.contains("--privileged") && !ubuntu.contains("--cap-add") && !ubuntu.contains { $0.hasPrefix("/sys/fs/cgroup") })
+    // Exactly what a machine was before systemd: Alpine, a sandbox, and a snapshot without the label.
+    let before = ["run", "-d", "--name", "box", "--hostname", "box", "--platform", "linux/arm64", "--init", "--label"]
+    let old = Machines.Options(labels: ["dev.harbor.machine": "ubuntu"])
+    for args in [run("alpine"), run("ubuntu", .init(files: false)), run("ubuntu", old, setUp: true)] {
+        #expect(Array(args.prefix(before.count)) == before)
+        #expect(!args.contains { $0.contains("cgroup") || $0.contains("tmpfs") || $0.contains("SYSTEMD=") || $0.hasPrefix(label) || $0 == "-t" })
+    }
+    // A snapshot with it keeps it.
+    #expect(run("ubuntu", .init(labels: [label: "1"]), setUp: true) == ubuntu)
+}
+
 @Test func desktopsNameTheMac() throws {
     let d = Desktop(name: "box", system: "ubuntu", user: "me", cpus: 2, memoryMiB: 4096, net: 7, sharesFiles: false)
     let arg = DesktopSetup.macNames(d)
     let unit = String(decoding: Data(base64Encoded: String(arg.split(separator: ":").last!))!, as: UTF8.self)
     #expect(arg.hasPrefix("systemd.wants=harbor-mac.service systemd.set_credential_binary=systemd.extra-unit.harbor-mac.service:"))
     #expect(unit.contains("10.88.7.1 host.docker.internal host.harbor.local # harbor"))
+    #expect(unit.contains(#"'[Resolve]\nDNS=10.88.7.1\nDomains=~harbor.local\n'"#))  // harbor.local's names are asked of Harbor
     #expect(unit.contains("'/ # harbor$$/d'"))  // $$ is systemd's way to write $
     #expect(unit.contains("&& sh /run/harbor-mac/video.sh"))  // puts the video driver in place
+    #expect(unit.contains("; sh /run/harbor-mac/trust.sh"))
     // Linux cuts off what's past 2048 bytes, without a word. The longest is an installed x86-64 one's.
     let longest = Desktop(name: "box", system: "fedora", user: "me", cpus: 2, memoryMiB: 4096, net: 250, sharesFiles: false, x86: true)
     let file = URL(fileURLWithPath: "/tmp")
@@ -938,4 +1119,40 @@ func fileBrowserUploads() async throws {
     try Desktops.linkShares(d, in: here)
     #expect(try fm.contentsOfDirectory(atPath: here.path) == ["Music"])
     #expect(try fm.destinationOfSymbolicLink(atPath: here.path + "/Music") == "/Volumes/Music")
+}
+
+@Test func vmLoadIsReadFromProc() throws {
+    let mem = "MemTotal:       10201000 kB\nMemFree:         1000000 kB\nMemAvailable:    4201000 kB\n"
+    let a = try #require(VM.Load("cpu  100 0 100 700 100 0 0 0 9 9\n" + mem)), b = try #require(VM.Load("cpu  150 0 100 1000 100 0 50 0 9 9\n" + mem))
+    #expect(a.memoryUsed == 6_000_000 << 10 && a.memoryTotal == 10_201_000 << 10)
+    #expect(b.cpu(since: a) == 0.25)
+    // A VM that restarted counts from zero again.
+    #expect(a.cpu(since: b) == 0 && a.cpu(since: a) == 0)
+    #expect(VM.Load("") == nil && VM.Load("sh: /proc/stat: not found") == nil)
+}
+
+@Test func updatesAreFoundInTheCaskAndOnTheDisk() throws {
+    #expect(Updates.version(inCask: "cask \"harbor\" do\n  version \"0.1.10\"\n  sha256 \"e4\"\n") == "0.1.10")
+    #expect(Updates.version(inCask: "404: Not Found") == nil)
+    #expect(Updates.isNewer("0.1.10", than: "0.1.9") && !Updates.isNewer("0.1.9", than: "0.1.9") && !Updates.isNewer("0.1.9", than: "0.1.10"))
+
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    let app = dir.appendingPathComponent("Harbor.app"), caskroom = dir.appendingPathComponent("Caskroom")
+    try fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    func put(_ version: String) throws {
+        try (["CFBundleShortVersionString": version] as NSDictionary).write(to: app.appendingPathComponent("Contents/Info.plist"))
+    }
+    try put(Harbor.version)
+    #expect(Updates.inPlace(app) == nil)
+    try put("999.0")
+    #expect(Updates.inPlace(app) == Updates.Update(version: "999.0", installed: true))
+
+    // Homebrew's record links to the app it installed, which may not be this one.
+    #expect(!Updates.isHomebrewed(app, caskroom: caskroom))
+    let record = caskroom.appendingPathComponent("0.1.3")
+    try fm.createDirectory(at: record, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: record.appendingPathComponent("Harbor.app"), withDestinationURL: app)
+    #expect(Updates.isHomebrewed(app, caskroom: caskroom))
+    #expect(!Updates.isHomebrewed(dir.appendingPathComponent("dist/Harbor.app"), caskroom: caskroom))
 }

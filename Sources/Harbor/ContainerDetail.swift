@@ -108,7 +108,7 @@ struct InfoView: View {
                     // Ticks on its own; the model only republishes containers when something real changes.
                     TimelineView(.periodic(from: .now, by: 15)) { _ in Text(c.statusText) }
                 }
-                LabeledContent("ID") { Text(c.shortID).monospaced().textSelection(.enabled) }
+                LabeledContent("ID") { Text(c.shortID).monospaced().textSelection(.enabled).copyable(c.id) }
                 if let arch = c.architecture {
                     LabeledContent("Architecture", value: c.isEmulated ? "\(arch), emulated (slower than native)" : arch)
                 }
@@ -116,13 +116,18 @@ struct InfoView: View {
             Section {
                 LabeledContent(c.customDomains.isEmpty ? "Domain" : "Domains") {
                     VStack(alignment: .trailing, spacing: 2) {
-                        if c.isRunning, let url = c.webURL { Link(c.domain, destination: url) } else { Text(c.domain).foregroundStyle(.secondary) }
+                        Group {
+                            if c.isRunning, let url = c.webURL { Link(c.domain, destination: url) } else { Text(c.domain).foregroundStyle(.secondary) }
+                        }
+                        .copyable(c.domain)
                         ForEach(c.customDomains, id: \.name) { d in
                             if c.isRunning, let url = URL(string: "http://\(d.name)") { Link(d.name, destination: url) } else { Text(d.name).foregroundStyle(.secondary) }
                         }
                     }
                 }
-                LabeledContent("IP") { Text(c.ipAddress ?? "Not running").monospacedDigit().textSelection(.enabled) }
+                LabeledContent("IP") {
+                    if c.isRunning, let ip = c.ipAddress { Text(ip).monospacedDigit().textSelection(.enabled).copyable(ip) } else { Text("Not running") }
+                }
             }
             if !c.endpoints.isEmpty {
                 Section {
@@ -186,8 +191,8 @@ struct StatsView: View {
         } else {
             Form {
                 Section {
-                    LabeledContent("CPU") { Text(points.last.map { String(format: "%.1f%%", $0.cpu) } ?? "Measuring…").monospacedDigit() }
-                    LabeledContent("Memory") { Text(last.map { "\(memory($0.memory)) of \(memory($0.memoryLimit))" } ?? "—").monospacedDigit() }
+                    LabeledContent("CPU") { Text(points.last.map { String(format: "%.1f%%", $0.cpu) } ?? "Measuring…").monospacedDigit().contentTransition(.numericText()).eased(points.last?.cpu) }
+                    LabeledContent("Memory") { Text(last.map { "\(memory($0.memory)) of \(memory($0.memoryLimit))" } ?? "—").monospacedDigit().contentTransition(.numericText()).eased(last?.memory) }
                     LabeledContent("Network") { Text(last.map { "↓ \(memory($0.rx))   ↑ \(memory($0.tx))" } ?? "—").monospacedDigit() }
                     LabeledContent("Processes") { Text(last.map { "\($0.processes)" } ?? "—").monospacedDigit() }
                 }
@@ -276,6 +281,10 @@ struct LogsView: View {
     @State private var follow = true
     @State private var showTimes = true
     @State private var cleared = 0
+    @State private var starts = 0
+    @State private var next = 0
+    /// The time of the last line read, shown or cleared.
+    @State private var seen: Date?
     @AppStorage(FontPrefs.Key.logsFamily) private var fontFamily = FontPrefs.systemMono
     @AppStorage(FontPrefs.Key.logsSize) private var fontSize = FontPrefs.defaultLogsSize
     @AppStorage(FontPrefs.Key.logsSpacing) private var lineSpacing = FontPrefs.defaultLineSpacing
@@ -285,7 +294,7 @@ struct LogsView: View {
     var body: some View {
         VStack(spacing: 0) {
             LogTextView(
-                lines: visible, showTimes: showTimes, follow: follow, generation: generation,
+                lines: visible, showTimes: showTimes, follow: $follow, generation: generation,
                 font: FontPrefs.font(fontFamily, fontSize), lineSpacing: lineSpacing)
                 .background(Color(nsColor: .textBackgroundColor))
                 .overlay { emptyState }
@@ -297,7 +306,7 @@ struct LogsView: View {
                 if lines.contains(where: { $0.time != nil }) {
                     Toggle(isOn: $showTimes) { Label("Timestamps", systemImage: "clock") }.help("Show timestamps")
                 }
-                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }.help("Scroll to new output as it arrives")
+                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }.help("Scroll to new output as it arrives. Scrolling up turns it off, back to the end turns it on.")
                 Button {
                     lines = []
                     cleared += 1
@@ -310,8 +319,12 @@ struct LogsView: View {
             .padding(.horizontal, 8)
             .frame(height: 30)
         }
-        .task(id: sourceID) { await tail() }
+        .task(id: "\(sourceID) \(starts)") { await tail() }
+        // The log starts again when the container does. When it stops, what's shown stays.
+        .onChange(of: isRunning) { if isRunning { starts += 1 } }
     }
+
+    var isRunning: Bool { if case .container(let c) = source { c.isRunning } else { true } }
 
     @ViewBuilder var emptyState: some View {
         if loaded && lines.isEmpty {
@@ -327,26 +340,44 @@ struct LogsView: View {
 
     func append(_ new: [LogLine]) {
         lines += new
-        if lines.count > 5000 { lines.removeFirst(lines.count - 5000) }
+        // More while someone reads up in it. A thousand go at a time, since each trim makes the text anew.
+        let keep = follow ? 5000 : 20000
+        if lines.count > keep + 1000 {
+            lines.removeFirst(lines.count - keep)
+            cleared += 1
+        }
     }
 
     /// Docker's log stream (stream + timestamp per line); it ends when the container stops.
     func tail() async {
         guard case .container(let c) = source else { return await tailPod() }
-        var next = 0
         loaded = true
-        for await batch in Engine.shared.logs(c) {
-            append(batch.map { e in
-                next += 1
-                return LogLine(id: next, time: e.time, stderr: e.stream == "stderr", text: Self.stripANSI(e.text))
-            })
+        var wait = 1.0
+        // Again when it ends and the container runs: a restart too quick for `isRunning` to show.
+        while !Task.isCancelled {
+            // Each stream starts with the last 1000 lines: those already read stay as they are, under the reader.
+            let read = seen
+            var wrote = false
+            for await batch in Engine.shared.logs(c) {
+                let new = batch.filter { e in read.map { (e.time ?? .distantFuture) > $0 } ?? true }
+                guard !new.isEmpty else { continue }
+                wrote = true
+                seen = ([seen] + new.map(\.time)).compactMap { $0 }.max()
+                append(new.map { e in
+                    next += 1
+                    return LogLine(id: next, time: e.time, stderr: e.stream == "stderr", text: Self.stripANSI(e.text))
+                })
+            }
+            // A container whose log can't be read ends at once, every time: ask less and less often.
+            wait = wrote ? 1 : min(wait * 2, 30)
+            try? await Task.sleep(for: .seconds(wait))
+            guard let now = try? await Engine.shared.resolve(c.id), now.isRunning else { return }
         }
     }
 
     /// kubectl's log stream; it ends when the pod's containers stop.
     func tailPod() async {
         guard case .pod(let p) = source else { return }
-        var next = 0
         loaded = true
         for await batch in Kubernetes.logs(p) {
             append(batch.map { e in
@@ -369,10 +400,7 @@ struct AddressRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(address).monospacedDigit().textSelection(.enabled).lineLimit(1).truncationMode(.head)
-            Button { copy(address) } label: { Image(systemName: "doc.on.doc") }
-                .buttonStyle(.borderless)
-                .help("Copy \(address)")
-                .accessibilityLabel("Copy \(address)")
+            CopyButton(text: address)
             if web, let url = URL(string: address.contains("://") ? address : "http://\(address)") {
                 Button { NSWorkspace.shared.open(url) } label: { Image(systemName: "safari") }
                     .buttonStyle(.borderless)

@@ -40,6 +40,19 @@ curl http://hello.harbor.local
 
 > Harbor serves Docker, names and ports while it is open. Close the window and it carries on in the menu bar. Turn on **Open at login** to have it ready when you log in.
 
+## Update
+
+Harbor looks for a new version every hour. When there is one, it shows at the bottom of the sidebar and in the menu bar menu:
+
+1. Press **Update**. Homebrew downloads and installs it while you go on working.
+2. Press **Restart** when it suits you. Harbor quits and opens again as the new version. Containers, machines and desktops keep running, but `docker` commands in progress are cut off.
+
+`brew upgrade --cask abeldzan/tap/harbor` in Terminal does the first step too.
+
+The Linux VM keeps running through an update, so what's new in it comes when it next starts. **Restart Linux VM…** in the menu bar menu does that now, and stops running containers.
+
+If you didn't install Harbor with Homebrew, the button is **View**, and opens the new version's page.
+
 ## Build it yourself
 
-Harbor is open source. The [README]({{ site.repo }}#setup) lists the build steps.
+Harbor is open source. The [README]({{ site.repo }}#build-from-source) lists the build steps.

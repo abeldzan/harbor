@@ -31,10 +31,10 @@ struct ContainersList: View {
         }
         .listSearch($search, prompt: "Search Containers")
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
-        .onDeleteCommand { for c in model.containers where model.selections[.containers]?.contains(c.id) == true { model.remove(c) } }
+        .onDeleteCommand { model.confirmDelete(model.containers.filter { model.selections[.containers]?.contains($0.id) == true }) }
         .overlay { if !kubeShown { emptyState(nothingMatched: !model.containers.isEmpty && running.isEmpty && stopped.isEmpty) } }
         .navigationTitle("Containers")
-        .navigationSubtitle(model.loaded ? "\(model.runningCount) running" : "")
+        .navigationSubtitle(model.listed ? "\(model.runningCount) running" : "")
         .toolbar {
             ToolbarItem {
                 Menu {
@@ -80,7 +80,9 @@ struct ContainersList: View {
             }
         } else if nothingMatched {
             ContentUnavailableView.search(text: search)
-        } else if model.loaded && model.containers.isEmpty {
+        } else if !model.listed && model.containers.isEmpty {
+            ProgressView()
+        } else if model.containers.isEmpty {
             ContentUnavailableView {
                 Label("No containers yet", systemImage: "shippingbox")
             } description: {
@@ -115,7 +117,7 @@ struct ContainersList: View {
     func isOpen(_ key: String) -> Bool { !collapsed.contains(key) || !search.isEmpty }
 
     func toggle(_ key: String) {
-        withAnimation(.smooth(duration: 0.28)) { collapsed.formSymmetricDifference([key]) }
+        withAnimation(Motion.move) { collapsed.formSymmetricDifference([key]) }
         CollapsedGroups.save(collapsed, "collapsedGroups")
     }
 
@@ -180,7 +182,7 @@ struct ContainerRow: View {
     var body: some View {
         let c = container
         ItemRow(title: inGroup ? (c.service ?? c.name) : c.name, subtitle: subtitle, dimmed: !c.isRunning, busy: model.busy.contains(c.id), emulated: c.isEmulated) {
-            ImageBadge(image: c.image, imageID: c.imageID, dim: !c.isRunning, dot: dot)
+            ImageBadge(image: c.image, imageID: c.imageID, dim: !c.isRunning, dot: c.dot)
         } actions: {
             if c.isRunning {
                 if let url = c.webURL { RowAction("safari", "Open \(c.domain)") { NSWorkspace.shared.open(url) } }
@@ -188,8 +190,10 @@ struct ContainerRow: View {
             } else {
                 RowAction("play.fill", "Start \(c.name)") { model.start(c) }
             }
-            RowAction("trash", "Delete \(c.name)") { model.remove(c) }
+            RowAction("trash", "Delete \(c.name)") { model.confirmDelete([c]) }
         }
+        // The badge and its dot say it by colour only.
+        .accessibilityValue(c.isRunning ? "Running" : "Stopped")
         .contextMenu {
             let picked = model.targets(.containers, c.id)
             if picked.count > 1 {
@@ -198,7 +202,7 @@ struct ContainerRow: View {
                 Button("Stop") { many.filter(\.isRunning).forEach(model.stop) }
                 Button("Restart") { many.filter(\.isRunning).forEach(model.restart) }
                 Divider()
-                Button("Delete \(many.count) Containers", role: .destructive) { many.forEach(model.remove) }
+                Button("Delete \(many.count) Containers…", role: .destructive) { model.confirmDelete(many) }
             } else {
                 single
             }
@@ -230,20 +234,26 @@ struct ContainerRow: View {
             Button("Copy IP Address") { copy(c.ipAddress ?? "") }.disabled(c.ipAddress == nil)
             Button("Copy ID") { copy(c.id) }
             Divider()
-            Button("Delete", role: .destructive) { model.remove(c) }
+            Button("Delete…", role: .destructive) { model.confirmDelete([c]) }
         }
     }
 
     var subtitle: String {
         let c = container
         if c.isRunning, let h = c.health?.status, h != "healthy" { return "\(c.image) · \(h)" }
-        if !c.isRunning, c.state == "exited", c.exitCode != 0 { return "\(c.image) · exited with \(c.exitCode)" }
+        if c.failed { return "\(c.image) · exited with \(c.exitCode)" }
         return c.image
     }
 
+}
+
+extension ContainerView {
+    /// 143 is what Stop leaves in a program that doesn't handle it (SIGTERM): stopped, not failed.
+    var failed: Bool { state == "exited" && ![0, 143].contains(exitCode) }
+
+    /// Its badge's state dot.
     var dot: Color? {
-        let c = container
-        if c.isRunning { return c.health?.status == "unhealthy" ? .orange : .green }
-        return c.state == "exited" && c.exitCode != 0 ? .red : nil
+        if isRunning { return state == "restarting" || health?.status == "unhealthy" ? .orange : .green }
+        return failed ? .red : nil
     }
 }

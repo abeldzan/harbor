@@ -6,7 +6,8 @@ import SwiftUI
 struct LogTextView: NSViewRepresentable {
     let lines: [LogLine]
     let showTimes: Bool
-    let follow: Bool
+    /// Keeps the newest line in view. Scrolling up to read turns it off, and scrolling back to the end turns it on.
+    @Binding var follow: Bool
     /// Bumped when the visible set changes in a way other than appending (filter, clear, timestamp toggle).
     let generation: Int
     var font: NSFont = FontPrefs.font(FontPrefs.systemMono, FontPrefs.defaultLogsSize)
@@ -31,6 +32,12 @@ struct LogTextView: NSViewRepresentable {
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         text.textContainer?.widthTracksTextView = false
         text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        // The first is posted for wheels and trackpads only; the second for keys and Find too, and for this view's own scrolling.
+        let c = context.coordinator
+        NotificationCenter.default.addObserver(c, selector: #selector(Coordinator.scrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(c, selector: #selector(Coordinator.moved), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        c.scroll = scroll
         return scroll
     }
 
@@ -38,31 +45,78 @@ struct LogTextView: NSViewRepresentable {
         let text = scroll.documentView as! NSTextView
         let storage = text.textStorage!
         let c = context.coordinator
+        c.follow = $follow
+        var reading: Int?
+        let resumed = follow && !c.followed
+        c.followed = follow
+        c.updating = true
+        defer {
+            c.updating = false
+            c.y = scroll.contentView.bounds.minY
+        }
         let style = "\(font.fontName)|\(font.pointSize)|\(lineSpacing)"
         if c.generation != generation || lines.count < c.rendered || c.style != style {
             c.style = style
+            // The line at the top, for someone reading: the text is made anew, and lines may have come or gone before it.
+            if !follow, c.rendered > 0 {
+                let at = text.characterIndexForInsertion(at: NSPoint(x: text.textContainerInset.width, y: scroll.contentView.bounds.minY + text.textContainerInset.height))
+                let row = (text.string as NSString).substring(to: at).utf8.count { $0 == 10 }
+                if c.ids.indices.contains(row) { reading = c.ids[row] }
+            }
             storage.setAttributedString(NSAttributedString())
             c.rendered = 0
+            c.ids = []
             c.generation = generation
         }
-        guard lines.count > c.rendered else { return }
-        let atBottom = scroll.contentView.bounds.maxY >= (scroll.documentView?.frame.height ?? 0) - 40
+        guard lines.count > c.rendered else {
+            if resumed { text.scrollToEndOfDocument(nil) }
+            return
+        }
         let chunk = NSMutableAttributedString()
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
         for line in lines[c.rendered...] { chunk.append(Self.render(line, showTimes: showTimes, font: font)) }
         chunk.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: chunk.length))
         storage.append(chunk)
+        c.ids += lines[c.rendered...].map(\.id)
         c.rendered = lines.count
-        if follow || atBottom { text.scrollToEndOfDocument(nil) }
+        if follow {
+            text.scrollToEndOfDocument(nil)
+        } else if let reading {
+            // Its line, or the first one left when it's gone. Up from the end, so that it lands at the top.
+            let row = lines.firstIndex { $0.id == reading } ?? 0
+            let start = lines[..<row].reduce(0) { $0 + Self.render($1, showTimes: showTimes, font: font).length }
+            text.scrollToEndOfDocument(nil)
+            text.scrollRangeToVisible(NSRange(location: start, length: 0))
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(follow: $follow) }
 
-    final class Coordinator {
+    @MainActor final class Coordinator: NSObject {
+        var follow: Binding<Bool>
+        var followed = false
+        weak var scroll: NSScrollView?
+        /// Where the text was scrolled to, and whether this view is what moves it now.
+        var y: CGFloat = 0
+        var updating = false
+        var ids: [Int] = []
         var rendered = 0
         var generation = -1
         var style = ""
+        init(follow: Binding<Bool>) { self.follow = follow }
+
+        @objc func moved() { if NSApp.currentEvent?.type == .keyDown { scrolled() } }
+
+        @objc func scrolled() {
+            guard !updating, let scroll, scroll.contentView.bounds.minY != y else { return }
+            let bounds = scroll.contentView.bounds, up = bounds.minY < y, end = scroll.documentView?.frame.height ?? 0
+            y = bounds.minY
+            // Any move up pauses, however small: on a busy log the next line would undo it. Coming back needn't be exact.
+            let atEnd = bounds.maxY >= end - (up ? 1 : 40)
+            // Set before the binding, so that following again doesn't jump: it's already at the end.
+            if follow.wrappedValue != atEnd { followed = atEnd; follow.wrappedValue = atEnd }
+        }
     }
 
     /// The first level word in a line: ERROR, WARNING, INFO, and friends, as whole words.

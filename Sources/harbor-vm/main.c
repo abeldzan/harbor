@@ -1,12 +1,13 @@
 // harbor-vm: boots Harbor's Linux microVM with libkrun. The process becomes the VM and exits when it powers off.
 //
 //   harbor-vm --cpus N --memory MiB --kernel IMAGE --root IMAGE --disk PATH
-//             [--vmnet HOST_IP/PREFIX] [--vsock PORT:PATH]... [--vsock-connect PORT:PATH]... [--share TAG:PATH]...
+//             [--vmnet HOST_IP/PREFIX] [--peers DIR] [--vsock PORT:PATH]... [--vsock-connect PORT:PATH]... [--share TAG:PATH]...
 //             [--console LOG] -- COMMAND [ARGS...]
 //
 // --kernel is a raw arm64 Image. It runs COMMAND, from --root, as its init.
 // --vmnet creates a vmnet network (shared mode: NAT to the internet, reachable from the Mac) with the Mac at
 // HOST_IP, and bridges it to the VM's eth0; the guest gets HOST_IP+1, passed as HARBOR_IP/HARBOR_GATEWAY.
+// --peers is where the desktops' networks and this one find each other (HarborNet.h).
 // --root is the read-only root filesystem (erofs), /dev/vda; --disk the writable data disk, /dev/vdb.
 // --vsock makes a guest vsock port reachable at a Unix socket here; --vsock-connect the other way: a guest connection
 // to the host's vsock PORT connects to the Unix socket at PATH here (the SSH agent).
@@ -51,7 +52,7 @@ int main(int argc, char **argv) {
         setrlimit(RLIMIT_NOFILE, &nofile);
     }
     int cpus = 2, memory = 2048;
-    const char *root = NULL, *disk = NULL, *kernel = NULL, *vmnet = NULL, *console = NULL;
+    const char *root = NULL, *disk = NULL, *kernel = NULL, *vmnet = NULL, *peers = NULL, *console = NULL;
     const char *vsock[8], *share[8];
     bool outward[8];
     int nvsock = 0, nshare = 0, i = 1;
@@ -64,6 +65,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(flag, "--kernel")) kernel = value;
         else if (!strcmp(flag, "--root")) root = value;
         else if (!strcmp(flag, "--vmnet")) vmnet = value;
+        else if (!strcmp(flag, "--peers")) peers = value;
         else if (!strcmp(flag, "--console")) console = value;
         else if (!strcmp(flag, "--vsock") && nvsock < 8) outward[nvsock] = false, vsock[nvsock++] = value;
         else if (!strcmp(flag, "--vsock-connect") && nvsock < 8) outward[nvsock] = true, vsock[nvsock++] = value;
@@ -93,7 +95,7 @@ int main(int argc, char **argv) {
         snprintf(gateway_env + 15, sizeof gateway_env - 15, "%s", host);
         // Fork while still single-threaded: the parent owns the network, the child becomes the VM.
         pid_t parent = getpid();
-        if ((vmnet_vm_fd = vm_network_fork((struct vm_network){addr, mask, NULL})) < 0) return fail("network", errno);
+        if ((vmnet_vm_fd = vm_network_fork((struct vm_network){.host = addr, .mask = mask, .peers = peers})) < 0) return fail("network", errno);
         vm_network_follow(parent);
     }
 

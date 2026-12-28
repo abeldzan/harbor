@@ -27,7 +27,7 @@ struct ProjectLogsView: View {
     var body: some View {
         VStack(spacing: 0) {
             LogTextView(
-                lines: visible, showTimes: showTimes, follow: follow,
+                lines: visible, showTimes: showTimes, follow: $follow,
                 generation: search.hashValue ^ service.hashValue ^ (showTimes ? 1 : 0) ^ (reordered << 1),
                 font: FontPrefs.font(fontFamily, fontSize), lineSpacing: lineSpacing)
                 .background(Color(nsColor: .textBackgroundColor))
@@ -43,7 +43,7 @@ struct ProjectLogsView: View {
                 SearchField(text: $search, prompt: "Filter", small: true).frame(maxWidth: 240)
                 Spacer()
                 Toggle(isOn: $showTimes) { Label("Timestamps", systemImage: "clock") }.help("Show timestamps")
-                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }.help("Scroll to new output as it arrives")
+                Toggle(isOn: $follow) { Label("Follow", systemImage: "arrow.down.to.line") }.help("Scroll to new output as it arrives. Scrolling up turns it off, back to the end turns it on.")
             }
             .toggleStyle(.button)
             .buttonStyle(.borderless)
@@ -86,6 +86,6 @@ struct ProjectLogsView: View {
             lines.sort { ($0.time ?? .distantPast, $0.id) < ($1.time ?? .distantPast, $1.id) }
             reordered += 1
         }
-        if lines.count > 10000 { lines.removeFirst(lines.count - 10000); reordered += 1 }
+        if lines.count > 11000 { lines.removeFirst(lines.count - 10000); reordered += 1 }
     }
 }

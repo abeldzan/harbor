@@ -1,6 +1,6 @@
 import Foundation
 
-/// `https://` for every container name that serves web pages: nginx in the VM ends TLS with a certificate from
+/// `https://` for every container and Kubernetes service name that serves web pages: nginx in the VM ends TLS with a certificate from
 /// Harbor's own certificate authority, and passes the request to the container's web port. Port 443 of each name
 /// leads to nginx (`Aliases.script`), unless the container serves 443 itself.
 ///
@@ -15,10 +15,13 @@ public enum HTTPS {
     /// The authority's certificate on the Mac, for the trust button in Settings.
     public static var authorityFile: URL { Harbor.root.appendingPathComponent("tls/harbor-ca.crt") }
 
-    /// Name → the container address and web port behind it, for every running container with one. A custom
+    /// Name → the container address and web port behind it, for every running container and service with one. A custom
     /// domain with its own port (`admin@8081`) leads to that port.
-    static func routes(_ containers: [ContainerView], closed: Set<String>, webPorts: [String: Int]) -> [String: String] {
+    static func routes(_ containers: [ContainerView], closed: Set<String>, webPorts: [String: Int], services: [ServiceRow] = []) -> [String: String] {
         var out: [String: String] = [:]
+        for s in services where served(s, webPorts: webPorts) {
+            if let name = s.domain?.lowercased(), let ip = s.clusterIP, let port = webPorts[s.webKey] { out[name] = "\(ip):\(port)" }
+        }
         for c in containers where c.isRunning && !c.isKubernetes {
             guard let target = Aliases.open(c, closed: closed).first else { continue }
             if let port = webPorts[c.id] {
@@ -33,6 +36,10 @@ public enum HTTPS {
     /// Containers whose port 443 goes to nginx: those with a route that don't listen on 443 themselves.
     static func served(_ c: ContainerView, webPorts: [String: Int]) -> Bool {
         (webPorts[c.id] != nil || c.customDomains.contains { $0.port != nil }) && !c.ports.contains { $0.privatePort == 443 }
+    }
+
+    static func served(_ s: ServiceRow, webPorts: [String: Int]) -> Bool {
+        webPorts[s.webKey] != nil && !s.ports.contains { $0.port == 443 }
     }
 
     static func config(_ routes: [String: String]) -> String {
@@ -52,6 +59,7 @@ public enum HTTPS {
                 fastcgi_temp_path \(run)/fastcgi;
                 uwsgi_temp_path \(run)/uwsgi;
                 scgi_temp_path \(run)/scgi;
+                map_hash_bucket_size 512;  # room for the longest names, or nginx doesn't start
                 # Each name and its subdomains, as Harbor's DNS answers them.
                 map $host $harbor_upstream {
                     hostnames;

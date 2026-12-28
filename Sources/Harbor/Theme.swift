@@ -12,6 +12,94 @@ enum Metrics {
     static let listRow: CGFloat = 49
 }
 
+/// Motion for things that move or resize: none with Reduce Motion on. Fades and colour changes don't need it.
+enum Motion {
+    @MainActor static var move: Animation? { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .smooth(duration: 0.28) }
+}
+
+extension View {
+    /// Eases this view's changes when `value` changes, even in a refresh, which replaces its data without animation.
+    func eased(_ value: some Equatable) -> some View {
+        transaction(value: value) {
+            guard let move = Motion.move else { return }
+            $0.disablesAnimations = false
+            $0.animation = move
+        }
+    }
+
+    /// The view with a button after it that copies `text`.
+    func copyable(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            self
+            CopyButton(text: text)
+        }
+    }
+}
+
+/// "1 pod", "3 pods".
+func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
+
+/// Copies its text, and says so: the symbol turns into a checkmark for a moment.
+struct CopyButton: View {
+    let text: String
+    /// Shown beside the symbol; without one it's a symbol alone.
+    var title: String? = nil
+    @State private var copied = false
+    @State private var presses = 0
+
+    var body: some View {
+        Group {
+            if let title {
+                // As wide as its usual title, so the text beside it doesn't reflow.
+                Button(action: press) { label(title).hidden().overlay { label(copied ? "Copied" : title) } }
+            } else {
+                Button(action: press) { label("Copy").labelStyle(.iconOnly) }.buttonStyle(.borderless)
+            }
+        }
+        .help(title ?? "Copy \(text)")
+        .accessibilityLabel(title ?? "Copy \(text)")
+        .task(id: presses) {
+            guard copied, (try? await Task.sleep(for: .seconds(1.5))) != nil else { return }
+            withAnimation { copied = false }
+        }
+    }
+
+    private func label(_ title: String) -> some View {
+        Label { Text(title) } icon: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
+        }
+    }
+
+    private func press() {
+        copy(text)
+        withAnimation { copied = true }
+        presses += 1
+        AccessibilityNotification.Announcement("Copied").post()
+    }
+}
+
+/// A row that goes somewhere: it lights up under the pointer, and more while pressed.
+struct RowLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(configuration: configuration) }
+
+    private struct Row: View {
+        let configuration: Configuration
+        @State private var hover = false
+
+        var body: some View {
+            configuration.label
+                .background {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(.primary.opacity(configuration.isPressed ? 0.1 : hover ? 0.05 : 0))
+                        .padding(.horizontal, -6)
+                        .padding(.vertical, -5)
+                }
+                .onHover { hover = $0 }
+                .animation(.easeOut(duration: 0.12), value: hover)
+        }
+    }
+}
+
 /// A glyph and hue per kind of image, for images without a logo: databases, caches, web servers, base OSes.
 struct ImageStyle {
     let symbol: String
@@ -111,8 +199,11 @@ struct ImageBadge: View {
                     .frame(width: max(8, size * 0.3), height: max(8, size * 0.3))
                     .overlay(Circle().strokeBorder(.background, lineWidth: 1.5))
                     .offset(x: 2, y: 2)
+                    .transition(.scale.combined(with: .opacity))
             }
         }
+        .eased(dot)
+        .eased(dim)
         .accessibilityHidden(true)
     }
 }
@@ -207,13 +298,16 @@ struct ItemRow<Icon: View, Actions: View>: View {
             .foregroundStyle(dimmed ? .secondary : .primary)
             Spacer(minLength: 8)
             if busy {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.small).transition(.opacity)
             } else {
                 HStack(spacing: 4) { actions() }
                     .opacity(hover ? 1 : 0)
                     .allowsHitTesting(hover)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .animation(.easeOut(duration: 0.2), value: busy)
         .padding(.vertical, 5)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
@@ -350,6 +444,8 @@ struct SearchField: NSViewRepresentable {
     var small = false
     /// Set for a field that opens from a button: it takes focus on appearing, and this runs when it's left empty (focus lost, or Esc).
     var close: (() -> Void)? = nil
+    /// Takes the keyboard whenever this changes.
+    var focus = 0
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
@@ -367,14 +463,19 @@ struct SearchField: NSViewRepresentable {
     func updateNSView(_ field: NSSearchField, context: Context) {
         if field.stringValue != text { field.stringValue = text }
         context.coordinator.close = close
+        if context.coordinator.focus != focus {
+            context.coordinator.focus = focus
+            DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text, close: close) }
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, close: close, focus: focus) }
 
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         let text: Binding<String>
         var close: (() -> Void)?
-        init(text: Binding<String>, close: (() -> Void)?) { self.text = text; self.close = close }
+        var focus: Int
+        init(text: Binding<String>, close: (() -> Void)?, focus: Int) { self.text = text; self.close = close; self.focus = focus }
         func controlTextDidChange(_ note: Notification) {
             if let f = note.object as? NSSearchField { text.wrappedValue = f.stringValue }
         }
@@ -568,18 +669,23 @@ extension View {
 }
 
 struct ToolbarSearch: View {
+    @Environment(AppModel.self) private var model
     @Binding var text: String
     let prompt: String
     @State private var open = false
 
     var body: some View {
+        Group { field }.onChange(of: model.searches) { withAnimation(Motion.move) { open = true } }
+    }
+
+    @ViewBuilder var field: some View {
         if open || !text.isEmpty {
-            SearchField(text: $text, prompt: prompt, close: { withAnimation(.smooth(duration: 0.2)) { open = false } })
+            SearchField(text: $text, prompt: prompt, close: { withAnimation(Motion.move) { open = false } }, focus: model.searches)
                 .frame(width: 180)
                 .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
         } else {
-            Button { withAnimation(.smooth(duration: 0.2)) { open = true } } label: { Label(prompt, systemImage: "magnifyingglass") }
-                .help(prompt)
+            Button { withAnimation(Motion.move) { open = true } } label: { Label(prompt, systemImage: "magnifyingglass") }
+                .help("\(prompt) (⌥⌘F)")
         }
     }
 }

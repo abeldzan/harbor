@@ -8,22 +8,25 @@ import Foundation
 final class Relay: @unchecked Sendable {
     private let fd: Int32
     /// What harbor-relay connects to: "unix:/var/run/docker.sock" or "tcp:10.87.0.2:8080".
-    private let target: String
+    let target: String
     private let closed = ManagedAtomicFlag()
     /// The port it listens on (for loopback relays opened on port 0).
     let port: UInt16
     /// Bound on every address: other devices on the network reach it, unless `exposeToNetwork` is off.
     private let wildcard: Bool
+    /// Published on 127.0.0.1 only, though bound on every address (see `binding`).
+    private let loopbackOnly: Bool
 
     /// Settings ▸ General: published ports answer other devices on the network (Docker Desktop's default), or only
     /// this Mac. Checked per connection, so a change applies at once.
     public static var exposeToNetwork: Bool { UserDefaults.standard.object(forKey: "ports.exposeToNetwork") as? Bool ?? true }
 
-    private init(fd: Int32, target: String, port: UInt16, wildcard: Bool = false) {
+    private init(fd: Int32, target: String, port: UInt16, wildcard: Bool = false, loopbackOnly: Bool = false) {
         self.fd = fd
         self.target = target
         self.port = port
         self.wildcard = wildcard
+        self.loopbackOnly = loopbackOnly
         Thread { [self] in acceptLoop() }.start()
     }
 
@@ -44,6 +47,18 @@ final class Relay: @unchecked Sendable {
             p = i.pointee.ifa_next
         }
         return false
+    }
+
+    /// Where a port published on `address` listens. macOS keeps ports below 1024 on one address for root, but not on all
+    /// of them: one published on 127.0.0.1 listens on all, and `allows` turns away what isn't loopback.
+    static func binding(_ address: String, _ port: UInt16) -> (address: String, loopbackOnly: Bool) {
+        address == "127.0.0.1" && (1..<1024).contains(port) ? ("0.0.0.0", true) : (address, false)
+    }
+
+    /// Whether a peer may connect: anyone to a port on one address; on all of them, as `exposeToNetwork` says.
+    static func allows(_ peer: in_addr, wildcard: Bool, loopbackOnly: Bool) -> Bool {
+        if loopbackOnly { return UInt32(bigEndian: peer.s_addr) >> 24 == 127 }
+        return !wildcard || exposeToNetwork || isLocal(peer)
     }
 
     /// Listens on a Unix socket (replacing a stale one).
@@ -69,6 +84,7 @@ final class Relay: @unchecked Sendable {
 
     /// Listens on an IPv4 address and port of the Mac (port 0: any free port, see `port`).
     static func tcp(_ address: String, _ port: UInt16, to target: String) throws -> Relay {
+        let (address, loopbackOnly) = binding(address, port)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
@@ -85,7 +101,7 @@ final class Relay: @unchecked Sendable {
             close(fd)
             throw POSIXError(POSIXErrorCode(rawValue: e) ?? .EIO)
         }
-        return Relay(fd: fd, target: target, port: UInt16(bigEndian: addr.sin_port), wildcard: address == "0.0.0.0")
+        return Relay(fd: fd, target: target, port: UInt16(bigEndian: addr.sin_port), wildcard: address == "0.0.0.0", loopbackOnly: loopbackOnly)
     }
 
     func stop() {
@@ -101,11 +117,11 @@ final class Relay: @unchecked Sendable {
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
             let client = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) } }
             if client < 0 {
-                if errno == EINTR || errno == ECONNABORTED { continue }
-                return
+                // Out of descriptors, usually: until some close. stop() ends the loop.
+                if errno != EINTR, errno != ECONNABORTED { usleep(50_000) }
+                continue
             }
-            // Only this Mac: loopback, or one of its own addresses (the Mac reaching itself by its LAN IP).
-            if wildcard, !Self.exposeToNetwork, !Self.isLocal(peer.sin_addr) {
+            if !Self.allows(peer.sin_addr, wildcard: wildcard, loopbackOnly: loopbackOnly) {
                 close(client)
                 continue
             }
@@ -217,13 +233,15 @@ final class Relay: @unchecked Sendable {
 /// Each frame starts with a 0 byte, so an empty datagram isn't the empty frame that ends a connection.
 final class UDPRelay: @unchecked Sendable {
     private let fd: Int32
-    private let target: String
+    private var target: String
     private let wildcard: Bool
+    private let loopbackOnly: Bool
     private let closed = ManagedAtomicFlag()
     private let lock = NSLock()
     private var sessions: [String: (fd: Int32, last: Date)] = [:]
 
     init(_ address: String, _ port: UInt16, to target: String) throws {
+        let (address, loopbackOnly) = Relay.binding(address, port)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
@@ -240,11 +258,22 @@ final class UDPRelay: @unchecked Sendable {
         self.fd = fd
         self.target = target
         wildcard = address == "0.0.0.0"
+        self.loopbackOnly = loopbackOnly
         Thread { [self] in receive() }.start()
     }
 
     /// Stops within a quarter second (macOS doesn't wake a UDP socket's reader on shutdown, so the loop polls).
     func stop() { _ = closed.set() }
+
+    /// Sends to another target from now on, as a container made again has another address.
+    func retarget(_ new: String) {
+        lock.withLock {
+            guard new != target else { return }
+            target = new
+            for s in sessions.values { shutdown(s.fd, SHUT_RDWR) }  // their threads close them
+            sessions = [:]
+        }
+    }
 
     private func receive() {
         var buf = [UInt8](repeating: 0, count: 5 + 65536)
@@ -257,8 +286,7 @@ final class UDPRelay: @unchecked Sendable {
                 let n = buf.withUnsafeMutableBytes { b in
                     withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, b.baseAddress! + 5, 65536, 0, $0, &len) } }
                 }
-                // Only this Mac, unless ports are open to the network (as Relay's TCP ports).
-                if n >= 0, !wildcard || Relay.exposeToNetwork || Relay.isLocal(peer.sin_addr), let up = session(peer) {
+                if n >= 0, Relay.allows(peer.sin_addr, wildcard: wildcard, loopbackOnly: loopbackOnly), let up = session(peer) {
                     buf[4] = 0
                     _ = Relay.sendFrame(up, &buf, n + 1)
                 }
@@ -276,7 +304,7 @@ final class UDPRelay: @unchecked Sendable {
     private func session(_ peer: sockaddr_in) -> Int32? {
         let key = "\(peer.sin_addr.s_addr):\(peer.sin_port)"
         if let up = lock.withLock({ () -> Int32? in sessions[key]?.last = Date(); return sessions[key]?.fd }) { return up }
-        guard let up = Relay.open(target) else { return nil }
+        guard let up = Relay.open(lock.withLock { target }) else { return nil }
         lock.withLock { sessions[key] = (up, Date()) }
         Thread { [self] in
             var buf = [UInt8](repeating: 0, count: 1 + 65536)
@@ -306,8 +334,8 @@ final class PortForwards: @unchecked Sendable {
 
     /// Opens listeners for new ports and closes those no container or LoadBalancer service publishes any more.
     func sync(_ containers: [ContainerView], services: [ServiceRow] = []) {
-        let want = Self.wanted(services).merging(Self.wanted(containers)) { _, container in container }
-        for (key, relay) in relays where want[key] == nil {
+        let want = Self.covered(Self.wanted(services).merging(Self.wanted(containers)) { _, container in container })
+        for (key, relay) in relays where want[key] != relay.target {
             relay.stop()
             relays[key] = nil
             trace("ports: stopped forwarding \(key)")
@@ -317,17 +345,19 @@ final class PortForwards: @unchecked Sendable {
             udp[key] = nil
             trace("ports: stopped forwarding \(key)")
         }
+        for (key, relay) in udp { relay.retarget(want[key]!) }
         failed.formIntersection(want.keys)
-        for (key, target) in want where relays[key] == nil && udp[key] == nil && !failed.contains(key) {
+        // One another program has is tried again each time, until that program lets it go.
+        for (key, target) in want where relays[key] == nil && udp[key] == nil {
             let isUDP = key.hasPrefix("udp:")
             let parts = key.dropFirst(isUDP ? 4 : 0).split(separator: ":")
             guard parts.count == 2, let port = UInt16(parts[1]) else { continue }
             do {
                 if isUDP { udp[key] = try UDPRelay(String(parts[0]), port, to: target) } else { relays[key] = try Relay.tcp(String(parts[0]), port, to: target) }
+                failed.remove(key)
                 trace("ports: forwarding \(key)")
             } catch {
-                failed.insert(key)
-                trace("ports: cannot listen on \(key): \(error) (it stays reachable at \(VM.guestIP):\(port))")
+                if failed.insert(key).inserted { trace("ports: cannot listen on \(key): \(error) (it stays reachable at \(VM.guestIP):\(port))") }
             }
         }
     }
@@ -355,7 +385,12 @@ final class PortForwards: @unchecked Sendable {
                 out["\(udp)\(p.ip.isEmpty ? "0.0.0.0" : p.ip):\(pub)"] = target
             }
         }
-        // A port bound on all addresses also covers loopback.
+        return covered(out)
+    }
+
+    /// Without the loopback ports that one bound on all addresses covers.
+    static func covered(_ ports: [String: String]) -> [String: String] {
+        var out = ports
         for key in out.keys {
             let udp = key.hasPrefix("udp:") ? "udp:" : "", addr = key.dropFirst(udp.count)
             if addr.hasPrefix("127.0.0.1:"), out[udp + "0.0.0.0:" + addr.dropFirst(10)] != nil { out[key] = nil }

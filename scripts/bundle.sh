@@ -4,6 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
+# The app compares its own version with its Info.plist's (Updates.swift), so both are this one.
+VERSION="$(sed -n 's/.*let version = "\([0-9.]*\)".*/\1/p' Sources/HarborCore/Paths.swift)"
+[ -n "$VERSION" ] || { echo "Sources/HarborCore/Paths.swift has no version" >&2; exit 1; }
 swift build -c "$CONFIG" --product Harbor
 swift build -c "$CONFIG" --product harbord
 swift build -c "$CONFIG" --product hb
@@ -45,6 +48,7 @@ for f in kernel root.erofs kernel-desktop initrd-x86 harbor-mac video-arm64.so v
   cp "build/vm/$f" "$APP/Contents/Resources/vm/$f"
 done
 cp vm/desktop/video/install.sh "$APP/Contents/Resources/vm/video.sh"
+cp vm/desktop/trust.sh "$APP/Contents/Resources/vm/trust.sh"
 # What installs Windows: built by `just windows` (not in git).
 [ -d build/vm/windows ] || { echo "build/vm/windows is missing: run \`just windows\` first" >&2; exit 1; }
 cp -R build/vm/windows "$APP/Contents/Resources/vm/windows"
@@ -78,8 +82,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSAccentColorName</key><string>AccentColor</string>
-  <key>CFBundleShortVersionString</key><string>0.1.3</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <!-- Microsoft hands out Windows without TLS; WindowsSetup checks it. -->

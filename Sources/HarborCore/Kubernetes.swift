@@ -35,8 +35,8 @@ public enum Kubernetes {
         return Status(state: state, ip: state == "running" ? VM.guestIP : nil)
     }
 
-    /// Starts k3s (downloading it the first time, ~70 MB), waits for the node to be Ready and makes `harbor` the
-    /// current kubectl context.
+    /// Starts k3s (downloading it the first time, ~70 MB), waits for the node to be Ready and adds the
+    /// `harbor` kubectl context, current only when no other is.
     public static func enable() async throws {
         let out = try await VM.run("harbor-k3s start", timeout: 600)
         if out.contains("failed") { throw Failure(description: out.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -141,9 +141,7 @@ public enum Kubernetes {
 
     /// `kubectl logs --timestamps` puts an RFC 3339 time (nanoseconds) and a space before each line.
     static func parseLogLine(_ line: String) -> (time: Date?, text: String) {
-        guard let space = line.firstIndex(of: " "), line[..<space].hasSuffix("Z"),
-            let time = try? Date(String(line.prefix(19)) + "Z", strategy: .iso8601)
-        else { return (nil, line) }
+        guard let space = line.firstIndex(of: " "), let time = JSON.time(line[..<space]) else { return (nil, line) }
         return (time, String(line[line.index(after: space)...]))
     }
 
@@ -258,13 +256,19 @@ public enum Kubernetes {
     }
 
     private static func saveKubeconfig(_ yaml: String) throws {
-        let dir = kubeconfigURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try Data(yaml.utf8).write(to: kubeconfigURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kubeconfigURL.path)
+        try save(yaml, to: kubeconfigURL)
     }
 
-    /// Adds (or replaces) Harbor's cluster, user and context, pointed at the VM's API server, and makes it current.
+    /// Writes through a link, as kubectl does: the file may be in a dotfiles repository.
+    static func save(_ yaml: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = url.resolvingSymlinksInPath()
+        try Data(yaml.utf8).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    /// Adds (or replaces) Harbor's cluster, user and context, pointed at the VM's API server. A context that's
+    /// already current stays so: switching it would send the user's next `kubectl apply` to the wrong cluster.
     static func mergeKubeconfig(existing: String, k3s: String) throws -> String {
         guard let k = try Yams.load(yaml: k3s) as? [String: Any],
             var cluster = ((k["clusters"] as? [[String: Any]])?.first?["cluster"]) as? [String: Any],
@@ -281,7 +285,7 @@ public enum Kubernetes {
             list.append(entry.merging(["name": Self.cluster]) { a, _ in a })
             config[key] = list
         }
-        config["current-context"] = Self.cluster
+        if (config["current-context"] as? String ?? "").isEmpty { config["current-context"] = Self.cluster }
         return try Yams.dump(object: config)
     }
 
@@ -365,6 +369,8 @@ public struct ServiceRow: Sendable, Identifiable, Hashable {
     }
 
     public var id: String { "\(namespace)/\(name)" }
+    /// Its key among containers' IDs in `WebPorts`.
+    var webKey: String { "service:\(id)" }
     public let namespace: String
     public let name: String
     public let type: String
@@ -393,6 +399,15 @@ public struct ServiceRow: Sendable, Identifiable, Hashable {
         if type == "LoadBalancer" { out.append("localhost:\(p.port)") }
         if let np = p.nodePort, type == "LoadBalancer" || type == "NodePort" { out.append("localhost:\(np)") }
         return out
+    }
+
+    /// What reaches it from the Mac, a row a port, as `ContainerView.urls`. `webPorts` is `Harbor.readWebPorts()`.
+    public func urls(webPorts: [String: Int]) -> [(port: String, urls: [String])] {
+        ports.map { p in
+            let web = p.proto == "TCP" && (webPorts[webKey] == p.port || p.port == 443), scheme = p.port == 443 ? "https" : "http"
+            let https = web && HTTPS.served(self, webPorts: webPorts) ? domain.map { ["https://\($0)"] } ?? [] : []
+            return ("\(p.port)/\(p.proto.lowercased())", https + addresses(p).map { web ? "\(scheme)://\($0)" : $0 })
+        }.filter { !$0.urls.isEmpty }
     }
 
     public var isSystem: Bool { Kubernetes.isSystemNamespace(namespace) || (namespace == "default" && name == "kubernetes") }

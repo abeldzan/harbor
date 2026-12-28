@@ -11,6 +11,8 @@ Each tool is an `hb` command run for the agent, so it sees what you would see in
 | `guide` | Returns Harbor's skill: how machines, sandboxes, addresses and desktops work | |
 | `list` | Lists machines, desktops, containers and pods as JSON: name, state, domain and more | `all`: Kubernetes' own pods too |
 | `logs` | The last lines of a machine's, container's or pod's logs | `lines`: how many, 200 if left out |
+| `urls` | The addresses containers, Kubernetes services, machines and desktops answer on, a line a port | `name`; `all`: Kubernetes' own services too |
+| `shared_folders` | The Mac's folders each desktop has, and where | `name` |
 | `snapshots` | A machine's snapshots, newest first, or every machine's | `name` |
 
 ## Run and manage
@@ -40,6 +42,8 @@ Places are pixels of the picture `desktop_screenshot` returns, at most 1024×768
 
 | Tool | What it does | Options |
 |---|---|---|
+| `share_folder` | Shares a folder of your Mac with a desktop, which can then change what's in it, and says where the desktop has it | `folder`: its whole path |
+| `unshare_folder` | Stops sharing it. Nothing in it is deleted | `folder` |
 | `desktop_screenshot` | A picture of the screen | `region`: a part up close, for small text; `wait`: seconds to wait, at most 30, for the screen to change and settle |
 | `desktop_click` | Clicks at a place | `button`: `left`, `right` or `middle`; `double`; `keys`: held while it clicks, like `shift` |
 | `desktop_move` | Moves the pointer | |
@@ -57,6 +61,9 @@ Every action also takes `intent`, a few words shown under the agent's pointer, a
 | `list` | `hb ls --json` |
 | `run` | `hb run NAME sh -c 'COMMAND'` |
 | `logs` | `hb logs NAME -n 200` |
+| `urls` | `hb urls NAME` |
+| `share_folder`, `unshare_folder` | `hb share DESKTOP FOLDER`, `hb unshare DESKTOP FOLDER` |
+| `shared_folders` | `hb shares DESKTOP` |
 | `start`, `stop`, `restart` | `hb start NAME`, `hb stop NAME`, `hb restart NAME` |
 | `delete` | `hb rm -f NAME` |
 | `create_machine` | `hb new NAME DISTRO`, with `--intel`, `--temp`, `--no-files`, `--offline` |
