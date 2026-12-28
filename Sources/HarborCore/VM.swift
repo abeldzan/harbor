@@ -113,6 +113,7 @@ public enum VM {
                 if await isUp() { return }
                 if runningPID() == nil {  // maybe only now: one that was powering off is waited for
                     guard !launched else { throw Failure("The Linux VM exited: \(tail(of: log))") }
+                    guard await !starting.closed else { throw Failure("The Linux VM stays off while the Mac shuts down.") }
                     try install()
                     try launch()
                     launched = true
@@ -135,8 +136,10 @@ public enum VM {
         }
     }
 
-    /// Powers the guest off (dockerd stops its containers first) and waits for harbor-vm to exit.
-    public static func stop() async {
+    /// Powers the guest off (dockerd stops its containers first) and waits for harbor-vm to exit. `forGood`, this process
+    /// doesn't start it again: Daemon.run otherwise brings back a VM it finds off.
+    public static func stop(forGood: Bool = false) async {
+        if forGood { await starting.close() }
         guard let pid = runningPID() else { return }
         // dockerd stops its containers on TERM; those with a restart policy come back on the next boot.
         _ = try? await run("kill -TERM $(pidof dockerd) 2>/dev/null; for i in $(seq 1 200); do pidof dockerd >/dev/null || break; sleep 0.1; done; sync; poweroff -f", timeout: 30)
@@ -509,6 +512,8 @@ final class ManagedAtomicFlag: @unchecked Sendable {
 /// Runs one start at a time; callers that arrive meanwhile wait for it.
 actor StartGate {
     private var current: Task<Void, Error>?
+    private(set) var closed = false
+    func close() { closed = true }
     func run(_ work: @escaping @Sendable () async throws -> Void) async throws {
         if let current { return try await current.value }
         let t = Task { try await work() }
