@@ -5,7 +5,7 @@
 Docker, Kubernetes, Linux and Windows on your Mac, in one native app. One small Linux VM runs the real Docker Engine
 and, when you turn it on, Kubernetes. Linux machines, Linux desktops and Windows 11 each open in a window.
 
-**[Website](https://harbor.abeldzan.dev/)** · **[Guide](https://harbor.abeldzan.dev/guide/)** · **[Releases](https://github.com/abeldzan/harbor/releases)** · **[Sponsor](https://github.com/sponsors/abeldzan)**
+**[Website](https://harbor.abeldzan.dev/)** · **[Guide](https://harbor.abeldzan.dev/guide/)** · **[Releases](https://github.com/abeldzan/harbor/releases)**
 
 ![Harbor's window: a compose project's containers, with one container's CPU and memory](docs/assets/media/up.webp)
 
