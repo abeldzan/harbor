@@ -65,7 +65,9 @@ These are in the **Settings** of every desktop, and make one that serves your ho
 
 **Start when Harbor opens** starts it by itself. Turn on **Open at login** in Harbor's own settings too. To have it back after a power cut without you there, the Mac has to start and log in by itself: in System Settings, turn on **Start up automatically after a power failure** (Energy) and choose a user under **Automatically log in as** (Users & Groups), which needs FileVault to be off.
 
-Shut the desktop down before you restart your Mac or shut it down. macOS cuts its power otherwise, and what it hadn't written yet is lost.
+When you shut your Mac down, restart it or log out, Harbor shuts the desktops that run down first, which takes most of them a few seconds. Keep Harbor open for that; its window can be closed. If Harbor isn't open, macOS cuts their power, and what they hadn't written yet is lost. So it is with `sudo reboot` and `sudo shutdown` in the terminal, and when you hold the power button.
+
+macOS waits 45 seconds for Harbor. If a desktop needs longer, such as Windows while it installs updates, macOS doesn't restart and says that Harbor failed to quit. Harbor goes on waiting and quits once the desktop is down; then restart again. If another app stops the restart, open Harbor again to have your desktops back.
 
 **Network** puts it on your home network, by Ethernet or Wi-Fi. Your router then gives it an address of its own, and phones, TVs and other computers reach it there. **Settings** shows the address once it's known. While it's on your network:
 
@@ -107,7 +109,7 @@ Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** 
 - In Linux that Harbor installed, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
 - The command button sends every shortcut to Linux, even the ones macOS would take.
 - **Control** decides whether your mouse and keyboard reach it. Turn it off to watch: moving or scrolling over the screen then does nothing there. An AI agent acting on it turns it off, so you don't get in its way; turn it on to take over.
-- Closing the window doesn't stop it. **Shut Down** does.
+- Closing the window or quitting Harbor doesn't stop it. **Shut Down** does, and so does [shutting your Mac down](#run-a-server).
 
 {% include shot.html name="desktop-in-app" alt="A Fedora desktop shown inside Harbor's main window, next to the list of machines" %}
 

@@ -509,6 +509,19 @@ public enum Desktops {
         if runningPID(d) == pid { kill(pid, SIGKILL) }
     }
 
+    /// Whether the event that asks Harbor to quit says that the Mac shuts down, restarts or logs out, which ends desktops too.
+    public static func macIsEnding(_ quit: NSAppleEventDescriptor?) -> Bool {
+        guard let why = quit?.attributeDescriptor(forKeyword: kAEQuitReason)?.typeCodeValue else { return false }
+        return [kAEShutDown, kAERestart, kAEReallyLogOut].contains(why)
+    }
+
+    /// Shuts down all that run, at the same time.
+    public static func stopAll() async {
+        await withTaskGroup(of: Void.self) { group in
+            for d in list() where runningPID(d) != nil { group.addTask { await stop(d) } }
+        }
+    }
+
     /// Stops it and deletes its disk and everything else of it.
     public static func delete(_ d: Desktop) async throws {
         if let pid = runningPID(d) {

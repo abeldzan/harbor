@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct HarborApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
     @AppStorage("showMenuBarExtra") private var showMenuBarExtra = true
 
@@ -53,6 +54,20 @@ struct HarborApp: App {
         MenuBarExtra("Harbor", systemImage: "shippingbox.fill", isInserted: $showMenuBarExtra) {
             HarborMenu().environment(model)
         }
+    }
+}
+
+/// Desktops outlive Harbor, but not the Mac's session: macOS would kill them, and what they hadn't written yet is lost.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+        guard Desktops.macIsEnding(NSAppleEventManager.shared().currentAppleEvent) else { return .terminateNow }
+        trace("the Mac is shutting down, restarting or logging out: shutting desktops down")
+        // macOS waits 45 seconds for this, and then calls the restart off rather than killing anything.
+        Task {
+            await Desktops.stopAll()
+            app.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
 

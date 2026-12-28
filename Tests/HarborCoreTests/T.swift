@@ -1109,6 +1109,18 @@ func fileBrowserUploads() async throws {
     await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
 }
 
+@Test func desktopsShutDownWithTheMacButNotWithHarbor() {
+    func quit(_ why: OSType?) -> NSAppleEventDescriptor {
+        let e = NSAppleEventDescriptor(eventClass: kCoreEventClass, eventID: kAEQuitApplication, targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        if let why { e.setAttribute(NSAppleEventDescriptor(typeCode: why), forKeyword: kAEQuitReason) }
+        return e
+    }
+    #expect([kAEShutDown, kAERestart, kAEReallyLogOut].allSatisfy { Desktops.macIsEnding(quit($0)) })
+    #expect(!Desktops.macIsEnding(nil))  // Harbor's own Quit, and its restart after an update
+    #expect(!Desktops.macIsEnding(quit(nil)))  // the Dock's, or another program's
+    #expect(!Desktops.macIsEnding(quit(kAEQuitAll)))
+}
+
 @Test func aDesktopIsNotDeletedWhileItIsExported() async throws {
     let d = Desktop(name: "zz-delete-\(UInt32.random(in: 0...UInt32.max))", system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
     try FileManager.default.createDirectory(at: Desktops.dir(d.name), withIntermediateDirectories: true)
