@@ -1054,7 +1054,7 @@ index e1dee8e..38f0e1f 100644
     vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
                                                args->pSparseMemoryRequirementCount,
 diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
-index 7a2ab7e..bd2295b 100644
+index 7a2ab7e..f1e25e5 100644
 --- a/src/venus/vkr_physical_device.c
 +++ b/src/venus/vkr_physical_device.c
 @@ -508,16 +508,43 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
@@ -1107,7 +1107,27 @@ index 7a2ab7e..bd2295b 100644
        }
     }
  
-@@ -803,6 +830,13 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
+@@ -767,6 +794,11 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures(
+    vk->GetPhysicalDeviceFeatures(args->physicalDevice, args->pFeatures);
+ }
+ 
++/* Harbor: programs that have the guest's DRM device find the Vulkan one by its PCI
++ * ID (FFmpeg, as media servers use it), so the ID is the virtual GPU's.
++ */
++#define VKR_VIRTIO_GPU_PCI_ID 0x1050
++
+ static void
+ vkr_dispatch_vkGetPhysicalDeviceProperties(
+    UNUSED struct vn_dispatch_context *dispatch,
+@@ -776,6 +808,7 @@ vkr_dispatch_vkGetPhysicalDeviceProperties(
+       vkr_physical_device_from_handle(args->physicalDevice);
+ 
+    *args->pProperties = physical_dev->properties;
++   args->pProperties->deviceID = VKR_VIRTIO_GPU_PCI_ID;
+ }
+ 
+ static void
+@@ -803,6 +836,13 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties(
     *args->pMemoryProperties = physical_dev->memory_properties;
  }
  
@@ -1121,7 +1141,7 @@ index 7a2ab7e..bd2295b 100644
  static void
  vkr_dispatch_vkGetPhysicalDeviceFormatProperties(
     UNUSED struct vn_dispatch_context *dispatch,
-@@ -858,6 +892,23 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures2(
+@@ -858,6 +898,23 @@ vkr_dispatch_vkGetPhysicalDeviceFeatures2(
  
     vn_replace_vkGetPhysicalDeviceFeatures2_args_handle(args);
     vk->GetPhysicalDeviceFeatures2(args->physicalDevice, args->pFeatures);
@@ -1145,7 +1165,15 @@ index 7a2ab7e..bd2295b 100644
  }
  
  static void
-@@ -921,6 +972,43 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+@@ -871,6 +928,7 @@ vkr_dispatch_vkGetPhysicalDeviceProperties2(
+ 
+    vn_replace_vkGetPhysicalDeviceProperties2_args_handle(args);
+    vk->GetPhysicalDeviceProperties2(args->physicalDevice, args->pProperties);
++   args->pProperties->properties.deviceID = VKR_VIRTIO_GPU_PCI_ID;
+ }
+ 
+ static void
+@@ -921,6 +979,43 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
     vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
     vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
                                            args->pFormatProperties);
@@ -1189,7 +1217,7 @@ index 7a2ab7e..bd2295b 100644
  }
  
  static void
-@@ -932,9 +1020,44 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+@@ -932,9 +1027,44 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
        vkr_physical_device_from_handle(args->physicalDevice);
     struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
  
@@ -1234,7 +1262,7 @@ index 7a2ab7e..bd2295b 100644
  }
  
  static void
-@@ -960,6 +1083,14 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+@@ -960,6 +1090,14 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
        vkr_physical_device_from_handle(args->physicalDevice);
     struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
  

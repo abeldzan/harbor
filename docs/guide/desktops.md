@@ -58,6 +58,7 @@ It starts from the ISO, and you install the system on its screen, on the disk Ha
 - Your Mac is `10.88.N.1` in it, its gateway, where only servers that listen on every address answer. `host.harbor.local` doesn't work there, containers' names may not either, and it doesn't trust Harbor's certificate by itself.
 - After your Mac has slept, its clock is behind until its own time service sets it. chrony does that for a large difference only with `makestep 1 -1` in its settings.
 - To have its programs use your Mac's [media engine](#video), copy the command in **Settings** and run it there. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
+- In fnOS, that command also sets up its own media service. Then turn on the GPU in fnOS's settings, where it's called **AMD Device 1050**. fnOS can't play standard (not HDR) video with picture subtitles, as Blu-rays have, while it's on.
 
 ## Run a server
 
@@ -121,6 +122,8 @@ Your Mac's media engine plays and exports video in Linux, in apps that use VA-AP
 |---|---|---|---|---|
 | Play | yes | yes, also 10-bit | yes, also 10-bit | M3 and later |
 | Export | yes | yes, also 10-bit | on the CPU | on the CPU |
+
+It can also resize video, as media servers do.
 
 In an app's export settings, choose the encoder with **VAAPI** in its name. With ffmpeg:
 

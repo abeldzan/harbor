@@ -978,6 +978,37 @@ func fileBrowserUploads() async throws {
     #expect(try DesktopSetup.boot(longest, image: nil, dir: file, kernel: file, x86Initrd: file).cmdline.utf8.count < 2048)
 }
 
+/// fnOS's media service is told the Mac's GPU is AMD's, and nothing else is: its own copy of the list says so, not the system's.
+@Test func fnOSFindsTheMacsGPU() throws {
+    let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let install = try String(contentsOf: repo.appending(path: "vm/desktop/video/install.sh"), encoding: .utf8)
+    let script = String(try #require(install.components(separatedBy: "fnos.sh <<'M'\n").last?.components(separatedBy: "\nM\n").first))
+    let fm = FileManager.default
+    for (vendor, found) in [("0x1af4", true), ("0x10de", false)] {
+        let root = URL(fileURLWithPath: "/tmp/harbor-fnos-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        func read(_ path: String) -> String? { try? String(contentsOf: root.appending(path: path), encoding: .utf8).trimmingCharacters(in: .newlines) }
+        for (slot, vendor, device) in [("0000:00:01.0", vendor, "0x1050"), ("0000:00:02.0", "0x1af4", "0x1041")] {
+            let card = root.appending(path: "sys/devices/pci0000:00/\(slot)")
+            try fm.createDirectory(at: card, withIntermediateDirectories: true)
+            try "\(vendor)\n".write(to: card.appending(path: "vendor"), atomically: true, encoding: .utf8)
+            try "\(device)\n".write(to: card.appending(path: "device"), atomically: true, encoding: .utf8)
+        }
+        try fm.createDirectory(at: root.appending(path: "sys/class/drm/renderD128"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: root.appending(path: "sys/class/drm/renderD128/device"), withDestinationURL: root.appending(path: "sys/devices/pci0000:00/0000:00:01.0"))
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script.replacingOccurrences(of: "/sys/", with: root.path + "/sys/").replacingOccurrences(of: "/run/", with: root.path + "/run/")]
+        try p.run()
+        p.waitUntilExit()
+        #expect(read("run/harbor-fnos/env")?.contains("LIBVA_DRIVER_NAME=harbor") == (found ? true : nil))
+        #expect(read("run/harbor-fnos/pci/0000:00:01.0/vendor") == (found ? "0x1002" : nil))
+        #expect(read("run/harbor-fnos/pci/0000:00:01.0/device") == (found ? "0x1050" : nil))
+        #expect(read("run/harbor-fnos/pci/0000:00:02.0/vendor") == (found ? "0x1af4" : nil))
+        #expect(read("sys/devices/pci0000:00/0000:00:01.0/vendor") == vendor)
+    }
+}
+
 @Test func macPortsDecideWhereARequestGoes() {
     let vm = VM.guestIP
     func target(_ line: String, peer: String = VM.guestIP, loopback: Bool = true, harbor: Set<UInt16> = [2375]) -> MacPorts.Target? {

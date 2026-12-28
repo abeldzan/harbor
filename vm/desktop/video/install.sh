@@ -30,6 +30,36 @@ M
     touch "$snap/kernel-gpu-$v-sentinel"
 fi
 
+# fnOS's media service only uses graphics cards of the makers it knows, and does with AMD's what this driver can do. So
+# that service, and nothing else, finds the Mac's GPU as a card of AMD's in the list of PCI devices. Its drivers look
+# elsewhere, and see what it is. This is done each time the service starts, and only if that GPU is there.
+if [ -x /usr/trim/bin/mediasrv ]; then
+    cat > /usr/local/lib/harbor/fnos.sh <<'M'
+#!/bin/sh
+to=/run/harbor-fnos
+rm -rf $to
+for gpu in /sys/class/drm/renderD*/device; do
+    [ "$(cat "$gpu/vendor" "$gpu/device" | tr -d '\n')" = 0x1af40x1050 ] || continue
+    # From here, since the service's last list may still be in the place of the system's.
+    mkdir -p $to/pci && ln -s $(find /sys/devices -type d -name '????:??:??.?') $to/pci
+    gpu=$(readlink -f "$gpu") card=$to/pci/${gpu##*/}
+    rm "$card" && mkdir "$card" && ln -s "$gpu"/* "$card" && rm "$card/vendor" && echo 0x1002 > "$card/vendor"
+    # Without a Vulkan driver, or with that layer, its Vulkan calls itself until it crashes. The driver has to stay loaded,
+    # since threads that used it call it as they end.
+    printf '%s\n' LIBVA_DRIVER_NAME=harbor LIBVA_DRIVERS_PATH=/usr/local/lib/harbor VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json VK_LOADER_LAYERS_DISABLE='~implicit~' LD_PRELOAD=libvulkan_virtio.so > $to/env
+    break
+done
+M
+    mkdir -p /etc/systemd/system/mediasrv.service.d
+    cat > /etc/systemd/system/mediasrv.service.d/harbor.conf <<'M'
+[Service]
+ExecStartPre=-+/bin/sh /usr/local/lib/harbor/fnos.sh
+EnvironmentFile=-/run/harbor-fnos/env
+BindReadOnlyPaths=-/run/harbor-fnos/pci:/sys/bus/pci/devices
+M
+    systemctl daemon-reload && systemctl try-restart mediasrv
+fi
+
 # What somebody set themselves stays. GStreamer uses only the drivers it knows unless it's told otherwise.
 grep -q '^LIBVA_DRIVER_NAME=' /etc/environment && ! grep -q '^LIBVA_DRIVER_NAME=harbor$' /etc/environment && exit 0
 for v in LIBVA_DRIVER_NAME=harbor LIBVA_DRIVERS_PATH=/usr/local/lib/harbor GST_VA_ALL_DRIVERS=1; do

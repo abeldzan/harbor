@@ -1,5 +1,5 @@
 // Harbor's VA-API driver: gives Linux desktops' programs (Firefox, mpv, FFmpeg, GStreamer, OBS) the Mac's media engine.
-// It writes the streams' headers again (headers.c), and harbor-desktop decodes and encodes them (video.m).
+// It writes the streams' headers again (headers.c), and harbor-desktop decodes, scales and encodes them (video.m).
 //
 // It talks through the virtual GPU, which browsers' sandboxes let their video processes use. Pictures are the memory
 // Venus shares with the Mac: the Mac writes them there, and what draws them imports them, so nothing copies them in Linux.
@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <va/va_backend.h>
+#include <va/va_backend_vpp.h>
 #include <va/va_drmcommon.h>
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
@@ -37,7 +38,7 @@ struct blob { uint32_t handle, resource; size_t size; void *at; };
 
 struct surface;
 // Memory for one picture's stream, on its way to the Mac or back.
-struct job { struct blob blob; struct surface *surface; bool busy; };
+struct job { struct blob blob; struct surface *surface, *source; bool busy; };  // `source`: what it scales
 
 struct config { VAProfile profile; VAEntrypoint entrypoint; uint32_t format, rate_control; };
 struct surface { struct blob plane[2]; unsigned width, height, pitch; bool ten_bit, failed; struct job *job; };
@@ -143,7 +144,7 @@ static void blob_free(struct driver *d, struct blob *b) {
 }
 
 static bool tell(struct driver *d, const struct video_command *c, const struct blob *const *blobs, unsigned count) {
-    struct { char magic[8]; uint32_t words[4 + sizeof *c / 4]; } m = {.magic = "HARBORV1"};
+    struct { char magic[8]; uint32_t words[6 + sizeof *c / 4]; } m = {.magic = "HARBORV1"};
     m.words[0] = count;
     for (unsigned k = 0; k < count; k++) m.words[1 + k] = blobs[k]->resource;
     memcpy(m.words + 1 + count, c, sizeof *c);
@@ -166,6 +167,7 @@ static bool finish(struct job *j) {
         j->surface->job = NULL;
         j->surface = NULL;
     }
+    if (j->source) j->source->job = NULL, j->source = NULL;
     return ok;
 }
 
@@ -174,11 +176,12 @@ static void job_free(struct driver *d, struct job *j) {
     blob_free(d, &j->blob);
 }
 
-static bool start(struct driver *d, struct job *j, struct surface *s, const struct video_command *c) {
+static bool start(struct driver *d, struct job *j, struct surface *s, struct surface *source, const struct video_command *c) {
     if (s->job) finish(s->job);
+    if (source && source->job) finish(source->job);
     shared(j)->size = 0;
     atomic_store_explicit((_Atomic uint32_t *)&shared(j)->state, VIDEO_PENDING, memory_order_release);
-    if (!tell(d, c, (const struct blob *[]){&j->blob, &s->plane[0], &s->plane[1]}, 3)) {
+    if (!tell(d, c, (const struct blob *[]){&j->blob, &s->plane[0], &s->plane[1], source ? &source->plane[0] : NULL, source ? &source->plane[1] : NULL}, source ? 5 : 3)) {
         shared(j)->state = VIDEO_FAILED;
         s->failed = true;
         return false;
@@ -186,6 +189,7 @@ static bool start(struct driver *d, struct job *j, struct surface *s, const stru
     j->busy = true;
     j->surface = s;
     s->job = j;
+    if ((j->source = source)) source->job = j;
     return true;
 }
 
@@ -200,6 +204,7 @@ static const struct { VAProfile profile; enum video_codec codec; int idc; bool e
     {VAProfileVP9Profile0, VIDEO_VP9, 0, false, VA_RT_FORMAT_YUV420},
     {VAProfileVP9Profile2, VIDEO_VP9, 2, false, VA_RT_FORMAT_YUV420_10},
     {VAProfileAV1Profile0, VIDEO_AV1, 0, false, VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10},
+    {VAProfileNone, VIDEO_NONE, 0, false, VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_YUV420_10},  // scaling
 };
 
 static int profile_of(const struct driver *d, VAProfile p) {
@@ -218,7 +223,7 @@ static VAStatus query_entrypoints(VADriverContextP ctx, VAProfile profile, VAEnt
     DRIVER;
     const int k = profile_of(d, profile);
     if (k < 0) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-    list[0] = VAEntrypointVLD;
+    list[0] = profile == VAProfileNone ? VAEntrypointVideoProc : VAEntrypointVLD;
     list[1] = VAEntrypointEncSlice;
     *count = profiles[k].encodes ? 2 : 1;
     return VA_STATUS_SUCCESS;
@@ -227,7 +232,7 @@ static VAStatus query_entrypoints(VADriverContextP ctx, VAProfile profile, VAEnt
 static VAStatus check_config(const struct driver *d, VAProfile profile, VAEntrypoint e) {
     const int k = profile_of(d, profile);
     if (k < 0) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
-    return e == VAEntrypointVLD || (e == VAEntrypointEncSlice && profiles[k].encodes) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    return e == (profile == VAProfileNone ? VAEntrypointVideoProc : VAEntrypointVLD) || (e == VAEntrypointEncSlice && profiles[k].encodes) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 }
 
 static uint32_t attribute(const struct driver *d, VAProfile profile, VAEntrypoint e, VAConfigAttribType type) {
@@ -239,7 +244,7 @@ static uint32_t attribute(const struct driver *d, VAProfile profile, VAEntrypoin
     case VAConfigAttribDecSliceMode: return e == VAEntrypointVLD ? VA_DEC_SLICE_MODE_NORMAL : VA_ATTRIB_NOT_SUPPORTED;
     default: break;
     }
-    if (e == VAEntrypointVLD) return VA_ATTRIB_NOT_SUPPORTED;
+    if (e != VAEntrypointEncSlice) return VA_ATTRIB_NOT_SUPPORTED;
     switch (type) {
     case VAConfigAttribRateControl: return VA_RC_CQP | VA_RC_CBR | VA_RC_VBR;
     // VideoToolbox writes the headers, and predicts pictures from the one before.
@@ -678,6 +683,7 @@ static bool add_slice(struct context *c, enum video_codec codec, const void *par
     case VIDEO_AV1:
         av1_tile(&c->picture, &c->p.av1, data, size, c->tiles++);
         return true;
+    case VIDEO_NONE: break;
     }
     return false;
 }
@@ -764,6 +770,45 @@ static void render_encode(struct context *c, const struct buffer *b) {
     }
 }
 
+// A job of the context's, with the memory it needs. If that has to be made, it's of `size`.
+static struct job *next_job(struct driver *d, struct context *c, size_t need, size_t size) {
+    struct job *j = &c->jobs[c->next++ % jobs];
+    if (j->busy) finish(j);
+    if (j->blob.size >= need) return j;
+    blob_free(d, &j->blob);
+    if (blob_make(d, &j->blob, size) && blob_map(d, &j->blob)) return j;
+    blob_free(d, &j->blob);
+    return NULL;
+}
+
+// shortcut: a picture is only scaled, between 8 and 10 bits too, and fills the other. Filters, turning, blending and other
+// colors are refused; the Mac could do some of them, if a program that matters asks for them
+static VAStatus scale(struct driver *d, struct context *c, const struct buffer *b) {
+    const VAProcPipelineParameterBuffer *p = b->data;
+    if (b->type != VAProcPipelineParameterBufferType || b->size < sizeof *p || !b->count) return VA_STATUS_ERROR_INVALID_BUFFER;
+    struct surface *s = c->target, *source = find(d, SURFACE, p->surface);
+    if (!source || source == s) return VA_STATUS_ERROR_INVALID_SURFACE;
+    const VARectangle from = p->surface_region ? *p->surface_region : (VARectangle){0, 0, source->width, source->height};
+    const VARectangle to = p->output_region ? *p->output_region : (VARectangle){0, 0, s->width, s->height};
+    if (from.x < 0 || from.y < 0 || !from.width || !from.height || from.x + from.width > source->width || from.y + from.height > source->height ||
+        !to.width || !to.height || to.width > s->width || to.height > s->height) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    // What's beyond a picture that fills it is what programs add to a surface to round its size.
+    if (p->num_filters || p->rotation_state != VA_ROTATION_NONE || p->mirror_state != VA_MIRROR_NONE || p->blend_state || to.x || to.y || s->width - to.width >= 64 || s->height - to.height >= 64) return VA_STATUS_ERROR_UNIMPLEMENTED;
+    struct job *j = next_job(d, c, sizeof(struct video_job), sizeof(struct video_job));
+    if (!j) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    return start(d, j, s, source, &(struct video_command){.op = VIDEO_SCALE, .session = c->session, .width = to.width, .height = to.height, .ten_bit = s->ten_bit, .pitch = s->pitch,
+                 .from_x = from.x & ~1, .from_y = from.y & ~1, .from_width = from.width, .from_height = from.height, .from_ten_bit = source->ten_bit, .from_pitch = source->pitch}) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
+static VAStatus query_filters(VADriverContextP ctx, VAContextID id, VAProcFilterType *list, unsigned *count) { *count = 0; return VA_STATUS_SUCCESS; }
+static VAStatus query_filter_caps(VADriverContextP ctx, VAContextID id, VAProcFilterType type, void *caps, unsigned *count) { return VA_STATUS_ERROR_UNSUPPORTED_FILTER; }
+static VAStatus query_pipeline_caps(VADriverContextP ctx, VAContextID id, VABufferID *filters, unsigned count, VAProcPipelineCaps *caps) {
+    if (count) return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+    *caps = (VAProcPipelineCaps){.rotation_flags = 1 << VA_ROTATION_NONE, .max_input_width = largest, .max_input_height = largest, .min_input_width = 16, .min_input_height = 16,
+                                 .max_output_width = largest, .max_output_height = largest, .min_output_width = 16, .min_output_height = 16};
+    return VA_STATUS_SUCCESS;
+}
+
 static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID *list, int count) {
     DRIVER;
     LOCKED;
@@ -773,7 +818,10 @@ static VAStatus render_picture(VADriverContextP ctx, VAContextID id, VABufferID 
     for (int k = 0; k < count; k++) {
         const struct buffer *b = find(d, BUFFER, list[k]);
         if (!b) return VA_STATUS_ERROR_INVALID_BUFFER;
-        if (c->config.entrypoint == VAEntrypointVLD) render_decode(c, b);
+        if (c->config.entrypoint == VAEntrypointVideoProc) {
+            const VAStatus err = scale(d, c, b);
+            if (err) return err;
+        } else if (c->config.entrypoint == VAEntrypointVLD) render_decode(c, b);
         else render_encode(c, b);
     }
     return VA_STATUS_SUCCESS;
@@ -786,18 +834,14 @@ static bool decode(struct driver *d, struct context *c, struct surface *s, unsig
     if (m.width > s->width) m.width = s->width;
     if (m.height > s->height) m.height = s->height;
     if (sets->failed || head->failed || rest->failed || !rest->size) return false;
-    struct job *j = &c->jobs[c->next++ % jobs];
-    if (j->busy) finish(j);
     const size_t need = sizeof(struct video_job) + sets->size + m.picture_size;
-    if (j->blob.size < need) {
-        blob_free(d, &j->blob);
-        if (!blob_make(d, &j->blob, need * 3 / 2 + (256 << 10)) || !blob_map(d, &j->blob)) return blob_free(d, &j->blob), false;
-    }
+    struct job *j = next_job(d, c, need, need * 3 / 2 + (256 << 10));
+    if (!j) return false;
     uint8_t *to = shared(j)->data;
     memcpy(to, sets->at, sets->size);
     if (head->size) memcpy(to + sets->size, head->at, head->size);
     memcpy(to + sets->size + head->size, rest->at, rest->size);
-    return start(d, j, s, &m);
+    return start(d, j, s, NULL, &m);
 }
 
 static bool decode_av1(struct driver *d, struct context *c, const VADecPictureParameterBufferAV1 *p, const struct bytes *tiles, const VASurfaceID needed[8], bool *kept) {
@@ -836,6 +880,7 @@ static VAStatus end_decode(struct driver *d, struct context *c) {
         if (!ok) c->target->failed = true;
         return ok ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_DECODING_ERROR;
     }
+    case VIDEO_NONE: break;
     }
     ok = ok && decode(d, c, c->target, count, &sets, &none, &c->picture);
     if (!ok) c->target->failed = true;
@@ -856,7 +901,7 @@ static VAStatus end_encode(struct driver *d, struct context *c) {
     if (c->config.rate_control == VA_RC_CQP) e->bitrate = 0;
     if (!e->qp || e->qp > 51) e->qp = e->qp ? 51 : 1;
     if (b->job.busy) finish(&b->job);
-    return start(d, &b->job, c->target, e) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_ENCODING_ERROR;
+    return start(d, &b->job, c->target, NULL, e) ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_ENCODING_ERROR;
 }
 
 static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
@@ -865,7 +910,7 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID id) {
     struct context *c = find(d, CONTEXT, id);
     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
     if (!c->target) return VA_STATUS_ERROR_INVALID_SURFACE;
-    const VAStatus err = c->config.entrypoint == VAEntrypointVLD ? end_decode(d, c) : end_encode(d, c);
+    const VAStatus err = c->config.entrypoint == VAEntrypointVideoProc ? VA_STATUS_SUCCESS : c->config.entrypoint == VAEntrypointVLD ? end_decode(d, c) : end_encode(d, c);
     c->target = NULL;
     return err;
 }
@@ -1009,5 +1054,9 @@ __attribute__((visibility("default"))) VAStatus __vaDriverInit_1_0(VADriverConte
     t->vaQueryDisplayAttributes = query_display;
     t->vaGetDisplayAttributes = display_attributes;
     t->vaSetDisplayAttributes = display_attributes;
+    struct VADriverVTableVPP *v = ctx->vtable_vpp;
+    v->vaQueryVideoProcFilters = query_filters;
+    v->vaQueryVideoProcFilterCaps = query_filter_caps;
+    v->vaQueryVideoProcPipelineCaps = query_pipeline_caps;
     return VA_STATUS_SUCCESS;
 }

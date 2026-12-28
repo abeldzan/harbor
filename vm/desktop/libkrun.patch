@@ -4033,7 +4033,7 @@ index 0000000..4c41fd8
 +
 +/// What a command starts with, which no Vulkan command does: then how many resources it's about, and their ids.
 +const MAGIC: &[u8] = b"HARBORV1";
-+const MAX_RESOURCES: usize = 4;
++const MAX_RESOURCES: usize = 5;
 +
 +#[repr(C)]
 +#[derive(Clone, Copy)]
@@ -4096,7 +4096,7 @@ index 0000000..4c41fd8
 +        command.extend([2, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 42]);
 +        assert_eq!(parse(&command), Some((vec![7, 9], &[42u8][..])));
 +        assert_eq!(parse(&command[..19]), None, "an id is cut off");
-+        command[8] = 5;
++        command[8] = 6;
 +        assert_eq!(parse(&command), None, "too many");
 +        assert_eq!(parse(&[0; 32]), None);
 +    }

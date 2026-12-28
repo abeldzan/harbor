@@ -1,4 +1,4 @@
-// Video that Linux has the Mac's media engine decode and encode, with VideoToolbox. Its driver, vm/desktop/video/driver.c,
+// Video that Linux has the Mac's media engine decode, scale and encode, with VideoToolbox. Its driver, vm/desktop/video/driver.c,
 // makes each picture a job in memory both share (vm/desktop/video/protocol.h). All of that memory is Linux's to change at
 // any time, so sizes come from the command, are checked, and what's decoded is a copy.
 #import "desktop.h"
@@ -18,7 +18,7 @@ static NSCountedSet<NSNumber *> *in_use;  // addresses of the memory that jobs h
     struct video_command c;
     struct video_job *job;
     size_t job_size;
-    uint8_t *plane[2];
+    uint8_t *plane[4];  // of its picture, then of the one to scale
 }
 @end
 
@@ -29,7 +29,7 @@ static NSCountedSet<NSNumber *> *in_use;  // addresses of the memory that jobs h
         job->size = size;
         atomic_store_explicit((_Atomic uint32_t *)&job->state, state, memory_order_release);
         [in_use removeObject:@((uintptr_t)job)];
-        for (int p = 0; p < 2; p++) [in_use removeObject:@((uintptr_t)plane[p])];
+        for (int p = 0; p < 4; p++) [in_use removeObject:@((uintptr_t)plane[p])];
         job = NULL;
         pthread_cond_broadcast(&unused);
     }
@@ -47,6 +47,8 @@ static NSCountedSet<NSNumber *> *in_use;  // addresses of the memory that jobs h
     CMFormatDescriptionRef format;
     VTDecompressionSessionRef decoder;
     VTCompressionSessionRef encoder;
+    VTPixelTransferSessionRef scaler;
+    CVPixelBufferRef from, to;  // what it scales, and makes
     int64_t frames;
     _Atomic int waiting;  // pictures to encode that Linux has already given
 }
@@ -66,6 +68,14 @@ static NSCountedSet<NSNumber *> *in_use;  // addresses of the memory that jobs h
         CFRelease(encoder);
         encoder = NULL;
     }
+    if (scaler) {
+        VTPixelTransferSessionInvalidate(scaler);
+        CFRelease(scaler);
+        scaler = NULL;
+    }
+    if (from) CFRelease(from);
+    if (to) CFRelease(to);
+    from = to = NULL;
 }
 - (void)dealloc {
     [self stop];
@@ -75,21 +85,22 @@ static NSCountedSet<NSNumber *> *in_use;  // addresses of the memory that jobs h
 
 static NSMutableDictionary<NSNumber *, Session *> *sessions;  // by context and number
 
-static OSType pixels(const struct video_command *c) {
-    return c->ten_bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-}
+static OSType pixels(bool ten_bit) { return ten_bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; }
+
+// The bytes in a row of a picture's planes: UV has a pair for each two of Y.
+static size_t row_of(uint32_t width, bool ten_bit) { return ((size_t)width + (width & 1)) * (ten_bit ? 2 : 1); }
 
 // Between a picture of VideoToolbox's and Linux's planes.
-static bool copy(CVPixelBufferRef image, const Job *j, bool to_linux) {
-    if (CVPixelBufferGetPixelFormatType(image) != pixels(&j->c)) return false;
+static bool copy(CVPixelBufferRef image, uint8_t *const plane[2], uint32_t width, uint32_t height, uint32_t linux_pitch, bool ten_bit, bool to_linux) {
+    if (CVPixelBufferGetPixelFormatType(image) != pixels(ten_bit)) return false;
     if (CVPixelBufferLockBaseAddress(image, to_linux ? kCVPixelBufferLock_ReadOnly : 0)) return false;
     for (int p = 0; p < 2; p++) {
         uint8_t *at = CVPixelBufferGetBaseAddressOfPlane(image, p);
         const size_t pitch = CVPixelBufferGetBytesPerRowOfPlane(image, p);
-        const size_t rows = MIN(CVPixelBufferGetHeightOfPlane(image, p), p ? (j->c.height + 1) / 2 : j->c.height);
-        const size_t row = MIN(pitch, (size_t)j->c.pitch);
+        const size_t rows = MIN(CVPixelBufferGetHeightOfPlane(image, p), p ? (height + 1) / 2 : height);
+        const size_t row = MIN(pitch, row_of(width, ten_bit));
         for (size_t y = 0; y < rows; y++) {
-            uint8_t *mac = at + y * pitch, *linux_ = j->plane[p] + y * j->c.pitch;
+            uint8_t *mac = at + y * pitch, *linux_ = plane[p] + y * linux_pitch;
             if (to_linux) memcpy(linux_, mac, row);
             else memcpy(mac, linux_, row);
         }
@@ -98,11 +109,13 @@ static bool copy(CVPixelBufferRef image, const Job *j, bool to_linux) {
     return true;
 }
 
+static bool copy_picture(CVPixelBufferRef image, const Job *j, bool to_linux) { return copy(image, j->plane, j->c.width, j->c.height, j->c.pitch, j->c.ten_bit, to_linux); }
+
 // MARK: Decoding
 
 static void decoded(void *session, void *frame, OSStatus err, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime at, CMTime duration) {
     Job *j = CFBridgingRelease(frame);
-    bool ok = !err && image && copy(image, j, true);
+    bool ok = !err && image && copy_picture(image, j, true);
     if (!ok) fprintf(stderr, "harbor-desktop: a picture (codec %u) wasn't decoded (%d)\n", j->c.codec, (int)err);
     [j end:ok ? VIDEO_DONE : VIDEO_FAILED size:0];
 }
@@ -143,10 +156,10 @@ static bool prepare_decoder(Session *s, const Job *j, NSData *parameters) {
     // Pictures that others refer to are in the decoder: it's only replaced when it has to be.
     if (same && VTDecompressionSessionCanAcceptFormatDescription(s->decoder, f)) return true;
     [s stop];
-    NSDictionary *spec = @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES};
-    NSDictionary *want = @{(id)kCVPixelBufferPixelFormatTypeKey : @(pixels(&j->c)), (id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+    // On the video chip where that can: it can't for interlaced H.264, which macOS then decodes itself.
+    NSDictionary *want = @{(id)kCVPixelBufferPixelFormatTypeKey : @(pixels(j->c.ten_bit)), (id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
     VTDecompressionOutputCallbackRecord done = {decoded, NULL};
-    OSStatus err = VTDecompressionSessionCreate(NULL, f, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)want, &done, &s->decoder);
+    OSStatus err = VTDecompressionSessionCreate(NULL, f, NULL, (__bridge CFDictionaryRef)want, &done, &s->decoder);
     if (err) fprintf(stderr, "harbor-desktop: no decoder for codec %u, %ux%u (%d)\n", j->c.codec, j->c.width, j->c.height, (int)err);
     else VTSessionSetProperty(s->decoder, kVTDecompressionPropertyKey_RealTime, kCFBooleanFalse);
     return !err;
@@ -236,7 +249,7 @@ static bool prepare_encoder(Session *s, const Job *j) {
     if (!fits) {
         [s stop];
         NSDictionary *spec = @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES};
-        NSDictionary *from = @{(id)kCVPixelBufferPixelFormatTypeKey : @(pixels(c)), (id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
+        NSDictionary *from = @{(id)kCVPixelBufferPixelFormatTypeKey : @(pixels(c->ten_bit)), (id)kCVPixelBufferIOSurfacePropertiesKey : @{}};
         OSStatus err = VTCompressionSessionCreate(NULL, (int)c->width, (int)c->height, c->codec == VIDEO_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)from, NULL, encoded, NULL, &s->encoder);
         if (err) {
             fprintf(stderr, "harbor-desktop: no encoder for codec %u, %ux%u (%d)\n", c->codec, c->width, c->height, (int)err);
@@ -265,7 +278,7 @@ static void encode(Session *s, Job *j) {
     if (!prepare_encoder(s, j)) return;
     CVPixelBufferRef image = NULL;
     CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(s->encoder);
-    if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &image) || !copy(image, j, false)) {
+    if (!pool || CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &image) || !copy_picture(image, j, false)) {
         if (image) CFRelease(image);
         return;
     }
@@ -284,9 +297,49 @@ static void encode(Session *s, Job *j) {
     if (!s->waiting) VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid);
 }
 
+// MARK: Scaling
+
+// The same colors for both of its pictures, so that it only scales them.
+static CVPixelBufferRef picture(uint32_t width, uint32_t height, bool ten_bit) {
+    CVPixelBufferRef image = NULL;
+    if (CVPixelBufferCreate(NULL, width, height, pixels(ten_bit), (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey : @{}}, &image)) return NULL;
+    CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(image, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(image, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    return image;
+}
+
+static void scale(Session *s, Job *j) {
+    const struct video_command *c = &j->c;
+    if (!s->scaler || s->c.width != c->width || s->c.height != c->height || s->c.ten_bit != c->ten_bit || s->c.from_width != c->from_width || s->c.from_height != c->from_height || s->c.from_ten_bit != c->from_ten_bit) {
+        [s stop];
+        s->c = *c;
+        s->from = picture(c->from_width, c->from_height, c->from_ten_bit);
+        s->to = picture(c->width, c->height, c->ten_bit);
+        OSStatus err = VTPixelTransferSessionCreate(NULL, &s->scaler);
+        if (err || !s->from || !s->to) {
+            fprintf(stderr, "harbor-desktop: can't scale %ux%u to %ux%u (%d)\n", c->from_width, c->from_height, c->width, c->height, (int)err);
+            [s stop];
+            return;
+        }
+    }
+    const size_t start = (size_t)c->from_x * (c->from_ten_bit ? 2 : 1);
+    uint8_t *const from[2] = {j->plane[2] + (size_t)c->from_y * c->from_pitch + start, j->plane[3] + (size_t)c->from_y / 2 * c->from_pitch + start};
+    if (!copy(s->from, from, c->from_width, c->from_height, c->from_pitch, c->from_ten_bit, false)) return;
+    OSStatus err = VTPixelTransferSessionTransferImage(s->scaler, s->from, s->to);
+    if (err) fprintf(stderr, "harbor-desktop: scaling failed (%d)\n", (int)err);
+    else if (copy_picture(s->to, j, true)) [j end:VIDEO_DONE size:0];
+}
+
 // MARK: Linux's commands. All of these are called on the GPU's thread, so they leave the work to the session's queue.
 
 static NSNumber *name(uint32_t context, uint32_t session) { return @((uint64_t)context << 32 | session); }
+
+// Whether a picture of this size, that starts at `x` and `y`, is within the memory of its planes.
+static bool fits(const struct memory planes[2], uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t pitch, bool ten_bit) {
+    if (!width || !height || width > largest_side || height > largest_side || x > largest_side || y > largest_side || (x | y) & 1 || pitch > 4 * largest_side) return false;
+    return row_of(x + width, ten_bit) <= pitch && planes[0].size >= (size_t)pitch * (y + height) && planes[1].size >= (size_t)pitch * ((y + height + 1) / 2);
+}
 
 static void submit(uint32_t context, const struct memory *memory, size_t count, const uint8_t *command, size_t size) {
     @autoreleasepool {
@@ -302,24 +355,24 @@ static void submit(uint32_t context, const struct memory *memory, size_t count, 
         if (!count || memory[0].size < sizeof(struct video_job)) return;
         if (c.op == VIDEO_HELLO) {
             struct video_job *hello = (struct video_job *)memory[0].at;
-            hello->size = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) << VIDEO_H264 | VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) << VIDEO_HEVC |
+            hello->size = 1 << VIDEO_NONE | VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) << VIDEO_H264 | VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) << VIDEO_HEVC |
                           VTIsHardwareDecodeSupported(kCMVideoCodecType_VP9) << VIDEO_VP9 | VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) << VIDEO_AV1;
             atomic_store_explicit((_Atomic uint32_t *)&hello->state, VIDEO_DONE, memory_order_release);
             return;
         }
-        if (count != 3) return;
+        if (count != (c.op == VIDEO_SCALE ? 5 : 3)) return;
         Job *j = [Job new];
         j->c = c;
         pthread_mutex_lock(&lock);
         j->job = (struct video_job *)memory[0].at;
         j->job_size = memory[0].size;
-        for (int k = 0; k < 3; k++) [in_use addObject:@((uintptr_t)memory[k].at)];
-        for (int p = 0; p < 2; p++) j->plane[p] = memory[p + 1].at;
+        for (size_t k = 0; k < count; k++) [in_use addObject:@((uintptr_t)memory[k].at)];
+        for (size_t p = 0; p < count - 1; p++) j->plane[p] = memory[p + 1].at;
         pthread_mutex_unlock(&lock);
 
-        const size_t room = memory[0].size - sizeof(struct video_job), row = (size_t)c.width * (c.ten_bit ? 2 : 1);
-        if (!c.width || !c.height || c.width > largest_side || c.height > largest_side || c.pitch < row + (c.width & 1) * (c.ten_bit ? 2 : 1) || c.pitch > 4 * largest_side ||
-            memory[1].size < (size_t)c.pitch * c.height || memory[2].size < (size_t)c.pitch * ((c.height + 1) / 2) || c.fps_num > INT32_MAX) return;  // the job fails as it goes
+        const size_t room = memory[0].size - sizeof(struct video_job);
+        if (!fits(memory + 1, 0, 0, c.width, c.height, c.pitch, c.ten_bit)) return;  // the job fails as it goes
+        if (c.op == VIDEO_SCALE ? !fits(memory + 3, c.from_x, c.from_y, c.from_width, c.from_height, c.from_pitch, c.from_ten_bit) : c.fps_num > INT32_MAX) return;
         if (!s) {
             if (sessions.count >= most_sessions) return;
             s = [Session new];
@@ -334,7 +387,7 @@ static void submit(uint32_t context, const struct memory *memory, size_t count, 
         } else if (c.op == VIDEO_ENCODE && (c.codec == VIDEO_H264 || c.codec == VIDEO_HEVC)) {
             s->waiting++;
             dispatch_async(s->queue, ^{ @autoreleasepool { s->waiting--; encode(s, j); } });
-        }
+        } else if (c.op == VIDEO_SCALE) dispatch_async(s->queue, ^{ @autoreleasepool { scale(s, j); } });
     }
 }
 
