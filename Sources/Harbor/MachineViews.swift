@@ -130,13 +130,19 @@ struct MachineRow: View {
 struct NewMachineSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    private enum Kind { case terminal, desktop, iso }
     @State private var name = ""
-    @State private var hasDesktop = false
+    @State private var kind = Kind.terminal
     @State private var distro = Machines.distros[0]
     @State private var x86 = false
     @State private var system = Desktops.systems[0]
     @State private var gpu = true
     @State private var iso: URL?
+    /// Why the ISO that was chosen can't be used.
+    @State private var isoProblem: String?
+    @State private var bridges: [(id: String, name: String)] = []
+    @State private var onNetwork = false
+    @State private var autostart = false
     @State private var password = ""
     @State private var memoryGiB = Desktops.defaultMemoryGiB
     @State private var diskGiB = Desktops.defaultDiskGiB
@@ -144,25 +150,25 @@ struct NewMachineSheet: View {
     var body: some View {
         Form {
             Section {
-                Picker("Kind", selection: $hasDesktop) {
-                    Text("Terminal").tag(false)
-                    Text("Desktop").tag(true)
+                Picker("Kind", selection: $kind) {
+                    Text("Terminal").tag(Kind.terminal)
+                    Text("Desktop").tag(Kind.desktop)
+                    Text("Your Own ISO").tag(Kind.iso)
                 }
                 .pickerStyle(.segmented)
-                TextField("Name", text: $name, prompt: Text(defaultName))
-                if hasDesktop {
-                    Picker("System", selection: $system) {
-                        ForEach(Desktops.systems + [Desktops.ownISO]) { Text("\($0.name) (\($0.detail))").tag($0) }
+                if ownISO {
+                    LabeledContent {
+                        Button("Choose…", action: chooseISO)
+                    } label: {
+                        Text(iso?.lastPathComponent ?? "ISO file").lineLimit(1).truncationMode(.middle)
+                        if let isoProblem { Text(isoProblem).foregroundStyle(.red) } else { Text(iso == nil ? "Choose it, or drop it here. It has to be for ARM (arm64 or aarch64)." : "\(effectiveName) starts from it, and you install the system on its screen.") }
                     }
                 }
-                if ownISO {
-                    LabeledContent("ISO") {
-                        HStack {
-                            if let iso { Text(iso.lastPathComponent).lineLimit(1).truncationMode(.middle) }
-                            Button("Choose…", action: chooseISO)
-                        }
+                TextField("Name", text: $name, prompt: Text(defaultName))
+                if hasDesktop, !ownISO {
+                    Picker("System", selection: $system) {
+                        ForEach(Desktops.systems) { Text("\($0.name) (\($0.detail))").tag($0) }
                     }
-                } else if hasDesktop {
                     Picker("Processor", selection: system.x86Only || system.isWindows ? .constant(system.x86Only) : $x86) {
                         Text("ARM (as fast as your Mac)").tag(false)
                         Text("Intel x86-64 (translated, slower)").tag(true)
@@ -170,7 +176,7 @@ struct NewMachineSheet: View {
                     .disabled(system.x86Only || system.isWindows)
                     if system.isWindows { Toggle("Use the Mac's GPU", isOn: $gpu) }
                     SecureField("Password", text: $password, prompt: Text("Required"))
-                } else {
+                } else if !hasDesktop {
                     Picker("Distribution", selection: $distro) {
                         ForEach(Machines.distros) { Text($0.name).tag($0) }
                     }
@@ -179,6 +185,21 @@ struct NewMachineSheet: View {
                 }
             } footer: {
                 if !hasDesktop { footer }
+            }
+            if ownISO {
+                Section {
+                    Toggle(isOn: $onNetwork) {
+                        Text("On your home network")
+                        Text("Phones, TVs and computers at home reach it, so give it good passwords.")
+                    }
+                    .disabled(bridges.isEmpty)
+                    Toggle(isOn: $autostart) {
+                        Text("Start by itself")
+                        Text("Each time Harbor opens, such as when you log in.")
+                    }
+                } header: {
+                    Text("For a NAS or Another Server")
+                }
             }
             if hasDesktop {
                 Section {
@@ -195,12 +216,19 @@ struct NewMachineSheet: View {
         }
         .formStyle(.grouped)
         .frame(width: 440)
+        .dropDestination(for: URL.self) { files, _ in
+            guard let file = files.first(where: { $0.pathExtension.lowercased() == "iso" }) else { return false }
+            kind = .iso
+            use(file)
+            return true
+        }
+        .task { bridges = await Task.detached { Desktops.bridges() }.value }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     if ownISO, let iso {
-                        model.createDesktop(effectiveName, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB)
+                        model.createDesktop(effectiveName, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, bridge: onNetwork ? Desktops.homeNetwork(bridges) : nil, autostart: autostart)
                     } else if hasDesktop {
                         model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86, gpu: gpu)
                     } else {
@@ -208,7 +236,7 @@ struct NewMachineSheet: View {
                     }
                     dismiss()
                 }
-                .disabled(!isValid(effectiveName) || isTaken(effectiveName) || (ownISO ? iso == nil : hasDesktop && password.isEmpty))
+                .disabled(!isValid(effectiveName) || isTaken(effectiveName) || (ownISO ? iso == nil || isoProblem != nil : hasDesktop && password.isEmpty))
             }
         }
     }
@@ -222,7 +250,7 @@ struct NewMachineSheet: View {
             }
             Group {
                 if ownISO {
-                    Text("Any Linux for ARM (arm64 or aarch64) that starts from an ISO, such as a NAS system. It starts from it, and you install it on its screen; ISOs for Intel processors don't start. Memory and disk space are only taken as it uses them. An address on your home network, external drives and starting with Harbor are in its Settings.")
+                    Text("Memory and disk space are only taken as it uses them. The disk is for the system: add your hard drives in its Settings, once that's installed.")
                 } else if hasDesktop, system.isWindows {
                     Text("The password is for your user \(Desktops.defaultUser) in Windows. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: false), countStyle: .file)) from Microsoft the first time, then installs, which takes several minutes. It needs about 30 GB on your Mac and a Windows 11 Pro license of your own. Programs made for Intel run too; Windows translates them.")
                     if gpu { Text("With the Mac's GPU, video and windows are smoother. Microsoft hasn't signed Harbor's driver for it yet, so Windows runs in test mode: it says so in a corner of the screen, and accepts other drivers Microsoft hasn't signed.") }
@@ -237,16 +265,32 @@ struct NewMachineSheet: View {
         .font(.caption)
     }
 
-    var ownISO: Bool { hasDesktop && system == Desktops.ownISO }
+    var hasDesktop: Bool { kind != .terminal }
+    var ownISO: Bool { kind == .iso }
     func chooseISO() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.init(filenameExtension: "iso")!]
         panel.message = "Choose the ISO of a Linux for ARM."
-        if panel.runModal() == .OK { iso = panel.url }
+        panel.directoryURL = iso?.deletingLastPathComponent() ?? .downloadsDirectory
+        if panel.runModal() == .OK, let url = panel.url { use(url) }
+    }
+    func use(_ file: URL) {
+        iso = file
+        isoProblem = nil
+        Task {
+            // It reads all of one that isn't for this Mac.
+            let problem = await Task.detached { () -> String? in
+                do { try Desktops.checkISO(file, name: file.lastPathComponent); return nil } catch { return "\(error)" }
+            }.value
+            if iso == file { isoProblem = problem }
+        }
     }
 
-    var isX86: Bool { hasDesktop && system.isWindows ? false : x86 || hasDesktop && system.x86Only }
-    var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 && !ownISO ? "intel" : "desktop")" : distro.id }
+    var isX86: Bool { ownISO || hasDesktop && system.isWindows ? false : x86 || hasDesktop && system.x86Only }
+    var defaultName: String {
+        let base = ownISO ? iso.map { Desktops.name(forISO: $0.lastPathComponent) } ?? "nas" : hasDesktop ? "\(system.id)-\(isX86 ? "intel" : "desktop")" : distro.id
+        return isTaken(base) ? (2...).lazy.map { "\(base)-\($0)" }.first { !isTaken($0) }! : base
+    }
     var effectiveName: String { name.isEmpty ? defaultName : name }
     /// Up to three quarters of the Mac's memory.
     var memorySizes: [Int] { Desktops.memorySizes }

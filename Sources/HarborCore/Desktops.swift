@@ -54,7 +54,10 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var takesCommands: Bool { !usesFirmware }
     public var id: String { name }
     /// Empty while it isn't known, which is only on `bridge`.
-    public var address: String { lan ?? (bridge == nil ? "10.88.\(net).2" : "") }
+    public var address: String { lan ?? (bridge == nil ? behindMac : "") }
+    /// The one its router gave it, which others at home open too.
+    public var homeAddress: String? { lan == behindMac ? nil : lan }
+    private var behindMac: String { "10.88.\(net).2" }
     public var domain: String { "\(name).\(Harbor.domain)" }
     public var systemName: String { iso ?? Desktops.systems.first { $0.id == system }?.name ?? system }
 }
@@ -295,12 +298,13 @@ public enum Desktops {
     static let installerISO = "install.iso"
 
     /// Makes a desktop that starts from an ISO, whose installer then puts a system on its disk. Returns once it has
-    /// started. The ISO stays in it until `eject`: an installed disk goes first.
-    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, progress: @escaping @Sendable (String) -> Void) async throws {
+    /// started. The ISO stays in it until `eject`: an installed disk goes first. `bridge` and `autostart` as in `Desktop`.
+    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, bridge: String? = nil, autostart: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         let fm = FileManager.default
         try await checkFree(name)
-        let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, mac: Desktop.newMAC())
+        let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, bridge: bridge, mac: Desktop.newMAC(),
+                        autostart: autostart ? true : nil)
         do {
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir(name).path)
@@ -327,7 +331,7 @@ public enum Desktops {
     }
 
     /// Refuses what the firmware can't start, which would only show as an empty screen.
-    static func checkISO(_ file: URL, name: String) throws {
+    public static func checkISO(_ file: URL, name: String) throws {
         let data = try Data(contentsOf: file, options: .alwaysMapped)
         // The file a PC's firmware starts, as every ISO that starts one has it: one name for each processor.
         func has(_ loader: String) -> Bool { data.withUnsafeBytes { b in b.baseAddress.map { memmem($0, b.count, loader, loader.utf8.count) != nil } ?? false } }

@@ -44,33 +44,41 @@ Your Mac's GPU draws Windows through a driver that Microsoft hasn't signed yet, 
 
 ## Your own ISO
 
-Any Linux for ARM that starts from an ISO can be a desktop: a NAS system, a server, a distribution Harbor doesn't have. In the New Machine sheet, choose **Your Own ISO** as the system, and then the file. From the terminal:
+Any Linux for ARM that starts from an ISO can be a desktop: a NAS system, a server, a distribution Harbor doesn't have. For a NAS, all of it goes like this:
+
+1. Open **Machines**, press **+** and choose **Your Own ISO**. Choose the file, or drop it there.
+2. Turn on **On your home network** and **Start by itself**, and press **Create**. Both can wait: they're in its **Settings** too.
+3. Install the system on its screen. The only disk there is the one Harbor made for it.
+4. Press **Open** next to **Web page** in its **Settings**, or the compass above its screen, and set the system up there.
+5. Add your hard drives under **Drives**, and restart it there. [Copy what's on them](#run-a-server) somewhere else first.
+
+From the terminal:
 
 ```sh
 hb new nas --iso ~/Downloads/nas-arm64.iso
 ```
 
-It starts from the ISO, and you install the system on its screen, on the disk Harbor made for it (`/dev/vda`). Then shut it down and press **Eject** in its **Settings**.
+Once the system is installed, it starts from its own disk (`/dev/vda`). If the installer comes up again, press **Remove…** next to **Installer** in its **Settings**.
 
 - The ISO has to be for ARM: its name mostly says `arm64` or `aarch64`. Harbor refuses one for Intel processors.
 - Harbor didn't set this system up, so `hb` can't run commands in it.
-- To see [folders you share](#use-it) in it, run `sudo mount -t virtiofs Mac /mnt` there. That lasts until it restarts; the line `Mac /mnt virtiofs nofail 0 0` in its `/etc/fstab` keeps it.
+- To see [folders you share](#use-it) in it, run `sudo mount -t virtiofs Mac /mnt` there, or have **Settings** type it on its screen. That lasts until it restarts; the line `Mac /mnt virtiofs nofail 0 0` in its `/etc/fstab` keeps it.
 - Your Mac is `10.88.N.1` in it, its gateway, where only servers that listen on every address answer. `host.harbor.local` doesn't work there, containers' names may not either, and it doesn't trust Harbor's certificate by itself.
 - After your Mac has slept, its clock is behind until its own time service sets it. chrony does that for a large difference only with `makestep 1 -1` in its settings.
-- To have its programs use your Mac's [media engine](#video), copy the command in **Settings** and run it there. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
+- To have its programs use your Mac's [media engine](#video), log in to its terminal on the **Screen** tab, press **Type on Its Screen** next to **Faster video** in **Settings**, and press Return. You can also copy the command. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
 - In fnOS, that command also sets up its own media service. Then turn on the GPU in fnOS's settings, where it's called **AMD Device 1050**. fnOS can't play standard (not HDR) video with picture subtitles, as Blu-rays have, while it's on.
 
 ## Run a server
 
 These are in the **Settings** of every desktop, and make one that serves your home, such as a NAS.
 
-**Start when Harbor opens** starts it by itself. Turn on **Open at login** in Harbor's own settings too. To have it back after a power cut without you there, the Mac has to start and log in by itself: in System Settings, turn on **Start up automatically after a power failure** (Energy) and choose a user under **Automatically log in as** (Users & Groups), which needs FileVault to be off.
+**Start by itself** starts it each time Harbor opens. If Harbor doesn't open when you log in, **Turn On** below it changes that. **After a power cut** says whether it would come back with nobody there, and what's missing: the Mac has to start and log in by itself. In System Settings, that's **Start up automatically after a power failure** (Energy) and **Automatically log in as** (Users & Groups), which needs FileVault to be off. Then whoever takes your Mac can read its disk.
 
 When you shut your Mac down, restart it or log out, Harbor shuts the desktops that run down first, which takes most of them a few seconds. Keep Harbor open for that; its window can be closed. If Harbor isn't open, macOS cuts their power, and what they hadn't written yet is lost. So it is with `sudo reboot` and `sudo shutdown` in the terminal, and when you hold the power button.
 
 macOS waits 45 seconds for Harbor. If a desktop needs longer, such as Windows while it installs updates, macOS doesn't restart and says that Harbor failed to quit. Harbor goes on waiting and quits once the desktop is down; then restart again. If another app stops the restart, open Harbor again to have your desktops back.
 
-**Network** puts it on your home network, by Ethernet or Wi-Fi. Your router then gives it an address of its own, and phones, TVs and other computers reach it there. **Settings** shows the address once it's known. While it's on your network:
+**On your home network** puts it there, by Ethernet or Wi-Fi. Your router then gives it an address of its own, and phones, TVs and other computers reach it there. **Settings** shows the address once it's known. While it's on your network:
 
 - Everyone on it reaches every port it opens, so set good passwords.
 - By Wi-Fi, it joins whichever network your Mac is on. For a MacBook that travels, use Ethernet, or start it by hand.
@@ -78,11 +86,11 @@ macOS waits 45 seconds for Harbor. If a desktop needs longer, such as Windows wh
 - `NAME.harbor.local` works on your Mac only.
 - It can't use containers' names or `host.harbor.local`.
 
-**Drives** gives it whole external drives, such as a NAS's hard drives. It can format them, and while it runs your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Drives without a serial number, or with sectors of 4096 bytes, can't be used.
+**Drives** gives it whole external drives, such as a NAS's hard drives. A NAS usually erases a drive to set up its storage, so copy what you need somewhere else first. Harbor shows what's on a drive, and asks before it gives one with files. Add them only once the system is installed: an installer can erase every drive it sees. While it runs, your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Drives without a serial number, or with sectors of 4096 bytes, can't be used.
 
 Harbor knows a drive by its name, size and serial number. Many USB docks and enclosures only tell a serial number of their own, so don't put another drive of the same size in one: Harbor would take it for the first. In the desktop, use a drive by its name in `/dev/disk/by-id`, which starts with its serial number and stays the same when you add or take away others.
 
-It takes changes to these when you start it in Harbor, not when it restarts by itself.
+It takes changes to its network, drives, processors and memory when you restart it in Harbor, not when it restarts by itself. **Settings** has a **Restart** button at the bottom when there are any.
 
 ## Move one to another Mac
 

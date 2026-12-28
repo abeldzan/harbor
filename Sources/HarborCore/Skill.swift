@@ -114,7 +114,7 @@ public enum Skill {
         - Kubernetes services are `NAME.NAMESPACE.svc.harbor.local`, and pods' and services' IPs are reachable.
         - A machine or desktop is `NAME.harbor.local`.
         - Containers' and services' names and ports work the same inside a desktop, but not in one the user put on
-          their home network (Settings → Network), and often not in one from the user's own ISO.
+          their home network (Settings → On your home network), and often not in one from the user's own ISO.
 
         From inside a container, machine or Linux desktop:
 

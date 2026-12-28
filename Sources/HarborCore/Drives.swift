@@ -22,19 +22,38 @@ public enum Drives {
         (try? PropertyListSerialization.propertyList(from: Data(Daemon.shell("/usr/sbin/diskutil", args).utf8), format: nil) as? [String: Any]) ?? [:]
     }
 
-    /// What there is, and the /dev/disk of each. Never disks inside the Mac, nor disk images.
-    static func connected() -> [(drive: Drive, device: String, sector: Int)] {
+    /// What there is, and the /dev/disk of each. Never disks inside the Mac, nor disk images. One that doesn't tell its
+    /// serial number has an empty one here.
+    private static func all() -> [(drive: Drive, device: String, sector: Int)] {
         (diskutil(["list", "-plist", "external", "physical"])["WholeDisks"] as? [String] ?? []).compactMap { id in
             let info = diskutil(["info", "-plist", id])
-            guard let bytes = info["Size"] as? Int64, bytes > 0, let serial = serial(id) else { return nil }
-            return (Drive(name: info["MediaName"] as? String ?? id, serial: serial, bytes: bytes), "/dev/\(id)", info["DeviceBlockSize"] as? Int ?? 512)
+            guard let bytes = info["Size"] as? Int64, bytes > 0 else { return nil }
+            return (Drive(name: info["MediaName"] as? String ?? id, serial: serial(id) ?? "", bytes: bytes), "/dev/\(id)", info["DeviceBlockSize"] as? Int ?? 512)
         }
     }
 
-    /// The drives a desktop can be given, those that can be told from all others, and what the Mac calls the volumes on each.
-    public static func list() -> [(drive: Drive, volumes: [String])] {
-        let all = connected(), disks = diskutil(["list", "-plist"])["AllDisksAndPartitions"] as? [[String: Any]] ?? []
-        return all.filter { d in d.sector == 512 && all.filter { $0.drive == d.drive }.count == 1 }.map { ($0.drive, volumes(on: $0.device, disks)) }
+    static func connected() -> [(drive: Drive, device: String, sector: Int)] { all().filter { !$0.drive.serial.isEmpty } }
+
+    /// An external drive that's connected, what the Mac calls the volumes on it, and why a desktop can't have it, if it can't.
+    public struct Found: Sendable, Equatable, Identifiable {
+        public let drive: Drive, volumes: [String], problem: String?
+        let device: String
+        public var id: String { device }
+    }
+
+    /// `taken`: those that desktops have, and the name of the one that does.
+    public static func found(taken: [Drive: String]) -> [Found] {
+        found(all(), diskutil(["list", "-plist"])["AllDisksAndPartitions"] as? [[String: Any]] ?? [], taken: taken)
+    }
+
+    static func found(_ all: [(drive: Drive, device: String, sector: Int)], _ disks: [[String: Any]], taken: [Drive: String]) -> [Found] {
+        all.map { d in
+            let problem: String? = d.drive.serial.isEmpty ? "It doesn't tell its serial number, so Harbor couldn't know it again."
+                : d.sector != 512 ? "Its sectors have \(d.sector) bytes, which machines can't use."
+                : all.filter { $0.drive == d.drive }.count > 1 ? "Another connected drive says it's the same one."
+                : taken[d.drive].map { "\($0) has it." }
+            return Found(drive: d.drive, volumes: volumes(on: d.device, disks), problem: problem, device: d.device)
+        }
     }
 
     /// `disks` is diskutil's list. APFS's volumes are on a disk of their own there, which says what it's stored on.

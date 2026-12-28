@@ -58,6 +58,7 @@ EnvironmentFile=-/run/harbor-fnos/env
 BindReadOnlyPaths=-/run/harbor-fnos/pci:/sys/bus/pci/devices
 M
     systemctl daemon-reload && systemctl try-restart mediasrv
+    echo "Done. Now turn on the GPU in fnOS's settings, where it's called AMD Device 1050."
 fi
 
 # What somebody set themselves stays. GStreamer uses only the drivers it knows unless it's told otherwise.

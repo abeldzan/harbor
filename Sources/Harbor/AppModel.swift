@@ -226,7 +226,22 @@ final class AppModel {
             try await Desktops.start(d)
         }
     }
-    func eject(_ d: Desktop) { act("desktop:\(d.name)") { try Desktops.eject(d) } }
+    /// Takes its ISO out, for which one that runs is restarted.
+    func eject(_ d: Desktop) {
+        let runs = desktopState(d) == .running
+        act("desktop:\(d.name)") {
+            if runs { await Desktops.stop(d) }
+            try Desktops.eject(d)
+            if runs { try await Desktops.start(d) }
+        }
+    }
+    /// Types `line` where the keyboard goes on its screen, and shows that; whoever is there presses Return.
+    func type(_ line: String, on d: Desktop) {
+        desktopTab = .screen
+        Task {
+            do { try await Task.detached { try DesktopControl(d).type(line, asAgent: false) }.value } catch { self.error = String(describing: error) }
+        }
+    }
     func export(_ d: Desktop) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(d.name).\(Desktops.copyExtension)"
@@ -256,8 +271,10 @@ final class AppModel {
         }
     }
 
-    func createDesktop(_ name: String, iso: URL, memoryGiB: Int, diskGiB: Int) {
-        makeDesktop(name, logo: Desktops.ownISO.logo) { try await Desktops.create(name: name, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, progress: $0) }
+    func createDesktop(_ name: String, iso: URL, memoryGiB: Int, diskGiB: Int, bridge: String?, autostart: Bool) {
+        makeDesktop(name, logo: Desktops.ownISO.logo) {
+            try await Desktops.create(name: name, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, bridge: bridge, autostart: autostart, progress: $0)
+        }
     }
 
     /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.

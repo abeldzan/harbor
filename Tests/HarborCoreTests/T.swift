@@ -1268,6 +1268,56 @@ func fileBrowserUploads() async throws {
     #expect(id("A") != id("A", 2))
 }
 
+@Test func aDriveSaysWhyItCantBeUsed() {
+    let red = Drive(name: "WD Red", serial: "A1", bytes: 4), twin = Drive(name: "Dock", serial: "D", bytes: 4), mine = Drive(name: "SSD", serial: "S", bytes: 2)
+    let found = Drives.found([(red, "/dev/disk4", 512), (Drive(name: "Stick", serial: "", bytes: 1), "/dev/disk5", 512), (Drive(name: "Big", serial: "B", bytes: 8), "/dev/disk6", 4096),
+                              (twin, "/dev/disk7", 512), (twin, "/dev/disk8", 512), (mine, "/dev/disk9", 512)],
+                             [["DeviceIdentifier": "disk4", "Partitions": [["DeviceIdentifier": "disk4s2", "VolumeName": "Films"]]]], taken: [mine: "ubuntu"])
+    #expect(found[0].problem == nil && found[0].volumes == ["Films"])
+    for (f, why) in zip(found.dropFirst(), ["serial number", "4096 bytes", "the same one", "the same one", "ubuntu has it"]) { #expect(f.problem?.contains(why) == true) }
+    #expect(Set(found.map(\.id)).count == 6)  // also of two that say the same
+}
+
+@Test func aServersPageIsWhereItAnswers() {
+    var d = Desktop(name: "nas", system: "iso", user: "", cpus: 2, memoryMiB: 4096, net: 3, sharesFiles: false)
+    func said(_ urls: String...) -> String { Desktops.webPages.map { "\($0.0)://\(d.address):\($0.1)/" }.map { "\($0) \(urls.contains($0) ? "302" : "000")" }.reversed().joined(separator: "\n") }
+    #expect(Desktops.webPage(d, answers: said()) == nil)
+    #expect(Desktops.webPage(d, answers: said("https://10.88.3.2:443/", "http://10.88.3.2:5666/"))?.absoluteString == "http://nas.harbor.local:5666/")
+    d.lan = "10.88.3.2"  // as it is while it runs behind the Mac
+    #expect(d.homeAddress == nil && Desktops.webPage(d, answers: said("https://10.88.3.2:443/"))?.absoluteString == "https://nas.harbor.local/")
+    (d.bridge, d.lan) = ("en0", "192.168.1.50")  // which phones can open too
+    #expect(Desktops.webPage(d, answers: said("http://192.168.1.50:80/"))?.absoluteString == "http://192.168.1.50/")
+}
+
+@Test func aDesktopRestartsForWhatItWasntStartedWith() {
+    var d = Desktop(name: "nas", system: "iso", user: "", cpus: 2, memoryMiB: 4096, net: 3, sharesFiles: false)
+    let red = Drive(name: "WD Red", serial: "A1", bytes: 4)
+    let plain = "harbor-desktop --name nas --cpus 2 --memory 4096 --disk /x/disk.img\n", full = "harbor-desktop --cpus 2 --memory 4096 --bridge en0 --drive 3:\(Drives.id(red))"
+    #expect(Desktops.wasStarted(plain, as: d) && !Desktops.wasStarted(full, as: d))
+    d.autostart = true
+    d.shares = ["/tmp"]
+    #expect(Desktops.wasStarted(plain, as: d))  // it has these at once
+    d.bridge = "en0"
+    #expect(!Desktops.wasStarted(plain, as: d) && !Desktops.wasStarted(full, as: d))
+    d.drives = [red]
+    #expect(Desktops.wasStarted(full, as: d))
+    d.cpus = 4
+    #expect(!Desktops.wasStarted(full, as: d))
+}
+
+@Test func theMacComesBackAloneOnlyWithoutFileVault() {
+    let on = " standby 0\n autorestart          1\n sleep 0", off = " autorestart 0\n"
+    #expect(Unattended(power: on, vault: "FileVault is Off.", user: "ada") == Unattended(power: on, vault: "", user: "ada"))
+    let ready = Unattended(power: on, vault: "FileVault is Off.", user: "ada"), locked = Unattended(power: off, vault: "FileVault is On.", user: "ada")
+    #expect(ready.startsUp == true && ready.logsIn && !ready.fileVault)
+    #expect(locked.startsUp == false && !locked.logsIn && locked.fileVault)
+    #expect(Unattended(power: " sleep 1", vault: "", user: nil).startsUp == nil)  // a MacBook
+}
+
+@Test func anISOsMachineIsNamedAfterIt() {
+    #expect(["fnos_Mainland-PE_arm_1.2.iso", "TrueNAS-25.iso", "debian-13.1.0-arm64.iso", "2026-nas.iso", "飞牛.iso", ".iso"].map(Desktops.name) == ["fnos", "truenas", "debian", "iso-desktop", "iso-desktop", "iso-desktop"])
+}
+
 @Test func aDriveIsHandedOverAndReachesTheMachine() throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

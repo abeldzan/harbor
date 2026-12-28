@@ -238,9 +238,10 @@ public final class DesktopControl: @unchecked Sendable {
         try send(screen_scroll, right * 120, -down * 120)
     }
 
-    public func type(_ text: String) throws {
+    /// `asAgent`: whoever watches is shown that an agent types, and their keyboard no longer reaches it.
+    public func type(_ text: String, asAgent: Bool = true) throws {
         if let c = text.first(where: { LinuxKeys.typing($0) == nil }) { throw VM.Failure("can't type \(c.debugDescription): only what a US keyboard has.") }
-        try show(screen_show_type, detail: text)
+        if asAgent { try show(screen_show_type, detail: text) }
         for c in text {
             let (code, shift) = LinuxKeys.typing(c)!
             try press(shift ? [42, code] : [code])
