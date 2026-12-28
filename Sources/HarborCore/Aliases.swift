@@ -213,8 +213,12 @@ extension ContainerView {
             if let service { out.append("\(service).\(project).\(d)") }
             out.append("\(name).\(project).\(d)")
         }
-        return out.map { $0.lowercased() }
+        return out.map { $0.lowercased() }.filter(Self.isName)
     }
+
+    /// Letters, digits, dots, dashes and underscores. An image's author writes labels too, and names go into the VM's
+    /// nginx configuration, where a space or a brace would break it for every container, or add to it.
+    static func isName(_ s: String) -> Bool { s.range(of: #"\A[a-z0-9_.-]+\z"#, options: .regularExpression) != nil }
 
     /// Extra names from a `dev.harbor.domains` label: comma-separated, each with an optional `@port` its port 80
     /// goes to. `app` and `app.local` both become `app.harbor.local`, the domain this Mac sends to Harbor; a leading
@@ -230,6 +234,7 @@ extension ContainerView {
                 if name.hasSuffix(".local") { name.removeLast(".local".count) }
                 name += "." + d
             }
+            guard Self.isName(name) else { return nil }
             let port = parts.count > 1 ? parts[1].split(separator: ":").first.flatMap { Int($0) } : nil
             return (name, port)
         }

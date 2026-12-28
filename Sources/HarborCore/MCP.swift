@@ -45,6 +45,16 @@ public enum MCP {
         return n
     }
 
+    /// An argument that a tool passed over would be one an agent counts on: a sandbox that has the Mac's files.
+    static func check(_ arguments: [String: Any], for tool: Tool) throws {
+        for (key, value) in arguments {
+            guard let property = tool.properties[key] as? [String: Any] else {
+                throw Bad(message: "\(key): \(tool.name) has no such argument. It takes: \(tool.properties.keys.sorted().joined(separator: ", ")).")
+            }
+            if property["type"] as? String == "boolean", !(value is Bool) { throw Bad(message: "\(key): true or false, without quotes.") }
+        }
+    }
+
     static func place(_ a: [String: Any], _ x: String = "x", _ y: String = "y") throws -> [String] {
         guard let px = a[x] as? NSNumber, let py = a[y] as? NSNumber else { throw Bad(message: "\(x), \(y): a place in desktop_screenshot's picture.") }
         return ["\(px.intValue)", "\(py.intValue)"]
@@ -67,7 +77,7 @@ public enum MCP {
     }
 
     static func power(_ verb: String, _ what: String) -> Tool {
-        Tool(name: verb, description: what, annotations: changes) { ([verb, try name($0)], 120) }
+        Tool(name: verb, description: what, annotations: changes) { ([verb, try name($0)], 700) }  // Windows gets ten minutes to shut down
     }
 
     static func folder(_ a: [String: Any]) throws -> String {
@@ -117,7 +127,7 @@ public enum MCP {
                           "distro": ["type": "string", "enum": Machines.distros.map(\.id), "description": "ubuntu if left out."],
                           "intel": ["type": "boolean", "description": "Run it as x86-64 (translated, slower)."],
                           "temporary": ["type": "boolean", "description": "Deleted when it stops (its snapshots stay)."],
-                          "files": ["type": "boolean", "description": "The Mac's /Users and /Volumes in it (default true)."],
+                          "files": ["type": "boolean", "description": "The Mac's /Users and /Volumes in it (default true). Without them it has no systemd."],
                           "network": ["type": "boolean", "description": "A network once it's set up (default true). Without, it reaches nothing and nothing reaches it."]],
              annotations: changes) { a in
             var args = ["new", try name(a)]
@@ -263,7 +273,9 @@ public enum MCP {
         case "tools/call":
             guard let tool = tools.first(where: { $0.name == params["name"] as? String }) else { return error(-32602, "no such tool") }
             do {
-                var (args, timeout) = try tool.command(params["arguments"] as? [String: Any] ?? [:])
+                let arguments = (params["arguments"] as? [String: Any] ?? [:]).filter { !($0.value is NSNull) }
+                try check(arguments, for: tool)
+                var (args, timeout) = try tool.command(arguments)
                 let picture = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString).png")
                 args = args.map { $0 == MCP.picture ? picture.path : $0 }
                 defer { try? FileManager.default.removeItem(at: picture) }
@@ -303,7 +315,7 @@ public enum MCP {
         let limit = 60_000
         if out.count > limit { out = "(cut: only the last \(limit) characters)\n" + out.suffix(limit) }
         // The docker CLI can exit 0 when stopped, so the clock says whether it ran out of time; 124 as timeout(1) says it.
-        if Date().timeIntervalSince(started) >= timeout { return (124, out + "\n(stopped after \(Int(timeout)) seconds)") }
+        if Date().timeIntervalSince(started) >= timeout { return (124, out + "\n(cut off after \(Int(timeout)) seconds: what it started may still be going)") }
         return (p.terminationStatus, out)
     }
 

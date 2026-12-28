@@ -127,13 +127,17 @@ JSON
     iptables -t nat -N HARBOR-MAC 2>/dev/null
     iptables -t nat -F HARBOR-MAC
     iptables -t nat -A HARBOR-MAC -p tcp --dport 53 -j RETURN
-    iptables -t nat -A HARBOR-MAC -p tcp --dport 47321 -j RETURN
+    # Only harbor-mac itself goes there: the Mac believes what it says about who asks, which a container could make up.
+    iptables -t nat -A HARBOR-MAC -p tcp --dport 47321 -m addrtype --src-type LOCAL -j RETURN
     iptables -t nat -A HARBOR-MAC -p tcp -j REDIRECT --to-ports 47322
     for chain in PREROUTING OUTPUT; do
         iptables -t nat -C $chain -d "$HARBOR_GATEWAY" -j HARBOR-MAC 2>/dev/null || iptables -t nat -I $chain -d "$HARBOR_GATEWAY" -j HARBOR-MAC
     done
 fi
 sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+# Every container's root shares one allowance of inotify instances. The kernel's 128 runs out with a few dozen containers
+# (each one's containerd-shim takes two), and then a machine's systemd, which needs about five, can't start.
+sysctl -qw fs.inotify.max_user_instances=8192
 fstrim /data >/dev/null 2>&1
 # Free memory goes back to macOS in pieces as small as a Mac page, 16 KiB: Harbor's libkrun (vm/libkrun/patches)
 # replaces whole 2 MiB blocks with fresh memory, and gives smaller pieces back until the guest touches them again.

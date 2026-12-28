@@ -1,0 +1,20 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --build-system swiftbuild --test-product HarborCoreTests
+      # What builds without libkrun (`just libkrun` and `just desktop` make what the rest needs).
+      - run: for p in harbord hb Harbor; do swift build --product $p || exit 1; done

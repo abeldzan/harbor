@@ -33,7 +33,7 @@ you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
 - **[Kubernetes](https://harbor.abeldzan.dev/guide/kubernetes/)**: k3s on the same Docker, so pods use the images you build right away. Pods and
   services are reachable from the Mac.
 - **[Linux machines](https://harbor.abeldzan.dev/guide/machines/)**: Ubuntu, Debian, Fedora, Alpine, Rocky, openSUSE or Arch, with your user and
-  your Mac's files. They are containers, so they have no systemd.
+  your Mac's files. systemd runs them (all but Alpine, and sandboxes without your files), so services you enable start with the machine.
 - **[Linux desktops](https://harbor.abeldzan.dev/guide/desktops/)**: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy (Hyprland), each a VM of
   its own, drawn by the Mac's GPU, for ARM or x86.
 - **[Windows 11](https://harbor.abeldzan.dev/guide/desktops/)**: Windows 11 Pro for ARM. Harbor downloads it from Microsoft and installs it by
@@ -48,7 +48,14 @@ you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
 
 ## Build from source
 
-You need Xcode, Rust, [just](https://github.com/casey/just) and a running `docker` (Harbor or another).
+You need Xcode with its Metal toolchain, Rust, a running `docker` (Harbor or another), `gh` logged in, and:
+
+```sh
+brew install just gh meson ninja pkgconf libepoxy molten-vk
+xcodebuild -downloadComponent MetalToolchain
+```
+
+The app needs every step below. `just test` needs none of them, only Xcode and `just`.
 
 ```sh
 just libkrun                # libkrun with Harbor's patches, into build/lib (needs Rust and Xcode)
@@ -68,7 +75,10 @@ so the first start downloads nothing and takes as long as any other, about two s
 image and keeps everything it writes (images, containers, volumes, k3s) on a sparse, compressed (btrfs) data disk,
 `~/.harbor/vm/disk.img`; an app update replaces the root image and keeps the disk.
 
-Headless alternative to the app: `swift run harbord` (run one or the other, not both). `harbord stop` powers the VM
+The VM keeps running when the app quits, with the kernel and root image it started from. After rebuilding either, or
+`harbor-vm`, run `just`, then choose **Restart Linux VM…** from the menu bar icon. Running containers stop.
+
+Headless alternative to the app: `just daemon` (it quits the app: run one or the other). `harbord stop` powers the VM
 off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` runs a command in the VM.
 
 `just dmg` packages the app as `dist/Harbor.dmg`.

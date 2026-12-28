@@ -21,7 +21,7 @@ struct ImagesList: View {
                 ) {
                     ImageBadge(image: img.name, imageID: img.id)
                 } actions: {
-                    RowAction("trash", "Delete \(img.name)") { delete(img) }
+                    RowAction("trash", "Delete \(img.name)") { confirmDelete([img]) }
                 }
                 .tag(img.id)
                 .contextMenu {
@@ -33,13 +33,13 @@ struct ImagesList: View {
                         Button("Export…") { exportImage(img) }
                         Divider()
                     }
-                    Button(many.count == 1 ? "Delete" : "Delete \(many.count) Images", role: .destructive) { many.forEach(delete) }
+                    Button(many.count == 1 ? "Delete…" : "Delete \(many.count) Images…", role: .destructive) { confirmDelete(many) }
                 }
             }
         }
         .listSearch($search, prompt: "Search Images")
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
-        .onDeleteCommand { model.images.filter { model.selections[.images]?.contains($0.id) == true }.forEach(delete) }
+        .onDeleteCommand { confirmDelete(model.images.filter { model.selections[.images]?.contains($0.id) == true }) }
         .overlay {
             if model.loaded && model.images.isEmpty {
                 ContentUnavailableView {
@@ -52,7 +52,7 @@ struct ImagesList: View {
             }
         }
         .navigationTitle("Images")
-        .navigationSubtitle(model.loaded ? "\(model.images.count) images · \(bytes(model.images.reduce(0) { $0 + $1.size }))" : "")
+        .navigationSubtitle(model.loaded ? "\(count(model.images.count, "image")) · \(bytes(model.images.reduce(0) { $0 + $1.size }))" : "")
         .toolbar {
             ToolbarItem {
                 Button { showPull = true } label: { Label("Pull Image", systemImage: "plus") }
@@ -81,6 +81,11 @@ struct ImagesList: View {
         panel.message = "Choose an image saved with docker save."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.act("import:\(url.path)") { try await Transfers.importImage(url) }
+    }
+
+    func confirmDelete(_ images: [ImageRow]) {
+        model.confirmDelete(images, "image", name: \.name, detail: images.allSatisfy(\.pulled)
+            ? "To use \(images.count == 1 ? "it" : "them") again, pull again." : "Images built on this Mac have to be built again.", delete)
     }
 
     func delete(_ img: ImageRow) {
@@ -191,7 +196,7 @@ struct ContainerLink: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RowLinkStyle())
     }
 }
 
@@ -242,7 +247,7 @@ struct VolumesList: View {
             }
         }
         .navigationTitle("Volumes")
-        .navigationSubtitle(model.loaded ? "\(model.volumes.count) volumes" : "")
+        .navigationSubtitle(model.loaded ? count(model.volumes.count, "volume") : "")
         .toolbar {
             ToolbarItem {
                 Button { showCreate = true } label: { Label("New Volume", systemImage: "plus") }
@@ -394,9 +399,9 @@ struct NetworksList: View {
             ForEach(model.networks) { n in
                 let members = model.containers.filter { c in c.attachmentRows.contains { $0.network == n.name } }.count
                 ItemRow(title: n.name, subtitle: "\(n.subnet) · \(members == 1 ? "1 container" : "\(members) containers")", busy: model.busy.contains(n.name)) {
-                    SymbolTile(symbol: "point.3.connected.trianglepath.dotted", color: members == 0 ? .gray : .blue)
+                    SymbolTile(symbol: "point.3.connected.trianglepath.dotted", color: members == 0 ? .gray : SidebarItem.networks.color)
                 } actions: {
-                    if !n.builtin { RowAction("trash", "Delete \(n.name)") { delete(n) } }
+                    if !n.builtin { RowAction("trash", "Delete \(n.name)") { confirmDelete([n]) } }
                 }
                 .tag(n.name)
                 .contextMenu {
@@ -407,15 +412,19 @@ struct NetworksList: View {
                         if !many.isEmpty { Divider() }
                     }
                     if !many.isEmpty {
-                        Button(many.count == 1 ? "Delete" : "Delete \(many.count) Networks", role: .destructive) { many.forEach(delete) }
+                        Button(many.count == 1 ? "Delete…" : "Delete \(many.count) Networks…", role: .destructive) { confirmDelete(many) }
                     }
                 }
             }
         }
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
-        .onDeleteCommand { model.networks.filter { model.selections[.networks]?.contains($0.name) == true && !$0.builtin }.forEach(delete) }
+        .onDeleteCommand { confirmDelete(model.networks.filter { model.selections[.networks]?.contains($0.name) == true && !$0.builtin }) }
         .navigationTitle("Networks")
-        .navigationSubtitle(model.loaded ? "\(model.networks.count) networks" : "")
+        .navigationSubtitle(model.loaded ? count(model.networks.count, "network") : "")
+    }
+
+    func confirmDelete(_ networks: [NetworkRow]) {
+        model.confirmDelete(networks, "network", name: \.name, detail: "Compose makes its networks again. Others have to be created again.", delete)
     }
 
     func delete(_ n: NetworkRow) {
@@ -433,7 +442,7 @@ struct NetworkDetail: View {
         Form {
             Section {
                 DetailHeader(title: network.name, subtitle: network.builtin ? "Default network" : "Bridge network") {
-                    SymbolTile(symbol: "point.3.connected.trianglepath.dotted", color: .blue, size: Metrics.headerIcon)
+                    SymbolTile(symbol: "point.3.connected.trianglepath.dotted", color: SidebarItem.networks.color, size: Metrics.headerIcon)
                 }
             }
             Section {

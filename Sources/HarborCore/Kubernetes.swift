@@ -141,9 +141,7 @@ public enum Kubernetes {
 
     /// `kubectl logs --timestamps` puts an RFC 3339 time (nanoseconds) and a space before each line.
     static func parseLogLine(_ line: String) -> (time: Date?, text: String) {
-        guard let space = line.firstIndex(of: " "), line[..<space].hasSuffix("Z"),
-            let time = try? Date(String(line.prefix(19)) + "Z", strategy: .iso8601)
-        else { return (nil, line) }
+        guard let space = line.firstIndex(of: " "), let time = JSON.time(line[..<space]) else { return (nil, line) }
         return (time, String(line[line.index(after: space)...]))
     }
 
@@ -258,10 +256,15 @@ public enum Kubernetes {
     }
 
     private static func saveKubeconfig(_ yaml: String) throws {
-        let dir = kubeconfigURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try Data(yaml.utf8).write(to: kubeconfigURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kubeconfigURL.path)
+        try save(yaml, to: kubeconfigURL)
+    }
+
+    /// Writes through a link, as kubectl does: the file may be in a dotfiles repository.
+    static func save(_ yaml: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = url.resolvingSymlinksInPath()
+        try Data(yaml.utf8).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     /// Adds (or replaces) Harbor's cluster, user and context, pointed at the VM's API server. A context that's

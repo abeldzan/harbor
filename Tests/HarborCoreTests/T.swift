@@ -73,10 +73,74 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     #expect(frames.map { String(decoding: $0.data, as: UTF8.self) } == ["out line\n", "err line\n"])
     #expect(buffer.isEmpty)
     let (time, text) = Docker.splitTimestamp("2026-12-17T03:09:36.133819583Z hello world")
-    #expect(text == "hello world" && time == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+    #expect(text == "hello world" && time == JSON.time("2026-12-17T03:09:36.133819583Z"))
+}
+
+@Test func logTimesKeepTheirFraction() throws {
+    // A project's services are put in order by it.
+    let whole = try Date("2026-12-17T03:09:36Z", strategy: .iso8601)
+    #expect(JSON.time("2026-12-17T03:09:36Z") == whole)
+    #expect(abs(try #require(JSON.time("2026-12-17T03:09:36.133819583Z")).timeIntervalSince(whole) - 0.133819583) < 1e-6)
+    #expect(JSON.time("Setting") == nil && JSON.time("") == nil)
+}
+
+@Test func logLinesSplitAcrossChunks() {
+    // A terminal's \r\n, and a character, each cut between two chunks; the last line isn't finished.
+    let all = Data("a\r\nSetting up…\n\nrest".utf8)
+    for cut in 0...all.count {
+        var pending = Data(all.prefix(cut))
+        let first = Docker.lines(&pending)
+        pending.append(all.dropFirst(cut))
+        #expect(first + Docker.lines(&pending) == ["a", "Setting up…", ""] && pending == Data("rest".utf8))
+    }
+}
+
+@Test func pullsOneTag() {
+    #expect(["postgres", "localhost:5000/a", "a:1", "a@sha256:0"].map(Docker.tagged) == ["postgres:latest", "localhost:5000/a:latest", "a:1", "a@sha256:0"])
+}
+
+@Test func relayFramesArriveWhole() {
+    var fds: [Int32] = [0, 0]
+    #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+    let (a, b) = (fds[0], fds[1])
+    let sent = (0..<65536).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+    Thread {  // more than the socket holds, so it sends while the test reads
+        var out = [0, 0, 0, 0] + sent
+        _ = Relay.sendFrame(a, &out, sent.count) && Relay.sendFrame(a, &out, 0)
+        _ = write(a, [0, 0, 0, 9, 1] as [UInt8], 5)  // cut short
+        close(a)
+    }.start()
+    var buf = [UInt8](repeating: 0, count: 65536)
+    #expect(Relay.readFrame(b, &buf) == 65536 && buf == sent)
+    #expect(Relay.readFrame(b, &buf) == 0)
+    #expect(Relay.readFrame(b, &buf) == -1)
+    close(b)
+}
+
+@Test func portsOpenOnceTheirHolderLetsGo() throws {
+    let holder = try Relay.tcp("127.0.0.1", 0, to: "tcp:127.0.0.1:1")
+    let web = summary("web", ports: [["IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": Int(holder.port), "Type": "tcp"]])
+    func answers() -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var to = sockaddr_in()
+        to.sin_family = sa_family_t(AF_INET)
+        to.sin_port = holder.port.bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &to.sin_addr)
+        return withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }
+    }
+    let ports = PortForwards()
+    ports.sync([web])
+    holder.stop()
+    #expect(!answers())
+    ports.sync([web])
+    #expect(answers())
+    ports.sync([])
+    #expect(!answers())
 }
 
 @Test func portForwardsFollowPublishedPorts() {
+    #expect(PortForwards.covered(["0.0.0.0:80": "service", "127.0.0.1:80": "container", "127.0.0.1:81": "own"]) == ["0.0.0.0:80": "service", "127.0.0.1:81": "own"])
     let a = summary("a", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"], ["IP": "127.0.0.1", "PrivatePort": 81, "PublicPort": 8080, "Type": "tcp"]])
     let b = summary("b", ports: [["IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"], ["IP": "0.0.0.0", "PrivatePort": 53, "PublicPort": 53, "Type": "udp"]])
     let stopped = summary("c", state: "exited", status: "Exited (0)", ports: [["IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 9000, "Type": "tcp"]])
@@ -146,7 +210,7 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
 @Test func kubernetesLogLinesSplitTimestamps() {
     let (t, text) = Kubernetes.parseLogLine("2026-12-17T03:09:36.133819583Z 2026/12/17 [notice] start worker")
     #expect(text == "2026/12/17 [notice] start worker")
-    #expect(t == (try? Date("2026-12-17T03:09:36Z", strategy: .iso8601)))
+    #expect(t == JSON.time("2026-12-17T03:09:36.133819583Z"))
     #expect(Kubernetes.parseLogLine("Error from server: not found") == (nil, "Error from server: not found"))
 }
 
@@ -319,6 +383,9 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
     let shop = summary("shop", ports: [["PrivatePort": 3000, "Type": "tcp"]], ip: "10.87.128.2", id: "bbb")
     #expect(web.customDomains.map(\.name) == ["kluff.harbor.local", "admin.kluff.harbor.local", "app.harbor.local"])
     #expect(web.customDomains.map(\.port) == [nil, 8081, nil])
+    // Names go into nginx's configuration: anything else in a label is left out.
+    let odd = summary("odd", labels: ["dev.harbor.domains": "a b, x 1; } server { .y, $h, n\nl, ok_1", "com.docker.compose.project": "p;q"])
+    #expect(odd.customDomains.map(\.name) == ["ok_1.harbor.local"] && odd.names == ["odd.harbor.local"])
 
     let alias = Aliases.assign([web, shop])
     #expect(alias.count == 2 && alias["aaa@admin.kluff.harbor.local"]?.target == "172.30.80.10")
@@ -455,7 +522,23 @@ func fileBrowserUploads() async throws {
     #expect(!Relay.isLocal(addr("8.8.8.8")))
     if let mine = Host.current().addresses.first(where: { $0.contains(".") && !$0.hasPrefix("127.") }) {
         #expect(Relay.isLocal(addr(mine)))
+        #expect(!Relay.allows(addr(mine), wildcard: true, loopbackOnly: true))
     }
+    // A low port on 127.0.0.1 listens on every address, and still answers only loopback.
+    #expect(Relay.binding("127.0.0.1", 443) == ("0.0.0.0", true) && Relay.binding("127.0.0.1", 8080) == ("127.0.0.1", false))
+    #expect(Relay.allows(addr("127.0.0.1"), wildcard: true, loopbackOnly: true) && !Relay.allows(addr("192.168.1.9"), wildcard: true, loopbackOnly: true))
+}
+
+@Test func kubeconfigIsWrittenThroughALink() throws {
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    let link = dir.appendingPathComponent("config"), file = dir.appendingPathComponent("dotfiles.yaml")
+    try "old".write(to: file, atomically: true, encoding: .utf8)
+    try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "dotfiles.yaml")
+    try Kubernetes.save("new", to: link)
+    #expect(try fm.destinationOfSymbolicLink(atPath: link.path) == "dotfiles.yaml")
+    #expect(try String(contentsOf: file, encoding: .utf8) == "new")
 }
 
 @Test func switchingContextKeepsTheRestOfTheKubeconfig() {
@@ -764,6 +847,12 @@ func fileBrowserUploads() async throws {
     #expect(send(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"share_folder","arguments":{"name":"box","folder":"Code"}}}"#)!
         .dict("result")["isError"] as? Bool == true && ran.count == 4)
 
+    // Nor does a sandbox that would have the Mac's files after all.
+    for wrong in [#""files":"false""#, #""file":false"#] {
+        let r = send(#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_machine","arguments":{"name":"box",\#(wrong)}}}"#)!
+        #expect(r.dict("result")["isError"] as? Bool == true && ran.count == 4)
+    }
+
     // A name that looks like a flag never reaches hb.
     let flag = send(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"delete","arguments":{"name":"-f"}}}"#)!
     #expect(flag.dict("result")["isError"] as? Bool == true && ran.count == 4)
@@ -841,6 +930,27 @@ func fileBrowserUploads() async throws {
     #expect(plain.contains("/Users:/Users") && plain.contains("unless-stopped") && !plain.contains("none"))
     #expect(Machines.Options(labels: [:]) == .init())  // machines made before these options
     #expect(Machines.isValidSnapshotName("before-upgrade_2.1") && !Machines.isValidSnapshotName("-x") && !Machines.isValidSnapshotName("a b"))
+}
+
+@Test func systemdRunsMachines() {
+    func run(_ distro: String, _ options: Machines.Options = .init(), setUp: Bool = false) -> [String] {
+        Machines.run("box", distro: distro, platform: "linux/arm64", options: options, image: "image", setUp: setUp)
+    }
+    let label = "dev.harbor.machine.systemd"
+    let ubuntu = run("ubuntu")
+    #expect(ubuntu.contains("writable-cgroups=true") && ubuntu.contains("\(label)=1") && ubuntu.contains("HARBOR_SYSTEMD=1"))
+    #expect(ubuntu[ubuntu.firstIndex(of: "--cgroupns")! + 1] == "private" && ubuntu[ubuntu.firstIndex(of: "--stop-signal")! + 1] == "RTMIN+3")
+    #expect(ubuntu.contains("/run") && ubuntu.contains("/run/lock"))
+    #expect(!ubuntu.contains("--init") && !ubuntu.contains("--privileged") && !ubuntu.contains("--cap-add") && !ubuntu.contains { $0.hasPrefix("/sys/fs/cgroup") })
+    // Exactly what a machine was before systemd: Alpine, a sandbox, and a snapshot without the label.
+    let before = ["run", "-d", "--name", "box", "--hostname", "box", "--platform", "linux/arm64", "--init", "--label"]
+    let old = Machines.Options(labels: ["dev.harbor.machine": "ubuntu"])
+    for args in [run("alpine"), run("ubuntu", .init(files: false)), run("ubuntu", old, setUp: true)] {
+        #expect(Array(args.prefix(before.count)) == before)
+        #expect(!args.contains { $0.contains("cgroup") || $0.contains("tmpfs") || $0.contains("SYSTEMD=") || $0.hasPrefix(label) || $0 == "-t" })
+    }
+    // A snapshot with it keeps it.
+    #expect(run("ubuntu", .init(labels: [label: "1"]), setUp: true) == ubuntu)
 }
 
 @Test func desktopsNameTheMac() throws {
@@ -1001,4 +1111,14 @@ func fileBrowserUploads() async throws {
     try Desktops.linkShares(d, in: here)
     #expect(try fm.contentsOfDirectory(atPath: here.path) == ["Music"])
     #expect(try fm.destinationOfSymbolicLink(atPath: here.path + "/Music") == "/Volumes/Music")
+}
+
+@Test func vmLoadIsReadFromProc() throws {
+    let mem = "MemTotal:       10201000 kB\nMemFree:         1000000 kB\nMemAvailable:    4201000 kB\n"
+    let a = try #require(VM.Load("cpu  100 0 100 700 100 0 0 0 9 9\n" + mem)), b = try #require(VM.Load("cpu  150 0 100 1000 100 0 50 0 9 9\n" + mem))
+    #expect(a.memoryUsed == 6_000_000 << 10 && a.memoryTotal == 10_201_000 << 10)
+    #expect(b.cpu(since: a) == 0.25)
+    // A VM that restarted counts from zero again.
+    #expect(a.cpu(since: b) == 0 && a.cpu(since: a) == 0)
+    #expect(VM.Load("") == nil && VM.Load("sh: /proc/stat: not found") == nil)
 }

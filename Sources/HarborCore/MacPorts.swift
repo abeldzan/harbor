@@ -67,7 +67,7 @@ public final class MacPorts: @unchecked Sendable {
         Thread { [self] in
             while true {
                 let c = accept(fd, nil, nil)
-                if c < 0 { continue }
+                if c < 0 { usleep(50_000); continue }  // out of descriptors, usually: until some close
                 Thread { [self] in serve(c) }.start()
             }
         }.start()

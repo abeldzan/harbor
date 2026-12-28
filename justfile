@@ -2,7 +2,7 @@
 
 default: run
 
-# Quit the app and any standalone harbord (containers keep running in Apple's runtime).
+# Quit the app and any standalone harbord (the Linux VM and its containers keep running).
 stop:
     -osascript -e 'quit app "Harbor"' 2>/dev/null
     -pkill -f 'Harbor.app/Contents/MacOS/Harbor'
@@ -19,10 +19,13 @@ dev: (run "debug")
 
 # Run only the daemon in this terminal (no UI); Ctrl-C stops it.
 daemon: stop
+    swift build --product harbor-vm
+    swift build --product HarborVMHooks
     swift run harbord
 
+# Only what the tests use, so that they run on a fresh clone, without libkrun and the rest.
 test:
-    swift test
+    swift test --build-system swiftbuild --test-product HarborCoreTests
 
 # Build the Linux VM's read-only root image (build/vm/root.erofs) in a container.
 rootfs:

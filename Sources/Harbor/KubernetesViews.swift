@@ -12,7 +12,7 @@ struct PodsList: View {
     @State private var collapsed = CollapsedGroups.load("collapsedNamespaces")
 
     func toggle(_ ns: String) {
-        withAnimation(.smooth(duration: 0.28)) { collapsed.formSymmetricDifference([ns]) }
+        withAnimation(Motion.move) { collapsed.formSymmetricDifference([ns]) }
         CollapsedGroups.save(collapsed, "collapsedNamespaces")
     }
 
@@ -30,7 +30,7 @@ struct PodsList: View {
         }
         .listSearch($search, prompt: "Search Pods")
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
-        .onDeleteCommand { model.pods.filter { model.selections[.pods]?.contains($0.id) == true }.forEach(model.deletePod) }
+        .onDeleteCommand { model.confirmDelete(model.pods.filter { model.selections[.pods]?.contains($0.id) == true }) }
         .overlay {
             KubernetesState {
                 if rows.isEmpty && search.isEmpty {
@@ -45,7 +45,7 @@ struct PodsList: View {
             }
         }
         .navigationTitle("Pods")
-        .navigationSubtitle(model.kube?.isRunning == true ? "\(rows.count) pods" : "")
+        .navigationSubtitle(model.kube?.isRunning == true ? count(rows.count, "pod") : "")
         .toolbar { ToolbarItem { SystemFilter(showSystem: $showSystem) } }
     }
 
@@ -53,7 +53,7 @@ struct PodsList: View {
         ItemRow(title: p.name, subtitle: "\(p.status) · \(p.ready) ready", busy: model.busy.contains(p.id)) {
             ImageBadge(image: p.images.first ?? "", dim: !p.isHealthy, dot: p.isHealthy ? .green : .orange, symbol: SidebarItem.pods.symbol)
         } actions: {
-            RowAction("trash", "Delete \(p.name)") { model.deletePod(p) }
+            RowAction("trash", "Delete \(p.name)") { model.confirmDelete([p]) }
         }
         .tag(p.id)
         .contextMenu {
@@ -62,7 +62,7 @@ struct PodsList: View {
                 Button("Copy Name") { copy(p.name) }
                 Divider()
             }
-            Button(many.count == 1 ? "Delete" : "Delete \(many.count) Pods", role: .destructive) { many.forEach(model.deletePod) }
+            Button(many.count == 1 ? "Delete…" : "Delete \(many.count) Pods…", role: .destructive) { model.confirmDelete(many) }
         }
     }
 }
@@ -91,7 +91,7 @@ struct PodDetail: View {
         Group {
             switch model.tab {
             case .info, .stats, .files, .screen, .settings: PodInfo(pod: pod)
-            case .logs: LogsView(pod: pod)
+            case .logs: LogsView(pod: pod).id(pod.id)
             case .terminal:
                 if pod.status == "Running" {
                     PodTerminal(pod: pod).id(pod.id)
@@ -128,7 +128,7 @@ private struct PodInfo: View {
                 LabeledContent("Status") { Text(pod.status).foregroundStyle(pod.isHealthy ? Color.primary : .orange) }
                 LabeledContent("Ready", value: pod.ready)
                 LabeledContent("Restarts", value: "\(pod.restarts)")
-                if let ip = pod.ip { LabeledContent("IP") { Text(ip).monospacedDigit().textSelection(.enabled) } }
+                if let ip = pod.ip { LabeledContent("IP") { Text(ip).monospacedDigit().textSelection(.enabled).copyable(ip) } }
                 if let node = pod.node { LabeledContent("Node", value: node) }
                 if let created = pod.created { LabeledContent("Created", value: created.formatted(date: .abbreviated, time: .shortened)) }
             }
@@ -148,7 +148,7 @@ private struct PodInfo: View {
                 HStack {
                     Text("Pods owned by a deployment are recreated.").font(.callout).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Delete Pod", role: .destructive) { model.deletePod(pod) }
+                    Button("Delete Pod…", role: .destructive) { model.confirmDelete([pod]) }
                 }
             }
         }
@@ -197,7 +197,7 @@ struct ServicesList: View {
             }
         }
         .navigationTitle("Services")
-        .navigationSubtitle(model.kube?.isRunning == true ? "\(rows.count) services" : "")
+        .navigationSubtitle(model.kube?.isRunning == true ? count(rows.count, "service") : "")
         .toolbar { ToolbarItem { SystemFilter(showSystem: $showSystem) } }
     }
 }
@@ -217,9 +217,10 @@ struct ServiceDetail: View {
             Section {
                 LabeledContent("Namespace", value: service.namespace)
                 LabeledContent("Type", value: service.type)
-                if let ip = service.clusterIP { LabeledContent("Cluster IP") { Text(ip).monospacedDigit().textSelection(.enabled) } }
+                if let ip = service.clusterIP { LabeledContent("Cluster IP") { Text(ip).monospacedDigit().textSelection(.enabled).copyable(ip) } }
                 LabeledContent("In-cluster name") {
-                    Text("\(service.name).\(service.namespace).svc.cluster.local").textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    let name = "\(service.name).\(service.namespace).svc.cluster.local"
+                    Text(name).textSelection(.enabled).lineLimit(1).truncationMode(.middle).copyable(name)
                 }
             }
             Section {
@@ -314,7 +315,7 @@ struct PodContainerRow: View {
         ) {
             ImageBadge(image: c.image, dim: !c.isRunning, dot: dot)
         } actions: {
-            RowAction("trash", "Delete Pod \(pod.name)") { model.deletePod(pod) }
+            RowAction("trash", "Delete Pod \(pod.name)") { model.confirmDelete([pod]) }
         }
         .contextMenu {
             Button("Show in Pods") {
@@ -324,7 +325,7 @@ struct PodContainerRow: View {
             Button("Copy Pod Name") { copy(pod.name) }
             if let ip = pod.ip { Button("Copy IP Address") { copy(ip) } }
             Divider()
-            Button("Delete Pod", role: .destructive) { model.deletePod(pod) }
+            Button("Delete Pod…", role: .destructive) { model.confirmDelete([pod]) }
         }
     }
 
@@ -395,6 +396,6 @@ private struct KubeLink: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RowLinkStyle())
     }
 }

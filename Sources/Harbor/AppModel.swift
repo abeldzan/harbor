@@ -22,6 +22,20 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .machines: "desktopcomputer"
         }
     }
+    /// Its icon's colour, in the sidebar and in Overview.
+    var color: Color {
+        switch self {
+        case .overview: .gray
+        case .containers: .blue
+        case .volumes: .orange
+        case .images: .purple
+        case .builds: .brown
+        case .networks: .green
+        case .pods: .indigo
+        case .services: .teal
+        case .machines: .pink
+        }
+    }
 }
 
 enum DetailTab: String, CaseIterable, Identifiable {
@@ -45,7 +59,11 @@ final class AppModel {
     var kube: Kubernetes.Status?
     var pods: [PodRow] = []
     var services: [ServiceRow] = []
+    /// The ports that answer HTTP, by container or service (`Harbor.readWebPorts`).
+    var webPorts: [String: Int] = [:]
     var loaded = false
+    /// The containers and machines were read: they come seconds before the rest.
+    var listed = false
 
     var section: SidebarItem? = .overview {
         didSet { if oldValue != section { Task { await refresh() } } }
@@ -88,6 +106,41 @@ final class AppModel {
     var error: String?
     var busy: Set<String> = []
 
+    /// A deletion waiting for a yes; the main window asks.
+    struct Deletion {
+        let title: String, detail: String, button: String
+        let run: @MainActor () -> Void
+    }
+    var deletion: Deletion?
+
+    /// Asks before deleting `items`, which can't be undone. `detail` says what is lost.
+    func confirmDelete<T>(_ items: [T], _ noun: String, name: (T) -> String, detail: String, _ delete: @escaping @MainActor (T) -> Void) {
+        guard let first = items.first else { return }
+        let what = items.count == 1 ? noun.capitalized : "\(items.count) \(noun.capitalized)s"
+        deletion = Deletion(title: items.count == 1 ? "Delete \(name(first))?" : "Delete \(count(items.count, noun))?",
+                            detail: detail, button: "Delete \(what)") { items.forEach(delete) }
+    }
+    func confirmDelete(_ cs: [ContainerView]) {
+        let running = cs.contains(where: \.isRunning) ? (cs.count == 1 ? "It's running, and is stopped first. " : "Running ones are stopped first. ") : ""
+        confirmDelete(cs, "container", name: \.name, detail: "\(running)Files outside volumes are lost. Volumes are kept.", remove)
+    }
+    func confirmDelete(_ ps: [PodRow]) {
+        confirmDelete(ps, "pod", name: \.name, detail: "Pods owned by a deployment are recreated. Others are gone for good.", deletePod)
+    }
+
+    /// Counts Edit ▸ Search List: the list's search opens, or takes the keyboard again.
+    var searches = 0
+    var canSearch: Bool { ![nil, .overview, .networks, .machines].contains(section) }
+
+    /// The container or machine the menu bar's Container menu acts on: the one shown.
+    var shown: ContainerView? {
+        switch section {
+        case .containers: selected
+        case .machines: machines.first { $0.id == single(.machines) }
+        default: nil
+        }
+    }
+
     var selected: ContainerView? { containers.first { $0.id == selectedID } }
     /// A Kubernetes container row in the Containers list is tagged `k8s:<namespace>/<pod>/<container>`.
     var selectedKubePod: PodRow? {
@@ -96,7 +149,11 @@ final class AppModel {
         guard parts.count >= 2 else { return nil }
         return pods.first { $0.id == "\(parts[0])/\(parts[1])" }
     }
-    var runningCount: Int { containers.filter { $0.isRunning && $0.machine == nil }.count }
+    /// The VM runs; while it doesn't, `containers` is what was there before.
+    var vmUp: Bool { serviceProblem == nil && !busy.contains("service") }
+    var runningCount: Int { vmUp ? containers.filter { $0.isRunning && $0.machine == nil }.count : 0 }
+    /// Desktops run in VMs of their own, also while they're being installed.
+    var runningMachines: Int { (vmUp ? machines.filter(\.isRunning).count : 0) + desktops.filter { desktopState($0).isOn }.count }
     /// Linux machines: containers the Containers list leaves out.
     var machines: [ContainerView] { containers.filter { $0.machine != nil }.sorted { $0.name < $1.name } }
 
@@ -279,10 +336,20 @@ final class AppModel {
         // buildx's BuildKit builders are plumbing, and Kubernetes' containers show as pods (and its system ones in
         // the Kubernetes group): docker ps lists them, the app's container list doesn't.
         let web = Harbor.readWebPorts()
+        if web != webPorts { webPorts = web }
         let c = try? await engine.containers().filter { !$0.name.hasPrefix("buildx_buildkit_") && !$0.isKubernetes && $0.labels["dev.harbor.debug"] == nil }
             .map { c in var c = c; c.webPort = web[c.id]; return c }
-        let i = all || section == .images || section == .overview ? try? await engine.imageRows() : nil
-        let v = all || section == .volumes || section == .overview ? try? await engine.volumeRows().filter { !Self.isBuildKitCache($0.name) } : nil
+        if let c, c.map(Self.signature) != containers.map(Self.signature) {
+            // One that started, stopped, came or went glides to its place, so the eye can follow it.
+            let moved = loaded && Set(c.filter(\.isRunning).map(\.id)) != Set(containers.filter(\.isRunning).map(\.id))
+            withTransaction(moved && Motion.move != nil ? Transaction(animation: Motion.move) : quiet) { containers = c }
+        }
+        if c != nil, !listed { listed = true }
+        // Images and volumes' sizes take seconds to add up: containers don't wait for them, nor they for each other.
+        let wantsImages = all || section == .images, wantsVolumes = all || section == .volumes
+        async let images_ = wantsImages ? try? engine.imageRows() : nil
+        async let volumes_ = wantsVolumes ? try? engine.volumeRows() : nil
+        let i = await images_, v = await volumes_?.filter { !Self.isBuildKitCache($0.name) }
         let n = all || section == .networks ? try? await engine.networkRows() : nil
         // Read with the CLI in the VM (a process per read), so only while it's on screen.
         let b = section == .builds ? await Builds.list() : nil
@@ -293,7 +360,6 @@ final class AppModel {
         let p = running ? await Kubernetes.pods() : nil
         let s = running ? await Kubernetes.services() : nil
         withTransaction(quiet) {
-            if let c, c.map(Self.signature) != containers.map(Self.signature) { containers = c }
             if let i, i != images { images = i }
             if let v, v != volumes { volumes = v }
             if let n, n != networks { networks = n }
@@ -363,7 +429,10 @@ final class AppModel {
 
     func removeMachine(_ m: ContainerView) {
         deselect(.machines, m.id)
-        act(m.id) { [engine] in try await engine.remove(m.id, force: true) }
+        act(m.id) {
+            try await Machines.remove(m.name)
+            try await Machines.deleteSnapshots(m.name)
+        }
     }
 
     func stopAll(_ g: ContainerGroup) { for c in g.containers where c.isRunning { stop(c) } }

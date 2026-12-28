@@ -42,4 +42,4 @@ curl http://hello.harbor.local
 
 ## Build it yourself
 
-Harbor is open source. The [README]({{ site.repo }}#setup) lists the build steps.
+Harbor is open source. The [README]({{ site.repo }}#build-from-source) lists the build steps.

@@ -76,8 +76,10 @@ public enum Skill {
         A machine is a Linux distribution kept as a long-running container: ubuntu (the default), debian, fedora,
         alpine, rocky, opensuse or arch. It has the user's account with sudo and no password; commands run as that
         user, from their home. The Mac's `/Users` and `/Volumes` are at the same paths, so a project on the Mac is at
-        its own path inside, and changing a file there changes it on the Mac. It has no systemd: start services by
-        hand. `intel: true` runs x86-64 through translation, slower.
+        its own path inside, and changing a file there changes it on the Mac. systemd runs it: `sudo systemctl enable
+        --now NAME` starts a service, now and with the machine. alpine, a sandbox without files, and machines from
+        before Harbor had systemd don't have it: start services by hand there. `intel: true` runs x86-64 through
+        translation, slower.
 
         Run code in a machine rather than on the Mac when it needs Linux, or shouldn't touch the Mac.
 

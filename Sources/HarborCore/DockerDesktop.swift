@@ -27,12 +27,18 @@ public enum DockerDesktop {
         let have = Set(try await Transfers.run("docker volume ls -q").split(separator: "\n").map(String.init))
         let volumes = try cli(["volume", "ls", "-q"]).split(separator: "\n").map(String.init)
         let copy = volumes.filter { !have.contains($0) }
+        // Now, rather than after a volume is made.
+        if !copy.isEmpty { try await Transfers.run("docker image inspect \(Transfers.tool) >/dev/null 2>&1 || docker pull -q \(Transfers.tool)") }
         for (i, name) in copy.enumerated() {
             progress("Copying volume \(name) (\(i + 1) of \(copy.count))…")
             let file = tmp.appendingPathComponent("docker-desktop-volume.tar.gz")
             defer { try? FileManager.default.removeItem(at: file) }
             try cli(["run", "--rm", "-v", "\(name):/v:ro", "-v", "\(tmp.path):/out", Transfers.tool, "tar", "czf", "/out/" + file.lastPathComponent, "-C", "/v", "."])
-            try await Transfers.importVolume(file, as: name)
+            do { try await Transfers.importVolume(file, as: name) } catch {
+                // Half a volume would pass for a copied one the next time.
+                _ = try? await Transfers.run("docker volume rm -f \(Transfers.q(name))")
+                throw error
+            }
         }
         let skipped = volumes.count - copy.count
         return "Copied \(images.count) images and \(copy.count) volumes" + (skipped > 0 ? " (\(skipped) already in Harbor, left as they are)." : ".")

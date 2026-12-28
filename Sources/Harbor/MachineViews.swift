@@ -27,7 +27,7 @@ struct MachinesList: View {
         }
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
         .overlay {
-            if model.loaded, machines.isEmpty, pending.isEmpty, model.desktops.isEmpty, model.desktopProgress.isEmpty, model.serviceProblem == nil {
+            if model.listed, machines.isEmpty, pending.isEmpty, model.desktops.isEmpty, model.desktopProgress.isEmpty, model.serviceProblem == nil {
                 ContentUnavailableView {
                     Label("No machines yet", systemImage: SidebarItem.machines.symbol)
                 } description: {
@@ -38,7 +38,7 @@ struct MachinesList: View {
             }
         }
         .navigationTitle("Machines")
-        .navigationSubtitle(model.loaded ? "\(machines.filter(\.isRunning).count + model.desktops.filter { model.desktopState($0) == .running }.count) running" : "")
+        .navigationSubtitle(model.listed ? "\(model.runningMachines) running" : "")
         .toolbar {
             ToolbarItem {
                 Button { creating = true } label: { Label("New Machine", systemImage: "plus") }.help("New machine")
@@ -55,7 +55,7 @@ struct MachinesList: View {
         .confirmationDialog("Delete \(deleting?.name ?? "")?", isPresented: .init(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { m in
             Button("Delete Machine", role: .destructive) { model.removeMachine(m) }
         } message: { _ in
-            Text("Everything in it outside /Users and /Volumes is deleted. This can't be undone.")
+            Text("Everything in it outside /Users and /Volumes is deleted, and its snapshots. This can't be undone.")
         }
         .confirmationDialog("Delete \(deletingDesktop?.name ?? "")?", isPresented: .init(get: { deletingDesktop != nil }, set: { if !$0 { deletingDesktop = nil } }), presenting: deletingDesktop) { d in
             Button("Delete Machine", role: .destructive) { model.remove(d) }
@@ -232,13 +232,13 @@ struct NewMachineSheet: View {
     }
 }
 
-/// A machine's Terminal tab: a login shell as the user, in their home folder.
+/// A machine's Terminal tab: a login shell as the user, in their home folder. hb opens it, once the machine is set up.
 struct MachineTerminal: View {
     let machine: ContainerView
 
     var body: some View {
         ProcessTerminal(title: machine.name) { [name = machine.name] in
-            (Daemon.dockerCLI, ["-H", "unix://\(Harbor.socketPath)"] + Machines.shell(name))
+            (Daemon.hbPath, ["shell", name])
         }
     }
 }

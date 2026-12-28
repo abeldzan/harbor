@@ -19,11 +19,13 @@ This opens a shell in the machine `dev`.
 | `hb ls` | List machines, containers and pods. Add `-a` for Kubernetes' own, `--json` for programs |
 | `hb shell NAME` | Open a shell in a machine, container or pod |
 | `hb run NAME COMMAND` | Run one command in any of them |
+| `hb debug NAME` | Open a shell with tools beside a running container, [even one without a shell]({{ '/guide/containers/#when-there-is-no-shell' | relative_url }}). `-c CONTEXT` for a container on another Docker context's host |
 | `hb logs NAME` | Follow its logs. `-n 50` prints the last 50 lines and stops |
 | `hb open NAME` | Open its web page in your browser |
-| `hb urls` | List the addresses containers, Kubernetes services, machines and desktops answer on. Add a name for one of them, `-a` for Kubernetes' own services |
+| `hb urls` | List the addresses containers, Kubernetes services, machines and desktops answer on. Add a name for one of them, `-a` for Kubernetes' own services, `--json` for programs |
 | `hb start NAME` | Start it. Also `stop` and `restart` |
-| `hb rm NAME` | Delete a machine or container, and a machine's snapshots |
+| `hb rm NAME` | Delete a machine or container, and a machine's snapshots. `hb rm NAME --snapshot SNAPSHOT` deletes only that snapshot |
+| `hb rename NAME NEW` | Rename a machine, which keeps its snapshots, or a desktop once it's shut down |
 | `hb new NAME DISTRO` | Make a [machine]({{ '/guide/machines/' | relative_url }}). Ubuntu if you leave the distribution out. `--temp`, `--no-files` and `--offline` make it a [sandbox]({{ '/guide/machines/#sandboxes' | relative_url }}) |
 | `hb snapshot NAME` | Keep what a machine has now, to [roll back]({{ '/guide/machines/#snapshots' | relative_url }}) to. `hb snapshots` lists them |
 | `hb rollback NAME` | Make it again as it was at its newest snapshot, or the one named after it |
@@ -34,8 +36,11 @@ This opens a shell in the machine `dev`.
 | `hb screen DESKTOP ACTION` | See and use a desktop's screen ([below](#a-desktops-screen)) |
 | `hb mcp` | Serve Harbor to AI agents ([below](#ai-agents)) |
 | `hb skill` | Print the guide `hb mcp` gives AI agents |
+| `hb version` | Print Harbor's version |
 
-Add `--intel` to either `hb new` for an x86-64 one.
+Add `--intel` to either `hb new` for an x86-64 one. A flag that a command doesn't know stops it, so a misspelled `--no-files` makes nothing.
+
+`hb MACHINE` also reads a script: `hb dev < setup.sh`.
 
 ## Names
 

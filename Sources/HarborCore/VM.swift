@@ -83,11 +83,13 @@ public enum VM {
         return URLSession(configuration: c)
     }()
 
-    /// harbor-vm's pid while it runs.
+    /// harbor-vm's pid while it runs. Its pid file outlives a crash or a restart of the Mac, so the process has to be ours too.
     static func runningPID() -> pid_t? {
         guard let s = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)),
             isAlive(pid)
         else { return nil }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0, String(cString: path).hasSuffix("/harbor-vm") else { return nil }
         return pid
     }
 
@@ -138,8 +140,8 @@ public enum VM {
         guard let pid = runningPID() else { return }
         // dockerd stops its containers on TERM; those with a restart policy come back on the next boot.
         _ = try? await run("kill -TERM $(pidof dockerd) 2>/dev/null; for i in $(seq 1 200); do pidof dockerd >/dev/null || break; sleep 0.1; done; sync; poweroff -f", timeout: 30)
-        for _ in 0..<50 where isAlive(pid) { try? await Task.sleep(for: .milliseconds(100)) }
-        if isAlive(pid) { kill(pid, SIGTERM) }
+        for _ in 0..<50 where runningPID() == pid { try? await Task.sleep(for: .milliseconds(100)) }
+        if runningPID() == pid { kill(pid, SIGTERM) }
     }
 
     // MARK: Install
@@ -206,17 +208,20 @@ public enum VM {
         let fm = FileManager.default
         if !fm.contentsEqual(atPath: source.path, andPath: copy.path) {
             try fm.createDirectory(at: bin, withIntermediateDirectories: true)
-            try? fm.removeItem(at: copy)
-            try fm.copyItem(at: source, to: copy)
+            // Through a rename: runningPID can't tell what a running VM is while its file is gone.
+            let part = copy.appendingPathExtension(UUID().uuidString)
+            defer { try? fm.removeItem(at: part) }
+            try fm.copyItem(at: source, to: part)
             // A development build isn't signed with the hypervisor and vmnet entitlements that app bundling adds.
-            if !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", copy.path]).contains("com.apple.security.hypervisor"),
+            if !Daemon.shell("/usr/bin/codesign", ["-d", "--entitlements", "-", part.path]).contains("com.apple.security.hypervisor"),
                 let ent = [
                     Harbor.resources.appendingPathComponent("harbor-vm.entitlements"),
                     URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Resources/harbor-vm.entitlements").standardized,
                 ].first(where: { fm.fileExists(atPath: $0.path) })
             {
-                Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.vm", "--entitlements", ent.path, copy.path])
+                Daemon.shell("/usr/bin/codesign", ["-f", "-s", "-", "-i", "dev.harbor.vm", "--entitlements", ent.path, part.path])
             }
+            guard rename(part.path, copy.path) == 0 else { throw Failure("Could not write \(copy.path)") }
         }
         // Harbor's libkrun, which harbor-vm loads from next to itself: in the app, else build/lib (`just libkrun`).
         let libkrun = [
@@ -411,6 +416,36 @@ public enum VM {
         var out = Data()
         for try await chunk in stream(command, timeout: timeout) { out.append(chunk) }
         return String(decoding: out, as: UTF8.self)
+    }
+
+    /// What the VM uses of its CPUs (counted since it started: compare two readings) and of its memory.
+    public struct Load: Sendable, Equatable {
+        public let busy, total: Int
+        public let memoryUsed, memoryTotal: Int
+
+        /// From `/proc/stat`'s first line and `/proc/meminfo`.
+        init?(_ text: String) {
+            var memory: [Substring: Int] = [:], cpu: [Int] = []
+            for line in text.split(separator: "\n") {
+                let words = line.split(separator: " ")
+                if words.first == "cpu" { cpu = words.dropFirst().prefix(8).compactMap { Int($0) } }
+                if words.count > 1, words[0].hasSuffix(":") { memory[words[0].dropLast()] = Int(words[1]) }
+            }
+            guard cpu.count == 8, let all = memory["MemTotal"], let free = memory["MemAvailable"] else { return nil }
+            total = cpu.reduce(0, +)
+            busy = total - cpu[3] - cpu[4]  // idle, and waiting for the disk
+            memoryTotal = all << 10
+            memoryUsed = (all - free) << 10
+        }
+
+        /// The share of the CPUs used since `before`, 0 to 1.
+        public func cpu(since before: Load) -> Double {
+            total > before.total ? min(1, max(0, Double(busy - before.busy) / Double(total - before.total))) : 0
+        }
+    }
+
+    public static func load() async -> Load? {
+        (try? await run("head -1 /proc/stat; grep ^Mem /proc/meminfo", timeout: 5)).flatMap(Load.init)
     }
 
     /// A command's output as it's written; cancelling the stream ends the command.

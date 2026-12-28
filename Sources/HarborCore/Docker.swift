@@ -14,8 +14,23 @@ public enum Docker {
         return URLSession(configuration: c)
     }()
 
+    /// For streams, which each hold a connection while they're open: a project's logs, one per container, would leave
+    /// `session` none for anything else.
+    static let streams: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForResource = 24 * 3600
+        c.httpMaximumConnectionsPerHost = 1000
+        return URLSession(configuration: c)
+    }()
+
     /// http://127.0.0.1:<port>, relayed to dockerd's socket in the VM.
     static let base: URL? = {
+        // Each relayed connection takes two descriptors, and macOS gives a program 256.
+        var files = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &files) == 0 {
+            files.rlim_cur = max(files.rlim_cur, min(files.rlim_max, 65536))
+            setrlimit(RLIMIT_NOFILE, &files)
+        }
         guard let r = try? Relay.tcp("127.0.0.1", 0, to: Relay.docker) else { return nil }
         return URL(string: "http://127.0.0.1:\(r.port)")
     }()
@@ -54,7 +69,7 @@ public enum Docker {
             var req = URLRequest(url: url(path), timeoutInterval: 24 * 3600)
             req.httpMethod = method
             let delegate = StreamDelegate(cont)
-            let task = session.dataTask(with: req)
+            let task = streams.dataTask(with: req)
             task.delegate = delegate
             cont.onTermination = { _ in task.cancel() }
             task.resume()
@@ -101,11 +116,22 @@ public enum Docker {
         return frames
     }
 
+    /// Takes the whole lines out of `pending`, without their \n or a terminal's \r\n; an unfinished one waits for the
+    /// rest. Bytes, as a chunk can end in the middle of a character.
+    static func lines(_ pending: inout Data) -> [String] {
+        var parts = pending.split(separator: 10, omittingEmptySubsequences: false)
+        pending = Data(parts.removeLast())
+        return parts.map { String(decoding: $0.last == 13 ? $0.dropLast() : $0, as: UTF8.self) }
+    }
+
+    /// What `docker pull` asks for: without a tag, `latest`. The API would pull every tag there is.
+    static func tagged(_ ref: String) -> String {
+        ref.contains("@") || ref.split(separator: "/").last?.contains(":") == true ? ref : ref + ":latest"
+    }
+
     /// `2024-05-01T10:00:00.123456789Z text`, as Docker writes lines with timestamps=1.
     static func splitTimestamp(_ line: String) -> (Date?, String) {
-        guard let space = line.firstIndex(of: " "), line[..<space].hasSuffix("Z"),
-            let time = try? Date(String(line.prefix(19)) + "Z", strategy: .iso8601)
-        else { return (nil, line) }
+        guard let space = line.firstIndex(of: " "), let time = JSON.time(line[..<space]) else { return (nil, line) }
         return (time, String(line[line.index(after: space)...]))
     }
 }
@@ -156,7 +182,7 @@ public final class Engine: Sendable {
     public func logs(_ c: ContainerView) -> AsyncStream<[LogEntry]> {
         AsyncStream { cont in
             let task = Task {
-                var buffer = Data(), pending = ["stdout": "", "stderr": ""]
+                var buffer = Data(), pending = ["stdout": Data(), "stderr": Data()]
                 let tty = (try? await Docker.get("/containers/\(c.id)/json") as? [String: Any])?.dict("Config").bool("Tty") ?? false
                 do {
                     for try await chunk in Docker.stream("/containers/\(c.id)/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail=1000") {
@@ -166,13 +192,11 @@ public final class Engine: Sendable {
                         var batch: [LogEntry] = []
                         for f in frames {
                             let key = f.stderr ? "stderr" : "stdout"
-                            var text = pending[key]! + String(decoding: f.data, as: UTF8.self)
-                            while let nl = text.firstIndex(of: "\n") {
-                                let (time, line) = Docker.splitTimestamp(String(text[..<nl]))
-                                batch.append(LogEntry(time: time, stream: key, text: line))
-                                text = String(text[text.index(after: nl)...])
+                            pending[key]!.append(f.data)
+                            for line in Docker.lines(&pending[key]!) {
+                                let (time, text) = Docker.splitTimestamp(line)
+                                batch.append(LogEntry(time: time, stream: key, text: text))
                             }
-                            pending[key] = text
                         }
                         if !batch.isEmpty { cont.yield(batch) }
                     }
@@ -230,13 +254,17 @@ public final class Engine: Sendable {
     }
 
     public func pullImage(_ ref: String) async throws {
+        let ref = Docker.tagged(ref)
         let q = ref.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ref
-        var last = Data()
-        for try await chunk in Docker.stream("/images/create?fromImage=\(q)", method: "POST") { last = chunk }
+        var pending = Data()
         // Pull errors arrive as a JSON line in a 200 response.
-        for line in last.split(separator: 10) {
-            if let e = JSON.decode(Data(line))?.string("error") { throw Docker.Failure(description: e) }
+        for try await chunk in Docker.stream("/images/create?fromImage=\(q)", method: "POST") {
+            pending.append(chunk)
+            for line in Docker.lines(&pending) {
+                if let e = JSON.decode(Data(line.utf8))?.string("error") { throw Docker.Failure(description: e) }
+            }
         }
+        if let e = JSON.decode(pending)?.string("error") { throw Docker.Failure(description: e) }
     }
 
     public func volumeRows() async throws -> [VolumeRow] {

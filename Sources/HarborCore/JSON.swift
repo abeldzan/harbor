@@ -16,6 +16,12 @@ public enum JSON {
         return f
     }()
 
+    /// An RFC 3339 UTC time with its fraction of a second, up to the nanoseconds Docker and Kubernetes write (the system's parser drops it).
+    static func time(_ s: some StringProtocol) -> Date? {
+        guard s.hasSuffix("Z"), let whole = try? Date(String(s.prefix(19)) + "Z", strategy: .iso8601) else { return nil }
+        return whole + (Double("0" + s.dropFirst(19).dropLast()) ?? 0)
+    }
+
     public static func date(_ d: Date?) -> String {
         guard let d else { return "0001-01-01T00:00:00Z" }
         return isoFormatter.string(from: d)

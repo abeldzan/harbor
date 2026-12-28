@@ -3,7 +3,7 @@ import Foundation
 /// Linux machines: a long-running container of a distribution's image, with a user named after the Mac's (same
 /// UID, sudo without a password), the Mac's /Users and /Volumes at the same paths, and its own IP and
 /// `name.harbor.local` name like any container. The first start sets the user up (the machine's logs show it).
-/// shortcut: no systemd (the images don't carry it); services run by hand or from a shell profile.
+/// systemd runs them, so services start with them; not Alpine's, which has none, nor a sandbox's (see `run`).
 public enum Machines {
     public static let label = "dev.harbor.machine"
 
@@ -40,13 +40,16 @@ public enum Machines {
         public var files = true
         /// Its network, after its first start (which installs packages). Off, it has none at all, and no address.
         public var network = true
+        /// systemd runs it. `run` decides for a new machine; one without the label is from before, and sleeps instead.
+        var systemd = false
         public init(temporary: Bool = false, files: Bool = true, network: Bool = true) {
             (self.temporary, self.files, self.network) = (temporary, files, network)
         }
         public init(labels: [String: String]) {
             self.init(temporary: labels[Self.temporaryLabel] == "1", files: labels[Self.filesLabel] != "off", network: labels[Self.networkLabel] != "off")
+            systemd = labels[Self.systemdLabel] == "1"
         }
-        static let temporaryLabel = "\(label).temporary", filesLabel = "\(label).files", networkLabel = "\(label).network"
+        static let temporaryLabel = "\(label).temporary", filesLabel = "\(label).files", networkLabel = "\(label).network", systemdLabel = "\(label).systemd"
     }
 
     /// Creates and starts a machine. The setup (user, sudo, bash) runs in it at its first start; `ready`, after it,
@@ -57,10 +60,18 @@ public enum Machines {
                              timeout: 600)
     }
 
+    /// What systemd needs to be a container's first process, short of --privileged: to write to its own cgroups (in a
+    /// namespace of its own, so not the VM's), /run and /run/lock in memory (it may not mount them itself), and its own
+    /// signal to shut down, as it ignores Docker's. The terminal is its console: `hb logs` shows it start, or why it didn't.
+    static let systemdArgs = ["-t", "--cgroupns", "private", "--security-opt", "writable-cgroups=true", "--tmpfs", "/run", "--tmpfs", "/run/lock",
+                              "--stop-signal", "RTMIN+3", "-e", "HARBOR_SYSTEMD=1", "--label", "\(Options.systemdLabel)=1"]
+
     /// `docker run` for a machine. From a snapshot, which is set up already, an offline one starts without a network.
+    /// systemd runs new ones, except a sandbox for code that isn't trusted (no files): it would get to write to its cgroups.
     static func run(_ name: String, distro: String, platform: String, options: Options, image: String, setUp: Bool = false) -> [String] {
-        var args = ["run", "-d", "--name", name, "--hostname", name, "--platform", platform, "--init",
-                    "--label", "\(label)=\(distro)", "-e", "HARBOR_USER=\(NSUserName())", "-e", "HARBOR_UID=\(getuid())"]
+        let systemd = setUp ? options.systemd : distro != "alpine" && options.files
+        var args = ["run", "-d", "--name", name, "--hostname", name, "--platform", platform] + (systemd ? systemdArgs : ["--init"])
+        args += ["--label", "\(label)=\(distro)", "-e", "HARBOR_USER=\(NSUserName())", "-e", "HARBOR_UID=\(getuid())"]
         args += options.temporary ? ["--rm", "--label", "\(Options.temporaryLabel)=1"] : ["--restart", "unless-stopped"]
         args += options.files ? ["-v", "/Users:/Users", "-v", "/Volumes:/Volumes"] : ["--label", "\(Options.filesLabel)=off"]
         if !options.network { args += ["--label", "\(Options.networkLabel)=off"] + (setUp ? ["--network", "none"] : []) }
@@ -140,7 +151,11 @@ public enum Machines {
 
     /// Deletes a machine's snapshots (one, with a tag). The one it runs from goes once it's deleted or rolled back.
     public static func deleteSnapshots(_ name: String, tag: String? = nil) async throws {
-        let tags = if let tag { [tag] } else { try await snapshots(name).map(\.tag) }
+        var tags = try await snapshots(name).map(\.tag)
+        if let tag {
+            guard tags.contains(tag) else { throw VM.Failure("\(name) has no snapshot \(tag).") }  // rmi -f doesn't say
+            tags = [tag]
+        }
         if !tags.isEmpty { _ = try await docker(["rmi", "-f"] + tags.map { snapshotImage(name, $0) }) }
     }
 
@@ -154,17 +169,25 @@ public enum Machines {
         }
     }
 
-    /// The machine's first-start setup, then a process that keeps it running. Each package manager's way of
-    /// installing sudo and bash, and of adding a user; done once (marked in /etc/harbor-machine).
+    /// The machine's first-start setup, then systemd ($HARBOR_SYSTEMD) or a process that keeps it running. Each package
+    /// manager's way of installing sudo and bash, and of adding a user; done once (marked in /etc/harbor-machine).
+    /// Without systemd installed there's no machine to start, so that is tried until it works.
     static let setup = #"""
     if [ ! -e /etc/harbor-machine ]; then
         echo "Setting up $HARBOR_USER…"
-        if command -v apt-get >/dev/null; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo bash ca-certificates >/dev/null
-        elif command -v dnf >/dev/null; then dnf install -y -q sudo bash shadow-utils
-        elif command -v apk >/dev/null; then apk add -q sudo bash shadow
-        elif command -v pacman >/dev/null; then pacman -Sy --noconfirm --needed sudo bash >/dev/null
-        elif command -v zypper >/dev/null; then zypper -q -n install sudo bash shadow
-        fi
+        # Again from where a stop in the middle left it: dpkg half done, pacman locked.
+        until
+            if command -v apt-get >/dev/null; then dpkg --configure -a >/dev/null; apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo bash ca-certificates ${HARBOR_SYSTEMD:+--no-install-recommends systemd systemd-sysv dbus} >/dev/null
+            elif command -v dnf >/dev/null; then dnf install -y -q sudo bash shadow-utils ${HARBOR_SYSTEMD:+systemd}
+            elif command -v apk >/dev/null; then apk add -q sudo bash shadow
+            # Arch's image has systemd. pacman's own seccomp filter doesn't work through FEX, and nothing installs with it.
+            elif command -v pacman >/dev/null; then sed -i 's/^#DisableSandboxSyscalls/DisableSandboxSyscalls/' /etc/pacman.conf; rm -f /var/lib/pacman/db.lck; pacman -Sy --noconfirm --needed sudo bash >/dev/null
+            elif command -v zypper >/dev/null; then zypper -q -n install sudo bash shadow ${HARBOR_SYSTEMD:+systemd dbus-1}
+            fi || [ -z "$HARBOR_SYSTEMD" ]
+        do
+            echo "Setup failed: couldn't install systemd and the machine's other packages (see above). Trying again in 10 seconds."
+            sleep 10
+        done
         # The Mac's UID, so files in /Users it makes are the user's on the Mac too.
         id -u "$HARBOR_UID" >/dev/null 2>&1 && userdel -r "$(id -un "$HARBOR_UID")" 2>/dev/null
         shell=/bin/sh; [ -x /bin/bash ] && shell=/bin/bash
@@ -172,16 +195,26 @@ public enum Machines {
         useradd -m -u "$HARBOR_UID" -g "$HARBOR_UID" -s "$shell" "$HARBOR_USER" 2>/dev/null ||
             adduser -D -u "$HARBOR_UID" -s "$shell" "$HARBOR_USER"
         mkdir -p /etc/sudoers.d && echo "$HARBOR_USER ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/harbor && chmod 440 /etc/sudoers.d/harbor
+        if [ -n "$HARBOR_SYSTEMD" ]; then
+            # Arch's image has no machine ID, and a container can't keep the one systemd would make: D-Bus doesn't start without.
+            systemd-machine-id-setup >/dev/null 2>&1
+            # Docker does the names, a container can't mount /tmp, and nobody logs in at the console.
+            for unit in systemd-resolved.service tmp.mount console-getty.service; do ln -sf /dev/null "/etc/systemd/system/$unit"; done
+            # A container can't make user namespaces, and systemd doesn't start a service that asks for one, as Redis does.
+            mkdir -p /etc/systemd/system/service.d && printf '[Service]\nPrivateUsers=no\n' > /etc/systemd/system/service.d/harbor.conf
+        fi
         touch /etc/harbor-machine
         echo "Ready: $HARBOR_USER, home /home/$HARBOR_USER, the Mac's files at /Users."
     fi
+    # A dumb terminal: its console is a log.
+    [ -n "$HARBOR_SYSTEMD" ] && exec env TERM=dumb /usr/lib/systemd/systemd
     exec sleep infinity
     """#
 
     /// The command for a shell in the machine as the user, in their home folder (a login shell, once it's set up).
-    public static func shell(_ name: String) -> [String] {
+    public static func shell(_ name: String, terminal: Bool = true) -> [String] {
         let user = NSUserName()
         let login = #"cd ~ 2>/dev/null; if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh -l; fi"#
-        return ["exec", "-it", "-e", "TERM=xterm-256color", "-u", user, name, "sh", "-c", login]
+        return ["exec", terminal ? "-it" : "-i", "-e", "TERM=xterm-256color", "-u", user, name, "sh", "-c", login]
     }
 }

@@ -39,6 +39,8 @@ services:
       dev.harbor.domains: "shop.harbor.local, admin.harbor.local@9000"
 ```
 
+A name is letters, digits, dots, dashes and underscores. Harbor passes over any other.
+
 ## HTTPS
 
 Names that serve web pages also answer on `https://`, those of Kubernetes services included. The certificate comes from an authority Harbor makes on your Mac, so browsers warn until you trust it.

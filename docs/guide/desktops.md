@@ -1,8 +1,8 @@
 ---
 title: Desktops
-description: Install Ubuntu, Fedora, CachyOS or Omarchy with a full desktop, in a window on your Mac.
+description: Install Ubuntu, Fedora, CachyOS, Omarchy or Windows 11 with a full desktop, in a window on your Mac.
 ---
-A desktop is a Linux machine with a screen. Each one is a full VM with its own disk, its own systemd, sound and a network, and your Mac's GPU draws it.
+A desktop is a Linux or Windows machine with a screen. Each one is a full VM with its own disk, sound and a network, and your Mac's GPU draws it.
 
 {% include clip.html name="desktop" height=1040 label="Fedora's GNOME desktop in a Mac window: a text editor and a calculator are opened, dragged around and shown in the overview" %}
 
@@ -20,6 +20,7 @@ A desktop is a Linux machine with a screen. Each one is a full VM with its own d
 | Fedora 45 | GNOME | ARM or x86 | 0.6 GB |
 | CachyOS | KDE Plasma | x86 | 0.6 GB |
 | Omarchy 4.6 | Hyprland | ARM or x86 | 6 to 6.4 GB |
+| Windows 11 Pro | Windows | ARM | 4.5 GB |
 
 The download is kept, so a second one of the same system skips it. Installing also fetches packages, so keep your Mac online until it is done.
 
@@ -28,6 +29,18 @@ From the terminal:
 ```sh
 hb new work fedora --desktop
 ```
+
+## Windows
+
+```sh
+hb new win windows --desktop
+```
+
+Harbor downloads Windows 11 Pro from Microsoft and installs it. You bring your own licence. Its disk is at least 64 GB, which it takes on your Mac only as Windows fills it.
+
+Your Mac's GPU draws Windows through a driver that Microsoft hasn't signed yet, so Windows runs in **test mode**: it says so in a corner of the screen, and accepts other drivers Microsoft hasn't signed. To keep Windows' protection against those, make it without the GPU: add `--no-gpu`, or turn the GPU off in the New Machine sheet.
+
+`hb` can't run commands in Windows. It can [use its screen]({{ '/guide/hb/#a-desktops-screen' | relative_url }}).
 
 ## ARM or x86
 

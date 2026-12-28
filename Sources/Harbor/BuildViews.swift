@@ -55,7 +55,7 @@ struct BuildsList: View {
         }
         .listSearch($search, prompt: "Search Builds")
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
-        .onDeleteCommand { all.filter { model.selections[.builds]?.contains($0.id) == true && !$0.isRunning }.forEach(delete) }
+        .onDeleteCommand { confirmDelete(all.filter { model.selections[.builds]?.contains($0.id) == true && !$0.isRunning }) }
         .overlay {
             if model.builds?.isEmpty == true {
                 ContentUnavailableView {
@@ -70,14 +70,14 @@ struct BuildsList: View {
             }
         }
         .navigationTitle("Builds")
-        .navigationSubtitle(model.builds.map { $0.count == 1 ? "1 build" : "\($0.count) builds" } ?? "")
+        .navigationSubtitle(model.builds.map { count($0.count, "build") } ?? "")
     }
 
     func row(_ b: BuildRow) -> some View {
         ItemRow(title: b.service, subtitle: subtitle(b), busy: b.isRunning || model.busy.contains(b.id)) {
             SymbolTile(symbol: b.statusSymbol, color: b.statusColor)
         } actions: {
-            RowAction("trash", "Delete this build's record") { delete(b) }
+            RowAction("trash", "Delete this build's record") { confirmDelete([b]) }
         }
         .help(b.name)
         .tag(b.id)
@@ -90,7 +90,7 @@ struct BuildsList: View {
                 if !many.isEmpty { Divider() }
             }
             if !many.isEmpty {
-                Button(many.count == 1 ? "Delete" : "Delete \(many.count) Builds", role: .destructive) { many.forEach(delete) }
+                Button(many.count == 1 ? "Delete…" : "Delete \(many.count) Builds…", role: .destructive) { confirmDelete(many) }
             }
         }
     }
@@ -102,6 +102,10 @@ struct BuildsList: View {
         parts.append(elapsed(b.duration))
         parts.append(b.created.formatted(.relative(presentation: .named)))
         return parts.joined(separator: " · ")
+    }
+
+    func confirmDelete(_ builds: [BuildRow]) {
+        model.confirmDelete(builds, "build", name: \.service, detail: "Only the record of it goes. What was built stays.", delete)
     }
 
     func delete(_ b: BuildRow) {
@@ -230,7 +234,7 @@ struct StepRow: View {
                 .accessibilityHidden(true)
         }
         .contentShape(Rectangle())
-        .onTapGesture { if !step.output.isEmpty { withAnimation(.smooth(duration: 0.2)) { open.toggle() } } }
+        .onTapGesture { if !step.output.isEmpty { withAnimation(Motion.move) { open.toggle() } } }
         .accessibilityAction(named: open ? "Hide Output" : "Show Output") { open.toggle() }
     }
 
@@ -270,7 +274,7 @@ struct StepOutput: View {
             Divider()
             LogTextView(
                 lines: step.output.enumerated().map { LogLine(id: $0.offset, time: nil, stderr: false, text: $0.element) },
-                showTimes: false, follow: false, generation: 0)
+                showTimes: false, follow: .constant(true), generation: 0)
         }
         .frame(minWidth: 720, idealWidth: 900, minHeight: 420, idealHeight: 600)
     }
