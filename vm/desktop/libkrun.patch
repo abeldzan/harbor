@@ -3258,19 +3258,22 @@ index 20a47a1..09bc278 100644
      pub(super) fn report(&self, ranges: &[(u64, u32)]) {
          for (i, &(addr, len)) in ranges.iter().enumerate() {
 diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
-index cd4f4b2..35df6d0 100644
+index cd4f4b2..9fcc737 100644
 --- a/src/devices/src/virtio/block/device.rs
 +++ b/src/devices/src/virtio/block/device.rs
-@@ -14,6 +14,8 @@ use std::num::NonZeroUsize;
+@@ -14,6 +14,11 @@ use std::num::NonZeroUsize;
  use std::os::linux::fs::MetadataExt;
  #[cfg(target_os = "macos")]
  use std::os::macos::fs::MetadataExt;
 +#[cfg(target_os = "macos")]
-+use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
++use std::os::{
++    fd::{AsRawFd, BorrowedFd},
++    unix::fs::FileTypeExt,
++};
  use std::path::{Path, PathBuf};
  use std::result;
  use std::sync::{Arc, RwLock};
-@@ -26,7 +28,9 @@ use imago::{
+@@ -26,7 +31,9 @@ use imago::{
  use log::{error, warn};
  use utils::eventfd::{EFD_NONBLOCK, EventFd};
  use virtio_bindings::{
@@ -3281,7 +3284,7 @@ index cd4f4b2..35df6d0 100644
  };
  use vm_memory::{ByteValued, GuestMemoryMmap};
  
-@@ -85,6 +89,8 @@ pub(crate) struct DiskProperties {
+@@ -85,6 +92,8 @@ pub(crate) struct DiskProperties {
      pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
      nsectors: u64,
      image_id: Vec<u8>,
@@ -3290,7 +3293,7 @@ index cd4f4b2..35df6d0 100644
  }
  
  impl DiskProperties {
-@@ -109,9 +115,26 @@ impl DiskProperties {
+@@ -109,9 +118,26 @@ impl DiskProperties {
              nsectors: disk_size >> SECTOR_SHIFT,
              image_id: disk_image_id,
              file: disk_image,
@@ -3317,7 +3320,7 @@ index cd4f4b2..35df6d0 100644
      pub fn nsectors(&self) -> u64 {
          self.nsectors
      }
-@@ -191,7 +214,7 @@ impl Drop for DiskProperties {
+@@ -191,7 +217,7 @@ impl Drop for DiskProperties {
                      error!("Failed to flush block data on drop.");
                  }
                  // Sync data out to physical media on host.
@@ -3326,7 +3329,7 @@ index cd4f4b2..35df6d0 100644
                      error!("Failed to sync block data on drop.")
                  }
              }
-@@ -249,6 +272,7 @@ pub struct Block {
+@@ -249,6 +275,7 @@ pub struct Block {
      cache_type: CacheType,
      disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
      disk_image_id: Vec<u8>,
@@ -3334,8 +3337,34 @@ index cd4f4b2..35df6d0 100644
      worker_thread: Option<JoinHandle<()>>,
      worker_stopfd: EventFd,
      parallel_reads: bool,
-@@ -290,6 +314,13 @@ impl Block {
-             .open(&disk_image_path)?;
+@@ -284,12 +311,35 @@ impl Block {
+         parallel_reads: bool,
+         read_pool_size: Option<NonZeroUsize>,
+     ) -> io::Result<Block> {
+-        let disk_image = OpenOptions::new()
+-            .read(true)
+-            .write(!is_disk_read_only)
+-            .open(&disk_image_path)?;
++        // One that's open already, /dev/fd/N, is taken as it is: macOS only opens it again for those
++        // who may open what it is, and the Mac's drives are root's.
++        #[cfg(target_os = "macos")]
++        let given = disk_image_path
++            .to_str()
++            .and_then(|path| path.strip_prefix("/dev/fd/")?.parse().ok())
++            // Safe: it's this process's caller that says it's open, and it's only borrowed to copy it.
++            .map(|fd| unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned())
++            .transpose()?
++            .map(File::from);
++        #[cfg(not(target_os = "macos"))]
++        let given: Option<File> = None;
++
++        let open = || {
++            OpenOptions::new()
++                .read(true)
++                .write(!is_disk_read_only)
++                .open(&disk_image_path)
++        };
++        let disk_image = given.as_ref().map_or_else(open, File::try_clone)?;
  
          let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
 +        #[cfg(target_os = "macos")]
@@ -3348,7 +3377,19 @@ index cd4f4b2..35df6d0 100644
  
          let file_opts = StorageOpenOptions::new()
              .write(!is_disk_read_only)
-@@ -334,12 +365,19 @@ impl Block {
+@@ -298,7 +348,10 @@ impl Block {
+ 
+         #[cfg(target_os = "macos")]
+         let file_opts = file_opts.relaxed_sync(sync_mode == SyncMode::Relaxed);
+-        let file = ImagoFile::open(file_opts)?;
++        let file = match given {
++            Some(given) => ImagoFile::from_open_file(given, file_opts)?,
++            None => ImagoFile::open(file_opts)?,
++        };
+         let discard_alignment = file.discard_align();
+ 
+         let disk_image = match disk_image_format {
+@@ -334,12 +387,19 @@ impl Block {
              | (1u64 << VIRTIO_BLK_F_SEG_MAX)
              | (1u64 << VIRTIO_BLK_F_DISCARD)
              | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
@@ -3369,7 +3410,7 @@ index cd4f4b2..35df6d0 100644
          if is_disk_read_only {
              avail_features |= 1u64 << VIRTIO_BLK_F_RO;
          };
-@@ -366,6 +404,7 @@ impl Block {
+@@ -366,6 +426,7 @@ impl Block {
              cache_type,
              disk_image,
              disk_image_id,
@@ -3377,7 +3418,7 @@ index cd4f4b2..35df6d0 100644
              avail_features,
              acked_features: 0u64,
              device_state: DeviceState::Inactive,
-@@ -458,7 +497,7 @@ impl VirtioDevice for Block {
+@@ -458,7 +519,7 @@ impl VirtioDevice for Block {
              ActivateError::BadActivate
          })?;
  
@@ -3386,7 +3427,7 @@ index cd4f4b2..35df6d0 100644
              Some(d) => d,
              None => DiskProperties::new(
                  Arc::clone(&self.disk_image),
-@@ -467,6 +506,7 @@ impl VirtioDevice for Block {
+@@ -467,6 +528,7 @@ impl VirtioDevice for Block {
              )
              .map_err(|_| ActivateError::BadActivate)?,
          };
@@ -3394,6 +3435,31 @@ index cd4f4b2..35df6d0 100644
  
          let worker = BlockWorker::new(
              blk_q,
+@@ -538,4 +600,24 @@ mod tests {
+ 
+         assert_eq!(image_id.len(), VIRTIO_BLK_ID_BYTES as usize);
+     }
++
++    // As the Mac's drives are: opened with an administrator's agreement, by a process that may not open them itself.
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn an_open_disk_is_taken_as_it_is() {
++        use std::os::unix::fs::PermissionsExt;
++        for read_only in [false, true] {
++            let path = tempfile::NamedTempFile::new().expect("create disk").into_temp_path();
++            File::options().write(true).open(&path).unwrap().set_len(4 * SECTOR_SIZE).unwrap();
++            let open = File::options().read(true).write(!read_only).open(&path).unwrap();
++            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
++            let make = |at: PathBuf| {
++                Block::new("disk".into(), None, CacheType::Writeback, at, DiskFormat::Raw, read_only, false, SyncMode::Full, false, None)
++            };
++            assert!(make(path.to_path_buf()).is_err());
++            let block = make(format!("/dev/fd/{}", open.as_raw_fd()).into()).expect("take the open disk");
++            assert_eq!({ block.config.capacity }, 4);
++            assert_eq!(block.is_read_only(), read_only);
++        }
++    }
+ }
 diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
 index f3ea0b8..e62aa95 100644
 --- a/src/devices/src/virtio/block/worker.rs
@@ -3444,7 +3510,7 @@ index 75720dd..4e93865 100644
          let Some(cfg) = self.passthrough_cfg.as_mut() else {
              return false;
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index d14f2a0..61339c6 100644
+index 4c2276f..9e55e5e 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
 @@ -5,10 +5,12 @@
@@ -3462,7 +3528,7 @@ index d14f2a0..61339c6 100644
  use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
  use std::os::unix::net::UnixListener;
  use std::path::{Path, PathBuf};
-@@ -766,6 +768,13 @@ pub struct Config {
+@@ -767,6 +769,13 @@ pub struct Config {
  
      /// The owner that `PermissionSemantics::LinuxSimplifiedFixedOwner` reports for every file.
      pub fixed_owner: Option<(u32, u32)>,
@@ -3476,7 +3542,7 @@ index d14f2a0..61339c6 100644
  }
  
  impl Config {
-@@ -794,6 +803,7 @@ impl Default for Config {
+@@ -795,6 +804,7 @@ impl Default for Config {
              export_table: None,
              semantics: PermissionSemantics::LinuxComplete,
              fixed_owner: None,
@@ -3484,7 +3550,7 @@ index d14f2a0..61339c6 100644
          }
      }
  }
-@@ -886,6 +896,15 @@ impl PassthroughFs {
+@@ -887,6 +897,15 @@ impl PassthroughFs {
          Ok(InodeHandle::Path(cstr))
      }
  
@@ -3500,7 +3566,7 @@ index d14f2a0..61339c6 100644
      fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
          debug!(
              "name_to_path: parent={} name={}",
-@@ -1189,6 +1208,7 @@ impl PassthroughFs {
+@@ -1195,6 +1214,7 @@ impl PassthroughFs {
          name: &CStr,
          flags: libc::c_int,
      ) -> io::Result<()> {
@@ -3508,7 +3574,7 @@ index d14f2a0..61339c6 100644
          self.name_to_path(parent, name)?; // refuses a name that leads out of the share
          let ihandle = self.inode_to_handle(parent, true)?;
  
-@@ -1645,7 +1665,12 @@ impl FileSystem for PassthroughFs {
+@@ -1651,7 +1671,12 @@ impl FileSystem for PassthroughFs {
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -3522,7 +3588,7 @@ index d14f2a0..61339c6 100644
          let st = lstat(&ctx, self.cfg.ownership(), &c_path, false)?;
  
          debug!(
-@@ -1750,6 +1775,7 @@ impl FileSystem for PassthroughFs {
+@@ -1756,6 +1781,7 @@ impl FileSystem for PassthroughFs {
          umask: u32,
          extensions: Extensions,
      ) -> io::Result<Entry> {
@@ -3530,7 +3596,7 @@ index d14f2a0..61339c6 100644
          let c_path = self.name_to_path(parent, name)?;
  
          let (host_mode, complete) = match self.cfg.semantics {
-@@ -1906,6 +1932,7 @@ impl FileSystem for PassthroughFs {
+@@ -1912,6 +1938,7 @@ impl FileSystem for PassthroughFs {
          umask: u32,
          extensions: Extensions,
      ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
@@ -3538,7 +3604,7 @@ index d14f2a0..61339c6 100644
          let c_path = self.name_to_path(parent, name)?;
  
          let flags = self.parse_open_flags(flags as i32);
-@@ -2282,6 +2309,8 @@ impl FileSystem for PassthroughFs {
+@@ -2288,6 +2315,8 @@ impl FileSystem for PassthroughFs {
              return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
          }
  
@@ -3547,7 +3613,7 @@ index d14f2a0..61339c6 100644
          let old_cpath = self.name_to_path(olddir, oldname)?;
          let new_cpath = self.name_to_path(newdir, newname)?;
  
-@@ -2394,6 +2423,7 @@ impl FileSystem for PassthroughFs {
+@@ -2400,6 +2429,7 @@ impl FileSystem for PassthroughFs {
          umask: u32,
          extensions: Extensions,
      ) -> io::Result<Entry> {
@@ -3555,7 +3621,7 @@ index d14f2a0..61339c6 100644
          match self.cfg.semantics {
              PermissionSemantics::LinuxComplete => {
                  self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
-@@ -2412,6 +2442,7 @@ impl FileSystem for PassthroughFs {
+@@ -2418,6 +2448,7 @@ impl FileSystem for PassthroughFs {
          newparent: Inode,
          newname: &CStr,
      ) -> io::Result<Entry> {
@@ -3563,7 +3629,7 @@ index d14f2a0..61339c6 100644
          let orig_c_path = match self.inode_to_handle(inode, false)? {
              InodeHandle::Path(c_path) => c_path,
              InodeHandle::Fd(_) => return Err(ebadf()),
-@@ -2444,6 +2475,7 @@ impl FileSystem for PassthroughFs {
+@@ -2450,6 +2481,7 @@ impl FileSystem for PassthroughFs {
          name: &CStr,
          extensions: Extensions,
      ) -> io::Result<Entry> {
@@ -3571,7 +3637,7 @@ index d14f2a0..61339c6 100644
          let c_path = self.name_to_path(parent, name)?;
  
          // Safe because this doesn't modify any memory and we check the return value.
-@@ -3152,7 +3184,6 @@ mod tests {
+@@ -3158,7 +3190,6 @@ mod tests {
      use super::*;
      use crate::virtio::fs::read_only::PassthroughFsRo;
      use std::fs;
@@ -3579,7 +3645,7 @@ index d14f2a0..61339c6 100644
      use std::path::PathBuf;
  
      const CTX: Context = Context {
-@@ -3276,6 +3307,57 @@ mod tests {
+@@ -3300,6 +3331,57 @@ mod tests {
          fs::remove_dir_all(&outside).unwrap();
      }
  
@@ -4021,7 +4087,7 @@ index 0000000..86f61e0
 +}
 diff --git a/src/devices/src/virtio/gpu/host_video.rs b/src/devices/src/virtio/gpu/host_video.rs
 new file mode 100644
-index 0000000..4c41fd8
+index 0000000..23aa42c
 --- /dev/null
 +++ b/src/devices/src/virtio/gpu/host_video.rs
 @@ -0,0 +1,76 @@
