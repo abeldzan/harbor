@@ -2,7 +2,7 @@ import Foundation
 
 /// Runs everything harbord does: boots the Linux VM, serves the Docker socket, DNS, and localhost port forwards.
 public enum Daemon {
-    public static func run() async throws {
+    public static func run(starting: @escaping Desktops.Starting = { _, _, _ in }) async throws {
         try Harbor.ensureDirectories()
         let dns = DNSServer()
         do {
@@ -15,7 +15,7 @@ public enum Daemon {
         dns.update(records: [:], networks: network)
 
         // Not after the VM below, which they don't need: a server in one is up even if Docker isn't.
-        Task.detached { await Desktops.startAutomatic() }
+        Task.detached { await Desktops.startAutomatic(starting) }
         try await VM.start()
         let socket = try Relay.unix(Harbor.socketPath, to: Relay.docker)
         let ports = PortForwards()

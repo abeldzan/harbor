@@ -54,7 +54,9 @@ It starts from the ISO, and you install the system on its screen, on the disk Ha
 
 - The ISO has to be for ARM: its name mostly says `arm64` or `aarch64`. Harbor refuses one for Intel processors.
 - Harbor didn't set this system up, so `hb` can't run commands in it.
-- To see [folders you share](#use-it) in it, run `sudo mount -t virtiofs Mac /mnt` there.
+- To see [folders you share](#use-it) in it, run `sudo mount -t virtiofs Mac /mnt` there. That lasts until it restarts; the line `Mac /mnt virtiofs nofail 0 0` in its `/etc/fstab` keeps it.
+- Your Mac is `10.88.N.1` in it, its gateway, where only servers that listen on every address answer. `host.harbor.local` doesn't work there, containers' names may not either, and it doesn't trust Harbor's certificate by itself.
+- After your Mac has slept, its clock is behind until its own time service sets it. chrony does that for a large difference only with `makestep 1 -1` in its settings.
 - To have its programs use your Mac's [media engine](#video), copy the command in **Settings** and run it there. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
 
 ## Run a server
@@ -63,13 +65,21 @@ These are in the **Settings** of every desktop, and make one that serves your ho
 
 **Start when Harbor opens** starts it by itself. Turn on **Open at login** in Harbor's own settings too. To have it back after a power cut without you there, the Mac has to start and log in by itself: in System Settings, turn on **Start up automatically after a power failure** (Energy) and choose a user under **Automatically log in as** (Users & Groups), which needs FileVault to be off.
 
+Shut the desktop down before you restart your Mac or shut it down. macOS cuts its power otherwise, and what it hadn't written yet is lost.
+
 **Network** puts it on your home network, by Ethernet or Wi-Fi. Your router then gives it an address of its own, and phones, TVs and other computers reach it there. **Settings** shows the address once it's known. While it's on your network:
 
 - Everyone on it reaches every port it opens, so set good passwords.
+- By Wi-Fi, it joins whichever network your Mac is on. For a MacBook that travels, use Ethernet, or start it by hand.
+- Your Mac doesn't go to sleep by itself while it runs. Closing the lid or choosing Sleep still stops it.
 - `NAME.harbor.local` works on your Mac only.
 - It can't use containers' names or `host.harbor.local`.
 
-**Drives** gives it whole external drives, such as a NAS's hard drives. It can format them, and while it runs your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Harbor knows a drive by its serial number and never takes another in its place; drives without one, or with sectors of 4096 bytes, can't be used.
+**Drives** gives it whole external drives, such as a NAS's hard drives. It can format them, and while it runs your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Drives without a serial number, or with sectors of 4096 bytes, can't be used.
+
+Harbor knows a drive by its name, size and serial number. Many USB docks and enclosures only tell a serial number of their own, so don't put another drive of the same size in one: Harbor would take it for the first. In the desktop, use a drive by its name in `/dev/disk/by-id`, which starts with its serial number and stays the same when you add or take away others.
+
+It takes changes to these when you start it in Harbor, not when it restarts by itself.
 
 ## Move one to another Mac
 
@@ -82,6 +92,8 @@ hb import nas.harbor
 
 Whoever has the file can read what's on the disk. The imported one starts out with none of the first Mac's shared folders, drives and network, and its network card has a new address, so set these again.
 
+Only import files from people you trust. An imported Ubuntu, Fedora, CachyOS or Omarchy reaches [your Mac's servers](#use-it) as one you made does, and its accounts still have the passwords they had.
+
 ## ARM or x86
 
 Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** switch, only for a program that has no ARM version: everything in an x86 desktop is translated, which is slower, and debuggers and AppArmor don't work there. CachyOS exists only for Intel.
@@ -92,7 +104,7 @@ Choose ARM. It runs at your Mac's own speed. Choose x86, the **Intel (x86-64)** 
 - The Linux screen follows the size of the window.
 - Copy on one side and paste on the other.
 - It sees none of your Mac's files until you share a folder: **Settings**, then **Share a Folder…**, or `hb share work ~/Code` in the terminal. It has the folder at once, also while it runs: in the drive **Mac** in Files, which is `/media/<user>/Mac` in Linux and `Z:` in Windows.
-- In Linux, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
+- In Linux that Harbor installed, `host.docker.internal` and `host.harbor.local` are your Mac: [its servers]({{ '/guide/names/#from-inside-a-container' | relative_url }}) answer there, even those only on `127.0.0.1`.
 - The command button sends every shortcut to Linux, even the ones macOS would take.
 - **Control** decides whether your mouse and keyboard reach it. Turn it off to watch: moving or scrolling over the screen then does nothing there. An AI agent acting on it turns it off, so you don't get in its way; turn it on to take over.
 - Closing the window doesn't stop it. **Shut Down** does.

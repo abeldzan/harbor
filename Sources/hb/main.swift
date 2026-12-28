@@ -262,6 +262,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         guard let path = args.first else { fail("hb export \(d.name) FILE") }
         let file = URL(fileURLWithPath: path)
         if FileManager.default.fileExists(atPath: file.path) { fail("\(path) is already there.") }
+        print("Writing \(path)…")
         do { try await Desktops.export(d, to: file) } catch { fail("\(error)") }
         print("\(d.name): exported to \(path)")
     case "rename":
@@ -554,6 +555,7 @@ case "share", "unshare":
             if command == "unshare" { print("\(path): no longer shared with \(d.name)") }
             else if let tag = Desktops.shareTags(d).first(where: { $0.path == path })?.tag { print("\(path): \(Desktops.sharePlace(d, tag)) in \(d.name)") }
         }
+        if command == "share", d.isISO { print("They're there once this has run in \(d.name), again after each restart: \(Desktops.mountShares)") }
     } catch { fail("\(error)") }
 
 case "shares":
@@ -570,6 +572,7 @@ case "export":  // a desktop's went to desktop()
 
 case "import":
     guard let path = args.first else { fail("hb import FILE [NAME]") }
+    print("Unpacking \(path)…")
     do {
         let d = try await Desktops.importCopy(URL(fileURLWithPath: path), name: args.dropFirst().first)
         print("\(d.name): imported; hb start \(d.name) starts it")

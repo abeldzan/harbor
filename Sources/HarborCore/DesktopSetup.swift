@@ -64,6 +64,10 @@ enum DesktopSetup {
     /// Harbor's certificate authority (vm/desktop/trust.sh).
     static func macNames(_ d: Desktop) -> String {
         let mac = "10.88.\(d.net).1", relay = MacPorts.port + 1
+        // On the Mac's network that server isn't there, and names that don't exist would wait for it.
+        let dns = d.bridge != nil ? "" : #"ExecStartPre=-/bin/sh -c "cd /run/systemd && mkdir -p resolved.conf.d && printf '[Resolve]\nDNS=\#(mac)\nDomains=~\#(Harbor.domain)\n' > resolved.conf.d/harbor.conf && systemctl --no-block try-restart systemd-resolved""#
+        // Root runs what's in the folder, so nobody may write there. Only this mount is read-only: with `-o ro` Linux would
+        // have the installer's of the same folder (`reporting`) be that too.
         let line = "\(mac) host.docker.internal host.\(Harbor.domain) # harbor"
         let unit = """
             [Unit]
@@ -71,9 +75,9 @@ enum DesktopSetup {
             Before=display-manager.service
             [Service]
             ExecStartPre=/bin/sh -c "sed -i '/ # harbor$$/d' /etc/hosts && echo '\(line)' >> /etc/hosts"
-            ExecStartPre=-/bin/sh -c "cd /run/systemd && mkdir -p resolved.conf.d && printf '[Resolve]\\nDNS=\(mac)\\nDomains=~\(Harbor.domain)\\n' > resolved.conf.d/harbor.conf && systemctl --no-block try-restart systemd-resolved"
+            \(dns)
             ExecStartPre=-/bin/sh -c "nft delete table ip harbor-mac 2>/dev/null; nft add table ip harbor-mac && nft add chain ip harbor-mac out '{ type nat hook output priority -100; }' && nft add rule ip harbor-mac out ip daddr \(mac) tcp dport != { 53, \(MacPorts.port) } redirect to :\(relay)"
-            ExecStartPre=-/bin/sh -c "mkdir -p /run/harbor-mac && { mountpoint -q /run/harbor-mac || mount -t virtiofs -o ro harbor /run/harbor-mac; } && sh /run/harbor-mac/video.sh; sh /run/harbor-mac/trust.sh"
+            ExecStartPre=-/bin/sh -c "mkdir -p /run/harbor-mac && { mountpoint -q /run/harbor-mac || mount -t virtiofs harbor /run/harbor-mac && mount -o remount,bind,ro /run/harbor-mac; } && sh /run/harbor-mac/video.sh; sh /run/harbor-mac/trust.sh"
             ExecStart=/run/harbor-mac/harbor-mac \(relay) \(mac) \(MacPorts.port)
             Restart=on-failure
             RestartSec=5

@@ -113,7 +113,8 @@ public enum Skill {
         - Published ports (`-p 8080:80`) also answer on `localhost:8080`.
         - Kubernetes services are `NAME.NAMESPACE.svc.harbor.local`, and pods' and services' IPs are reachable.
         - A machine or desktop is `NAME.harbor.local`.
-        - Containers' and services' names and ports work the same inside a desktop.
+        - Containers' and services' names and ports work the same inside a desktop, but not in one the user put on
+          their home network (Settings → Network), and often not in one from the user's own ISO.
 
         From inside a container, machine or Linux desktop:
 
@@ -123,9 +124,11 @@ public enum Skill {
         - The exceptions: Harbor's own servers (the Docker API) never answer; a sandbox without files, or any machine
           once the user turns off Settings → General → Machines reach this Mac's private servers, reaches only Mac
           servers that listen on every address; one without a network reaches nothing.
+        - A desktop on the user's home network has neither `host.harbor.local` nor containers' names.
         - Compose service names resolve between the services of one project, as with Docker.
         - In a Windows desktop `host.harbor.local` (its gateway, `10.88.N.1`) reaches only servers that listen on every
-          address, and one made with an older Harbor knows only the address.
+          address, and one made with an older Harbor knows only the address. One made from the user's own ISO knows only
+          the address too, `10.88.N.1`, and only servers that listen on every address answer there.
 
         ## The Mac's files
 

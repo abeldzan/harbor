@@ -28,22 +28,22 @@ struct DesktopRow: View {
                 Button("Shut Down") { model.stop(d) }
                 Button("Restart") { model.restart(d) }
             } else if state == .stopped {
-                Button("Start") { model.start(d) }
+                Button("Start") { model.start(d) }.disabled(model.isBusy(d))
             }
             Divider()
             Button("Copy Domain") { copy(d.domain) }
             Button("Copy IP Address") { copy(d.address) }.disabled(d.address.isEmpty)
             Divider()
-            Button("Export…") { model.export(d) }.disabled(state != .stopped).help(state == .stopped ? "" : "Shut it down to export it")
-            Button("Rename…", action: onRename).disabled(state != .stopped).help(state == .stopped ? "" : "Shut it down to rename it")
-            Button("Delete…", role: .destructive, action: onDelete)
+            Button("Export…") { model.export(d) }.disabled(state != .stopped || model.isBusy(d)).help(state == .stopped ? "" : "Shut it down to export it")
+            Button("Rename…", action: onRename).disabled(state != .stopped || model.isBusy(d)).help(state == .stopped ? "" : "Shut it down to rename it")
+            Button("Delete…", role: .destructive, action: onDelete).disabled(state == .stopped && model.isBusy(d))
         }
     }
 
     func subtitle(_ state: Desktops.State) -> String {
         switch state {
         case .running: desktop.domain
-        case .stopped: "stopped"
+        case .stopped: model.doing(desktop)?.lowercased() ?? "stopped"
         case .installing(let stage): stage
         case .incomplete: "not installed"
         }
@@ -168,7 +168,7 @@ struct DesktopStopped: View {
     var body: some View {
         let d = desktop
         if model.isBusy(d) {
-            ProgressView("Starting \(d.name)…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView("\(model.doing(d) ?? "Starting") \(d.name)…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if case .installing = state {
             ContentUnavailableView("\(d.name) is being installed", systemImage: "arrow.down.circle", description: Text("You can use it when that's done."))
         } else if state == .incomplete {
@@ -193,7 +193,7 @@ struct DesktopSettings: View {
     let state: Desktops.State
     @State private var changed = false
     /// The drives to choose from, while the question is there.
-    @State private var drives: [Drive]?
+    @State private var drives: [(drive: Drive, volumes: [String])]?
     @State private var bridges: [(id: String, name: String)] = []
 
     var body: some View {
@@ -228,7 +228,7 @@ struct DesktopSettings: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(d.bridge == nil ? "Only this Mac reaches it. On your network, your router gives it an address of its own and every device there reaches it."
-                         : "Your router gives it an address of its own, and every device on your network reaches it, so set good passwords in it. Containers' names and host.harbor.local don't work in it.")
+                         : "Your router gives it an address of its own, and every device on your network reaches it, so set good passwords in it. By Wi-Fi, that's whichever network the Mac is on. Containers' names and host.harbor.local don't work in it. While it runs, the Mac doesn't go to sleep by itself.")
                     if state != .stopped { restartNote }
                 }
             }
@@ -249,23 +249,23 @@ struct DesktopSettings: View {
                 }
                 Button("Add a Drive…") {
                     let taken = Set(model.desktops.flatMap { $0.drives ?? [] })
-                    Task { drives = await Task.detached { Drives.list().filter { !taken.contains($0) } }.value }
+                    Task { drives = await Task.detached { Drives.list().filter { !taken.contains($0.drive) } }.value }
                 }
             } header: {
                 Text("Drives")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("External drives \(d.name) has whole and for itself, such as a NAS's hard drives. macOS asks for an administrator's password each time it starts with one, also when it starts by itself.")
+                    Text("External drives \(d.name) has whole and for itself, such as a NAS's hard drives. macOS asks for an administrator's password each time it starts with one, also when it starts by itself. Shut \(d.name) down before you restart the Mac or shut it down: that cuts its power, and what it hasn't written yet is lost.")
                     if state != .stopped { restartNote }
                 }
             }
             .confirmationDialog(drives?.isEmpty == true ? "No drive to add" : "Which drive should \(d.name) have?", isPresented: .init(get: { drives != nil }, set: { if !$0 { drives = nil } }), presenting: drives) { found in
-                ForEach(found, id: \.self) { drive in
-                    Button("\(drive.name) (\(drive.size))") { change(restart: true) { $0.drives = ($0.drives ?? []) + [drive] } }
+                ForEach(found, id: \.drive) { drive, volumes in
+                    Button("\(drive.name), \(drive.size), \(drive.serial)\(volumes.isEmpty ? "" : ": \(volumes.formatted())")") { change(restart: true) { $0.drives = ($0.drives ?? []) + [drive] } }
                 }
             } message: { found in
                 Text(found.isEmpty ? "Connect an external drive that no other machine has. Drives that don't tell their serial number, or have sectors of 4096 bytes, can't be used."
-                     : "\(d.name) gets the whole drive, and can erase what's on it. While \(d.name) runs, the Mac can't use the drive.")
+                     : "\(d.name) gets the whole drive, and can erase what's on it. While \(d.name) runs, the Mac can't use the drive. Many USB docks and enclosures only tell a serial number of their own: don't put another drive of the same size in one.")
             }
             if d.isISO {
                 if Desktops.hasISO(d) {
@@ -286,7 +286,7 @@ struct DesktopSettings: View {
                             Text(Desktops.sharePlace(d, share.tag)).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                         Spacer()
-                        Button { setShares((d.shares ?? []).filter { $0 != share.path }) } label: { Image(systemName: "minus.circle") }
+                        Button { change { $0.shares?.removeAll { $0 == share.path } } } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless)
                             .help("Stop sharing \(share.path)")
                             .accessibilityLabel("Stop sharing \(share.path)")
@@ -296,7 +296,7 @@ struct DesktopSettings: View {
             } header: {
                 Text("Shared Folders")
             } footer: {
-                Text("Only the folders here are shared, and \(d.name) has them as soon as they are. \(d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC" : d.isISO ? "The first command below shows them in it" : "Files in Linux shows them in the drive Mac").")
+                Text("Only the folders here are shared, and \(d.name) has them as soon as they are. \(d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC" : d.isISO ? "The first command below shows them in it, until it restarts" : "Files in Linux shows them in the drive Mac").")
             }
             if d.isISO {
                 Section {
@@ -343,7 +343,7 @@ struct DesktopSettings: View {
 
     @ViewBuilder var restartNote: some View {
         HStack {
-            Text("\(desktop.name) takes changes when it restarts.")
+            Text("\(desktop.name) takes changes when Harbor starts it, not when it restarts by itself.")
             if changed, state == .running {
                 Button("Restart Now") { model.restart(desktop); changed = false }.buttonStyle(.link)
             }
@@ -356,13 +356,12 @@ struct DesktopSettings: View {
 
     /// `restart`: it takes the change when it next starts.
     private func change(restart: Bool = false, _ edit: (inout Desktop) -> Void) {
-        var d = desktop
+        // hb and AI agents change it too.
+        var d = Desktops.list().first { $0.name == desktop.name } ?? desktop
         edit(&d)
         model.save(d)
         if restart { changed = true }
     }
-
-    private func setShares(_ paths: [String]) { change { $0.shares = paths.isEmpty ? nil : paths } }
 
     private func addFolders() {
         let panel = NSOpenPanel()
@@ -372,8 +371,7 @@ struct DesktopSettings: View {
         panel.prompt = "Share"
         panel.message = "Folders to share with \(desktop.name)"
         guard panel.runModal() == .OK else { return }
-        let had = desktop.shares ?? []
-        setShares(had + panel.urls.map(\.path).filter { !had.contains($0) })
+        change { _ = try? $0.share(panel.urls.map(\.path)) }
     }
 
     var status: String {

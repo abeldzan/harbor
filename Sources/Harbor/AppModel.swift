@@ -195,8 +195,12 @@ final class AppModel {
     var watching: Set<String> = []
     var desktopTab: DetailTab = .screen
 
+    private var doing: [String: String] = [:]
+
     func desktopState(_ d: Desktop) -> Desktops.State { desktopStates[d.name] ?? .stopped }
     func isBusy(_ d: Desktop) -> Bool { busy.contains("desktop:\(d.name)") }
+    /// What a busy desktop is being, if not started.
+    func doing(_ d: Desktop) -> String? { doing["desktop:\(d.name)"] }
 
     private func refreshDesktops() async {
         let (list, states) = await Task.detached {
@@ -226,9 +230,10 @@ final class AppModel {
     func export(_ d: Desktop) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(d.name).\(Desktops.copyExtension)"
+        panel.allowedContentTypes = [.init(filenameExtension: Desktops.copyExtension)!]  // importDesktop only takes these
         panel.message = "\(d.name) with its disk, to keep or to import in Harbor on another Mac. Whoever has the file can read what's on the disk."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        act("desktop:\(d.name)") { try await Desktops.export(d, to: url) }
+        act("desktop:\(d.name)", "Exporting") { try await Desktops.export(d, to: url) }
     }
     func importDesktop() {
         let panel = NSOpenPanel()
@@ -242,7 +247,7 @@ final class AppModel {
     }
     func remove(_ d: Desktop) {
         deselect(.machines, "desktop:\(d.name)")
-        act("desktop:\(d.name)") { try await Desktops.delete(d) }
+        act("desktop:\(d.name)", "Deleting") { try await Desktops.delete(d) }
     }
 
     func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool, gpu: Bool) {
@@ -345,7 +350,15 @@ final class AppModel {
             // The first start installs the Linux VM (about a minute); later starts take under a second.
             busy.insert("service")
             Task.detached {
-                do { try await Daemon.run() } catch {
+                do {
+                    try await Daemon.run { name, starting, problem in
+                        await MainActor.run {
+                            if starting { self.busy.insert("desktop:\(name)") } else { self.busy.remove("desktop:\(name)") }
+                            if let problem { self.error = problem }
+                            self.scheduleRefresh()
+                        }
+                    }
+                } catch {
                     await MainActor.run {
                         self.busy.remove("service")
                         self.error = "Harbor could not start its Linux VM: \(error)"
@@ -443,11 +456,13 @@ final class AppModel {
     }
 
     /// Runs an action, shows its error, then refreshes.
-    func act(_ key: String, _ work: @escaping @Sendable () async throws -> Void) {
+    func act(_ key: String, _ doing: String? = nil, _ work: @escaping @Sendable () async throws -> Void) {
         busy.insert(key)
+        self.doing[key] = doing
         Task {
             do { try await work() } catch { self.error = String(describing: error) }
             busy.remove(key)
+            self.doing[key] = nil
             await refresh(everything: true)
         }
     }

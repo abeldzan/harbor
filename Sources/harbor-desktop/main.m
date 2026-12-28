@@ -122,6 +122,9 @@ static void keep_clock(NSString *dir) {
     before = slept;
 }
 
+// Places for disks: libkrun's PCI bus has 31, and a machine that starts from firmware has 10 other devices.
+enum { DISKS = 20 };
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         struct rlimit nofile;
@@ -134,8 +137,8 @@ int main(int argc, char **argv) {
         int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0, linux_iso = 0;
         const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL, *peers = NULL, *bridge = NULL, *address = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
-        const char *disk[8], *share[24], *links = NULL;
-        bool readonly[8], install[8];
+        const char *disk[DISKS], *serial[DISKS] = {0}, *share[24], *links = NULL;
+        bool readonly[DISKS], install[DISKS];
         int disks = 0, shares = 0;
         uint64_t drives = 0;
         for (int i = 1; i < argc; i += 2) {
@@ -150,10 +153,11 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--firmware-vars")) vars = value;
             else if (!strcmp(flag, "--initrd")) initrd = value;
             else if (!strcmp(flag, "--cmdline")) cmdline = value;
-            else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk") || !strcmp(flag, "--install-disk")) && disks < 8)
+            else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk") || !strcmp(flag, "--install-disk")) && disks < DISKS)
                 readonly[disks] = flag[2] == 'r', install[disks] = flag[2] == 'i', disk[disks++] = value;
-            else if (!strcmp(flag, "--drive") && disks < 8 && atoi(value) > 2 && atoi(value) < 64) {  // open already: only root may
-                char *path = NULL;
+            else if (!strcmp(flag, "--drive") && disks < DISKS && atoi(value) > 2 && atoi(value) < 64) {  // FD:SERIAL, open already: only root may
+                char *path = NULL, *colon = strchr(value, ':');
+                if (colon && colon[1]) serial[disks] = colon + 1;
                 asprintf(&path, "/dev/fd/%d", atoi(value));
                 drives |= 1ull << atoi(value);
                 readonly[disks] = install[disks] = false, disk[disks++] = path;
@@ -242,8 +246,9 @@ int main(int argc, char **argv) {
         // Linux names the card after its place, which a disk before it would change: it has more or fewer over time.
         if (linux_iso) add_network(devices, net_fd, mac.octet);
         for (int k = 0; k < disks; k++) {
-            char id[8];
-            snprintf(id, sizeof id, "disk%d", k);
+            char id[21];  // Linux has it in /dev/disk/by-id: a drive keeps its own when there are more or fewer disks before it
+            if (serial[k]) snprintf(id, sizeof id, "%s", serial[k]);
+            else snprintf(id, sizeof id, "disk%d", k);
             KrunBlockDevice d = krun_block_device_new(KRUN_STR(id), KRUN_PATH(disk[k]), KRUN_DISK_FORMAT_RAW, &err);
             check(disk[k], err);
             krun_block_device_set_read_only(d, readonly[k]);
@@ -312,9 +317,15 @@ int main(int argc, char **argv) {
         KrunVmm vm = krun_vmm_builder_build(builder, &err);
         check("vm", err);
         [NSThread detachNewThreadWithBlock:^{
-            for (;; sleep(1)) @autoreleasepool { raise_priority(); keep_clock(at); }
+            for (;; sleep(1)) @autoreleasepool {
+                raise_priority();
+                if (!firmware) keep_clock(at);  // nothing answers in the others
+            }
         }];
         if (firmware) [NSThread detachNewThreadWithBlock:^{ size_balloon((uint64_t)memory << 20, windows); }];
+        // Others use what's on the Mac's network when nobody is at the Mac.
+        static id awake;
+        if (bridge) awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityIdleSystemSleepDisabled reason:@"A machine serves the network"];
         krun_vmm_run_and_exit(vm, &err);  // only returns on failure
         check("start", err);
         return 1;

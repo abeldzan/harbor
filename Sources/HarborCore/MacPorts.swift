@@ -18,11 +18,11 @@ public final class MacPorts: @unchecked Sendable {
     private let harborPorts: () -> Set<UInt16>
 
     /// `peers` says who may ask: Harbor's VM and its desktops. `harborPorts` are the ports Harbor's own programs listen on.
-    init(peers: @escaping (String) -> Bool = MacPorts.isHarbor, harborPorts: @escaping () -> Set<UInt16> = MacPorts.harborListening) {
+    init(peers: @escaping (String) -> Bool = { MacPorts.isHarbor($0) }, harborPorts: @escaping () -> Set<UInt16> = MacPorts.harborListening) {
         self.peers = peers
         self.harborPorts = harborPorts
     }
-    public convenience init() { self.init(peers: MacPorts.isHarbor, harborPorts: MacPorts.harborListening) }
+    public convenience init() { self.init(peers: { MacPorts.isHarbor($0) }, harborPorts: MacPorts.harborListening) }
 
     /// The addresses of sandbox machines, which don't reach the Mac's loopback.
     public var sandboxes: Set<String> {
@@ -30,10 +30,10 @@ public final class MacPorts: @unchecked Sendable {
         set { lock.withLock { sandboxIPs = newValue } }
     }
 
-    /// The VM, or a Linux desktop (each is .2 of its 10.88.N.0/24).
-    static func isHarbor(_ peer: String) -> Bool {
-        let p = peer.split(separator: ".").compactMap { Int($0) }
-        return peer == VM.guestIP || (p.count == 4 && p[0] == 10 && p[1] == 88 && p[3] == 2)
+    /// The VM, or a Linux desktop (each is .2 of its 10.88.N.0/24). Windows and what's from an ISO have no harbor-mac, and a
+    /// program in them that asks anyway isn't one Harbor knows.
+    static func isHarbor(_ peer: String, desktops: @autoclosure () -> [Desktop] = Desktops.list()) -> Bool {
+        peer == VM.guestIP || desktops().contains { $0.takesCommands && "10.88.\($0.net).2" == peer }
     }
 
     enum Target: Equatable { case loopback(UInt16), address(String, UInt16) }

@@ -971,6 +971,7 @@ func fileBrowserUploads() async throws {
     #expect(unit.contains("'/ # harbor$$/d'"))  // $$ is systemd's way to write $
     #expect(unit.contains("&& sh /run/harbor-mac/video.sh"))  // puts the video driver in place
     #expect(unit.contains("; sh /run/harbor-mac/trust.sh"))
+    #expect(unit.contains("mount -o remount,bind,ro /run/harbor-mac") && !unit.contains("-o ro "))  // nor may the installer's be read-only
     // Linux cuts off what's past 2048 bytes, without a word. The longest is an installed x86-64 one's.
     let longest = Desktop(name: "box", system: "fedora", user: "me", cpus: 2, memoryMiB: 4096, net: 250, sharesFiles: false, x86: true)
     let file = URL(fileURLWithPath: "/tmp")
@@ -990,8 +991,10 @@ func fileBrowserUploads() async throws {
     #expect(target("0 10.87.1.5") == nil && target("70000 10.87.1.5") == nil && target("junk") == nil)
     // A desktop has no sandboxes: what it says about who connected doesn't matter.
     #expect(target("5173 10.87.1.9", peer: "10.88.3.2") == .loopback(5173))
-    #expect(MacPorts.isHarbor(vm) && MacPorts.isHarbor("10.88.3.2"))
-    #expect(!MacPorts.isHarbor("10.87.1.5") && !MacPorts.isHarbor("192.168.1.20") && !MacPorts.isHarbor("10.88.3.7"))
+    let desktops = [("ubuntu", 3), ("windows", 4), ("iso", 5)].map { Desktop(name: $0.0, system: $0.0, user: "", cpus: 2, memoryMiB: 4096, net: $0.1, sharesFiles: false) }
+    #expect(MacPorts.isHarbor(vm, desktops: []) && MacPorts.isHarbor("10.88.3.2", desktops: desktops))
+    // Not systems Harbor knows nothing of, nor others on the network.
+    for peer in ["10.88.4.2", "10.88.5.2", "10.88.6.2", "10.88.3.7", "10.87.1.5", "192.168.1.20"] { #expect(!MacPorts.isHarbor(peer, desktops: desktops)) }
 }
 
 @Test func macPortsRelayToTheMacsLoopback() throws {
@@ -1106,6 +1109,21 @@ func fileBrowserUploads() async throws {
     await #expect(throws: (any Error).self) { try await Desktops.rename(Desktops.list().first { $0.name == new }!, to: old) }
 }
 
+@Test func aDesktopIsNotDeletedWhileItIsExported() async throws {
+    let d = Desktop(name: "zz-delete-\(UInt32.random(in: 0...UInt32.max))", system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
+    try FileManager.default.createDirectory(at: Desktops.dir(d.name), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: Desktops.dir(d.name)) }
+    try Desktops.save(d)
+    // As Desktops.export has it until the copy is complete.
+    let lock = open(Desktops.file(d, "lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    #expect(flock(lock, LOCK_EX) == 0)
+    await #expect { try await Desktops.delete(d) } throws: { "\($0)".contains("being exported") }
+    #expect(FileManager.default.fileExists(atPath: Desktops.file(d, "desktop.json").path))
+    close(lock)
+    try await Desktops.delete(d)
+    #expect(!FileManager.default.fileExists(atPath: Desktops.dir(d.name).path))
+}
+
 @Test func desktopsLinkTheFoldersTheyShare() throws {
     let fm = FileManager.default, here = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: here) }
@@ -1177,7 +1195,10 @@ func fileBrowserUploads() async throws {
     #expect(d.address.isEmpty)  // until its router has given it one
     d.lan = "192.168.1.50"
     #expect(d.address == "192.168.1.50")
+    // It keeps that until it starts again, whatever its settings say by now.
     d.bridge = nil
+    #expect(d.address == "192.168.1.50")
+    d.lan = nil
     #expect(d.address == "10.88.3.2")
     d.bridge = "en1"
     #expect(d.mac == mac)  // the router knows it by this
@@ -1189,6 +1210,19 @@ func fileBrowserUploads() async throws {
     #expect { try Drives.device(of: red, among: [(twin, "/dev/disk5", 512)]) } throws: { "\($0)".contains("isn't connected") }
     #expect { try Drives.device(of: red, among: [(red, "/dev/disk4", 512), (red, "/dev/disk5", 512)]) } throws: { "\($0)".contains("can't tell") }
     #expect { try Drives.device(of: red, among: [(red, "/dev/disk4", 4096)]) } throws: { "\($0)".contains("4096 bytes") }
+
+    // As diskutil lists them: APFS's volumes on a disk of their own, disk40 on none of these.
+    let disks: [[String: Any]] = [
+        ["DeviceIdentifier": "disk4", "Partitions": [["DeviceIdentifier": "disk4s1", "VolumeName": "EFI"], ["DeviceIdentifier": "disk4s2", "VolumeName": "Films"], ["DeviceIdentifier": "disk4s3"]]],
+        ["DeviceIdentifier": "disk5", "APFSPhysicalStores": [["DeviceIdentifier": "disk4s3"]], "APFSVolumes": [["VolumeName": "Time Machine"]]],
+        ["DeviceIdentifier": "disk41", "APFSPhysicalStores": [["DeviceIdentifier": "disk40s1"]], "APFSVolumes": [["VolumeName": "Other"]]],
+    ]
+    #expect(Drives.volumes(on: "/dev/disk4", disks) == ["Films", "Time Machine"] && Drives.volumes(on: "/dev/disk6", disks).isEmpty)
+
+    // Linux's names for them are of 20 characters, for good, and no two have the same.
+    func id(_ serial: String, _ bytes: Int64 = 1) -> String { Drives.id(Drive(name: "WD Red", serial: serial, bytes: bytes)) }
+    #expect(id("WD-WX 12é:") == "WD-WX12-b8ea" && id("0123456789ABCDEFGHIJKLMN") == "9ABCDEFGHIJKLMN-712f" && id("???") == "-6c6a")
+    #expect(id("A") != id("A", 2))
 }
 
 @Test func aDriveIsHandedOverAndReachesTheMachine() throws {
@@ -1208,15 +1242,42 @@ func fileBrowserUploads() async throws {
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: authopen.path)
     let fd = try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: authopen.path)
     defer { close(fd) }
-    #expect((3..<64).contains(fd))
+    #expect(fd >= 64)
     // Only what it's given goes to the machine's process.
-    let other = open(drive.path, O_RDONLY)
+    let other = fcntl(fd, F_DUPFD, 200)  // not 3, which the drive is there
     defer { close(other) }
-    let pid = try VM.spawnDetached("/bin/sh", ["-c", "cat <&\(fd); [ -e /dev/fd/\(other) ] && echo leaked"], log: log.path, inherit: [fd], env: [])
+    let pid = try VM.spawnDetached("/bin/sh", ["-c", "cat <&3; [ -e /dev/fd/\(other) ] && echo leaked"], log: log.path, inherit: [fd], env: [])
     var status: Int32 = 0
     waitpid(pid, &status, 0)
     #expect(try String(contentsOf: log, encoding: .utf8) == "what's on it")
-    #expect(throws: Drives.Refused.self) { try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: "/usr/bin/false") }  // Cancel
+    #expect(throws: Drives.Asked.self) { try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: "/usr/bin/false") }  // Cancel
+    try "#!/bin/sh\necho \"couldn't open $4\" >&2\nexit 1\n".write(to: authopen, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: authopen.path)
+    #expect { try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: authopen.path) } throws: { "\($0)".contains("couldn't open \(drive.path)") }
+}
+
+@Test func aCopyHasTheWholeDiskAndTakesNoMore() async throws {
+    let fm = FileManager.default, to = fm.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)"), copy = to.appendingPathExtension("harbor")
+    let d = Desktop(name: "zz-export-\(UInt32.random(in: 0...UInt32.max))", system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
+    try fm.createDirectory(at: Desktops.dir(d.name).appendingPathComponent("setup"), withIntermediateDirectories: true)
+    try fm.createDirectory(at: to, withIntermediateDirectories: true)
+    defer { for f in [Desktops.dir(d.name), to, copy] { try? fm.removeItem(at: f) } }
+    try Desktops.save(d)
+    try Data().write(to: Desktops.file(d, "setup/installed"))
+    // 64 KB in every 8 MB. macOS would fill what's between them here too (Desktops.unpack).
+    let disk = open(Desktops.file(d, "disk.img").path, O_RDWR | O_CREAT, 0o600), piece = (0..<65536).map { _ in UInt8.random(in: 1...255) }
+    defer { close(disk) }
+    #expect(pwrite(disk, [0], 1, 1 << 43) == 1 && fcntl(disk, F_NOCACHE, 1) == 0)
+    for k in 0..<20 { #expect(pwrite(disk, piece, piece.count, off_t(k << 23)) == piece.count) }
+    ftruncate(disk, 1 << 30)
+
+    try await Desktops.export(d, to: copy)
+    #expect(try fm.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int == 0o600)
+    #expect(try await Desktops.unpack(copy, in: to).name == d.name)
+    let made = to.appendingPathComponent("disk.img")
+    #expect(fm.contentsEqual(atPath: made.path, andPath: Desktops.file(d, "disk.img").path))
+    var s = stat()
+    #expect(stat(made.path, &s) == 0 && s.st_size == 1 << 30 && s.st_blocks < 16 << 11)
 }
 
 @Test func aCopyFromAStrangerIsOnlyADesktop() async throws {
@@ -1230,7 +1291,7 @@ func fileBrowserUploads() async throws {
         try JSONEncoder().encode(d).write(to: from.appendingPathComponent("desktop.json"))
         for f in ["disk.img", "setup/installed"] { try Data("x".utf8).write(to: from.appendingPathComponent(f)) }
         try change(from)
-        #expect(Daemon.shell("/usr/bin/tar", ["-c", "--zstd", "-f", copy.path, "-C", from.path] + (try fm.contentsOfDirectory(atPath: from.path))).isEmpty)
+        #expect(Daemon.shell("/usr/bin/tar", ["-c", "--gzip", "-f", copy.path, "-C", from.path] + (try fm.contentsOfDirectory(atPath: from.path))).isEmpty)
         return try await Desktops.unpack(copy, in: to)
     }
     func nas(_ system: String = "iso", user: String = "") -> Desktop { Desktop(name: "nas", system: system, user: user, cpus: 2, memoryMiB: 4096, net: 3, sharesFiles: false) }

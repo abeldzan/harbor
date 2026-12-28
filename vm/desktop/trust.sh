@@ -2,6 +2,10 @@
 # Makes a Linux desktop trust Harbor's certificate authority, so https:// names open without a warning. Runs as root each
 # time it starts (DesktopSetup.macNames), from the folder Harbor shares, which has the certificate. It vouches for
 # harbor.local names only. Browsers have lists of their own, which they read from these places even if installed later.
+# First the key Harbor logs in with: an imported desktop has a new one, as whoever has the file it's from has the old one.
+key=$(dirname "$0")/key.pub keys=/root/.ssh/authorized_keys
+if [ -s "$key" ] && [ -s $keys ] && ! grep -qxF "$(cat "$key")" $keys; then sed -i '/ harbor$/d' $keys && cat "$key" >> $keys; fi
+
 ca=$(dirname "$0")/harbor-ca.crt
 [ -s "$ca" ] || exit 0
 put() { cmp -s "$1" "$2" || { mkdir -p "${2%/*}" && cp "$1" "$2" && chmod 644 "$2"; }; }

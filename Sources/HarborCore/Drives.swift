@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import IOKit
 
@@ -14,25 +15,35 @@ public struct Drive: Codable, Sendable, Hashable {
 /// a desktop with one starts.
 // shortcut: no helper that runs as root and opens them unasked; it would need Harbor signed with a developer ID to know who asks.
 public enum Drives {
-    /// The administrator didn't agree.
-    struct Refused: Error, CustomStringConvertible { let description: String }
+    /// What went wrong once macOS had asked for a password. Another try would ask again.
+    struct Asked: Error, CustomStringConvertible { let description: String }
+
+    private static func diskutil(_ args: [String]) -> [String: Any] {
+        (try? PropertyListSerialization.propertyList(from: Data(Daemon.shell("/usr/sbin/diskutil", args).utf8), format: nil) as? [String: Any]) ?? [:]
+    }
 
     /// What there is, and the /dev/disk of each. Never disks inside the Mac, nor disk images.
     static func connected() -> [(drive: Drive, device: String, sector: Int)] {
-        func plist(_ args: [String]) -> [String: Any] {
-            (try? PropertyListSerialization.propertyList(from: Data(Daemon.shell("/usr/sbin/diskutil", args).utf8), format: nil) as? [String: Any]) ?? [:]
-        }
-        return (plist(["list", "-plist", "external", "physical"])["WholeDisks"] as? [String] ?? []).compactMap { id in
-            let info = plist(["info", "-plist", id])
+        (diskutil(["list", "-plist", "external", "physical"])["WholeDisks"] as? [String] ?? []).compactMap { id in
+            let info = diskutil(["info", "-plist", id])
             guard let bytes = info["Size"] as? Int64, bytes > 0, let serial = serial(id) else { return nil }
             return (Drive(name: info["MediaName"] as? String ?? id, serial: serial, bytes: bytes), "/dev/\(id)", info["DeviceBlockSize"] as? Int ?? 512)
         }
     }
 
-    /// The drives a desktop can be given: those that can be told from all others.
-    public static func list() -> [Drive] {
-        let all = connected()
-        return all.filter { d in d.sector == 512 && all.filter { $0.drive == d.drive }.count == 1 }.map(\.drive)
+    /// The drives a desktop can be given, those that can be told from all others, and what the Mac calls the volumes on each.
+    public static func list() -> [(drive: Drive, volumes: [String])] {
+        let all = connected(), disks = diskutil(["list", "-plist"])["AllDisksAndPartitions"] as? [[String: Any]] ?? []
+        return all.filter { d in d.sector == 512 && all.filter { $0.drive == d.drive }.count == 1 }.map { ($0.drive, volumes(on: $0.device, disks)) }
+    }
+
+    /// `disks` is diskutil's list. APFS's volumes are on a disk of their own there, which says what it's stored on.
+    static func volumes(on device: String, _ disks: [[String: Any]]) -> [String] {
+        let id = String(device.dropFirst("/dev/".count))
+        func parts(_ disk: [String: Any], _ key: String) -> [[String: Any]] { disk[key] as? [[String: Any]] ?? [] }
+        return disks.filter { disk in
+            disk["DeviceIdentifier"] as? String == id || parts(disk, "APFSPhysicalStores").contains { ($0["DeviceIdentifier"] as? String)?.hasPrefix("\(id)s") == true }
+        }.flatMap { [$0] + parts($0, "Partitions") + parts($0, "APFSVolumes") }.compactMap { $0["VolumeName"] as? String }.filter { !["", "EFI"].contains($0) }
     }
 
     private static func serial(_ disk: String) -> String? {
@@ -42,7 +53,18 @@ public enum Drives {
         func property(_ key: String) -> Any? {
             IORegistryEntrySearchCFProperty(media, kIOServicePlane, key as CFString, nil, IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
         }
-        let said = [(property("Device Characteristics") as? [String: Any])?["Serial Number"], property("USB Serial Number"), property("kUSBSerialNumberString")]
+        // Many USB enclosures and docks pass on nothing of the drive's: then it's their own, but not that of a hub before them.
+        var usb = media
+        IOObjectRetain(usb)
+        while usb != 0, IOObjectConformsTo(usb, "IOUSBHostDevice") == 0 {
+            var parent: io_object_t = 0
+            IORegistryEntryGetParentEntry(usb, kIOServicePlane, &parent)
+            IOObjectRelease(usb)
+            usb = parent
+        }
+        defer { if usb != 0 { IOObjectRelease(usb) } }
+        func enclosure(_ key: String) -> Any? { usb == 0 ? nil : IORegistryEntryCreateCFProperty(usb, key as CFString, nil, 0)?.takeRetainedValue() }
+        let said = [(property("Device Characteristics") as? [String: Any])?["Serial Number"], property("INQUIRY Unit Serial Number"), enclosure("USB Serial Number"), enclosure("kUSBSerialNumberString")]
         return said.lazy.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
     }
 
@@ -56,24 +78,41 @@ public enum Drives {
         return one.device
     }
 
+    /// What Linux has a drive by in /dev/disk/by-id, which its settings may go by: at most 20 characters, and from this drive
+    /// alone, so that it stays when others come and go. Two in one dock can have the same serial number, so it has more.
+    static func id(_ d: Drive) -> String {
+        let more = SHA256.hash(data: Data("\(d.name)\n\(d.serial)\n\(d.bytes)".utf8)).prefix(2).map { String(format: "%02x", $0) }.joined()
+        return d.serial.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }.suffix(15) + "-" + more
+    }
+
     /// Opens drives, which macOS then lets go of until they are closed. All or none.
     static func open(_ drives: [Drive]) throws -> [Int32] {
         guard !drives.isEmpty else { return [] }
         let all = connected(), devices = try drives.map { try device(of: $0, among: all) }
-        var opened: [Int32] = []
+        func mounted() -> [URL]? { FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) }
+        var opened: [Int32] = [], unmounted: [String] = []
         do {
+            // All of them before macOS asks for a password: one may be in use.
             for (drive, device) in zip(drives, devices) {
-                let said = Daemon.shell("/usr/sbin/diskutil", ["unmountDisk", device])
+                let before = mounted(), said = Daemon.shell("/usr/sbin/diskutil", ["unmountDisk", device])
+                if mounted() != before { unmounted.append(device) }
                 guard said.contains("was successful") else { throw VM.Failure("\(drive.name) is in use on the Mac: \(said.trimmingCharacters(in: .whitespacesAndNewlines))") }
-                let fd = try openAsAdmin(device, name: drive.name)
+            }
+            for (drive, device) in zip(drives, devices) {
+                // Its raw device: what's written to the other one goes to the drive later, and macOS doesn't say if that fails.
+                let fd = try openAsAdmin(device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk"), name: drive.name)
                 opened.append(fd)
+                // Another drive can have got its number while macOS waited for the password. Once open, it keeps it.
+                guard (try? Self.device(of: drive, among: connected())) == device else { throw Asked(description: "\(drive.name) was disconnected meanwhile.") }
                 // macOS would let two machines write to one drive, which destroys what's on it. The lock goes with the
                 // descriptor: harbor-desktop has it until it ends.
-                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw VM.Failure("Another machine is using \(drive.name).") }
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Asked(description: "Another machine is using \(drive.name).") }
             }
             return opened
         } catch {
             opened.forEach { close($0) }
+            // The Mac gets back what it had. One it didn't have mounted may be another machine's.
+            unmounted.forEach { Daemon.shell("/usr/sbin/diskutil", ["mountDisk", $0]) }
             throw error
         }
     }
@@ -82,12 +121,12 @@ public enum Drives {
     static func openAsAdmin(_ path: String, name: String, authopen: String = "/usr/libexec/authopen") throws -> Int32 {
         var pair: [Int32] = [-1, -1]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw VM.Failure("Could not open \(name): \(String(cString: strerror(errno)))") }
-        let p = Process(), theirs = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+        let p = Process(), errors = Pipe(), theirs = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
         defer { close(pair[0]) }
         p.executableURL = URL(fileURLWithPath: authopen)
         p.arguments = ["-stdoutpipe", "-o", "\(O_RDWR)", path]
         p.standardOutput = theirs
-        p.standardError = FileHandle.nullDevice
+        p.standardError = errors
         try p.run()
         try? theirs.close()  // so that reading ends if authopen does
 
@@ -106,16 +145,14 @@ public enum Drives {
         }
         p.waitUntilExit()
         guard n >= 0, control[0] >= 16, control[1] == UInt32(SOL_SOCKET), control[2] == UInt32(SCM_RIGHTS) else {
-            throw Refused(description: "\(name) needs an administrator of this Mac to agree each time it's used.")
+            let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw Asked(description: said.isEmpty || said.contains("AuthorizationCopyRights") ? "\(name) needs an administrator of this Mac to agree each time it's used."
+                                                                                              : "Could not open \(name): \(said)")
         }
-        let fd = Int32(bitPattern: control[3])
-        // harbor-desktop takes numbers from 3 to 63.
-        let low = fcntl(fd, F_DUPFD_CLOEXEC, 3)
+        // Above the numbers that VM.spawnDetached gives them in the machine's process, so that none takes another's place.
+        let fd = Int32(bitPattern: control[3]), high = fcntl(fd, F_DUPFD_CLOEXEC, 64)
         close(fd)
-        guard (3..<64).contains(low) else {
-            if low >= 0 { close(low) }
-            throw VM.Failure("Could not open \(name): Harbor has too many files open.")
-        }
-        return low
+        guard high >= 0 else { throw Asked(description: "Could not open \(name): Harbor has too many files open.") }
+        return high
     }
 }

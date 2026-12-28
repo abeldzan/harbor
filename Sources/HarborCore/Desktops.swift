@@ -33,7 +33,7 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     /// Its network card's address, which has to be the only one on `bridge` and stay the same: routers go by it, and so do
     /// the settings of some systems. Missing in those Harbor set up that were never on one: it's made from `net`.
     var mac: String? = nil
-    /// Its address on `bridge`, which its router chose, once it's known. Only `Desktops.list` sets it.
+    /// Its address while it runs, once it's known: on `bridge` its router chose it. Only `Desktops.list` sets it.
     public internal(set) var lan: String? = nil
     /// The Mac's external drives it has for itself.
     public var drives: [Drive]? = nil
@@ -54,7 +54,7 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public var takesCommands: Bool { !usesFirmware }
     public var id: String { name }
     /// Empty while it isn't known, which is only on `bridge`.
-    public var address: String { bridge == nil ? "10.88.\(net).2" : lan ?? "" }
+    public var address: String { lan ?? (bridge == nil ? "10.88.\(net).2" : "") }
     public var domain: String { "\(name).\(Harbor.domain)" }
     public var systemName: String { iso ?? Desktops.systems.first { $0.id == system }?.name ?? system }
 }
@@ -151,7 +151,8 @@ public enum Desktops {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         return names.compactMap { name in
             guard var d = try? JSONDecoder().decode(Desktop.self, from: Data(contentsOf: dir(name).appendingPathComponent("desktop.json"))) else { return nil }
-            d.lan = d.bridge == nil ? nil : (try? String(contentsOf: file(d, "address"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Of the network it's on, which `bridge` may not say until it starts again.
+            d.lan = runningPID(d) == nil ? nil : (try? String(contentsOf: file(d, "address"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
             return d
         }.sorted { $0.name < $1.name }
     }
@@ -196,7 +197,7 @@ public enum Desktops {
 
     /// Their networks, for Harbor's DNS.
     static func networks() -> [(subnet: String, prefix: Int, gateway: String)] {
-        list().filter { $0.bridge == nil }.map { ("10.88.\($0.net).0", 24, "10.88.\($0.net).1") }
+        list().map { ("10.88.\($0.net).0", 24, "10.88.\($0.net).1") }
     }
 
     /// A name also has to fit in a Unix socket's path (104 bytes) and a service name.
@@ -205,6 +206,12 @@ public enum Desktops {
     }
 
     // MARK: Making one
+
+    /// A machine or container with the same name would have the same domain.
+    static func checkFree(_ name: String) async throws {
+        let taken = (try? await Engine.shared.containers())?.contains { $0.name == name } == true
+        guard !taken, !FileManager.default.fileExists(atPath: dir(name).path) else { throw VM.Failure("There is already a machine or container named \(name).") }
+    }
 
     /// The Mac user's name, as far as Linux allows it.
     public static var defaultUser: String {
@@ -256,7 +263,7 @@ public enum Desktops {
         guard !password.isEmpty else { throw VM.Failure("The machine needs a password.") }
         guard !system.isWindows || WindowsSetup.isValidUser(user) else { throw VM.Failure("Windows doesn't allow a user named \(user).") }
         guard !(system.isWindows && x86) else { throw VM.Failure("Windows for Intel processors can't run on this Mac. Windows for ARM runs most programs made for Intel.") }
-        guard !FileManager.default.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
+        try await checkFree(name)
 
         let x86 = x86 || system.x86Only
         let image = try await Self.image(system, x86: x86, progress: progress)
@@ -270,7 +277,7 @@ public enum Desktops {
             for p in [dir(name), file(d, "setup")] { try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: p.path) }
             // Before anything slow: it takes the network's number.
             try save(d)
-            try makeKey(d)
+            try makeKey(file(d, "key"))
             progress("Making the disk")
             try await Task.detached { try prepareDisk(d, image: image, gib: max(diskGiB, system.minimumDiskGiB), password: password) }.value
         } catch {
@@ -292,7 +299,7 @@ public enum Desktops {
     public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
+        try await checkFree(name)
         let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, mac: Desktop.newMAC())
         do {
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
@@ -302,6 +309,7 @@ public enum Desktops {
             try await Task.detached {
                 let copy = file(d, installerISO), disk = file(d, "disk.img")
                 try fm.copyItem(at: iso.resolvingSymlinksInPath(), to: copy)
+                try fm.setAttributes([.immutable: false], ofItemAtPath: copy.path)  // a locked one couldn't be ejected
                 try checkISO(copy, name: iso.lastPathComponent)
                 guard fm.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]), truncate(disk.path, off_t(max(diskGiB, ownISO.minimumDiskGiB)) << 30) == 0 else {
                     throw VM.Failure("Could not make a disk of \(diskGiB) GB")
@@ -346,18 +354,29 @@ public enum Desktops {
         }
     }
 
+    /// Hears of a desktop that starts by itself: that it's being started, and then that it no longer is, and why if it failed.
+    public typealias Starting = @Sendable (_ name: String, _ starting: Bool, _ problem: String?) async -> Void
+
     /// Starts those that start with Harbor. When it starts with the Mac, the network or a drive may take a while to be there.
-    static func startAutomatic() async {
+    static func startAutomatic(_ tell: @escaping Starting) async {
         await withTaskGroup(of: Void.self) { group in
             for d in list() where d.autostart == true && state(d) == .stopped {
                 group.addTask {
+                    var problem: String?
+                    await tell(d.name, true, nil)
                     for k in 1...6 {
-                        do { return try await start(d) } catch {
+                        if k > 1 { try? await Task.sleep(for: .seconds(10)) }
+                        do {
+                            try await start(d)
+                            problem = nil
+                            break
+                        } catch {
+                            problem = "\(d.name) did not start by itself: \(error)"
                             trace("desktop \(d.name): did not start by itself (\(k)): \(error)")
-                            if error is Drives.Refused { return }  // not to ask again and again
+                            if error is Drives.Asked { break }
                         }
-                        try? await Task.sleep(for: .seconds(10))
                     }
+                    await tell(d.name, false, problem)
                 }
             }
         }
@@ -369,8 +388,7 @@ public enum Desktops {
     public static func rename(_ d: Desktop, to new: String) async throws {
         guard isValidName(new) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         guard runningPID(d) == nil else { throw VM.Failure("Shut \(d.name) down to rename it.") }
-        let taken = (try? await Engine.shared.containers())?.contains { $0.name == new } == true
-        guard !taken, !FileManager.default.fileExists(atPath: dir(new).path) else { throw VM.Failure("There is already a machine or container named \(new).") }
+        try await checkFree(new)
         try FileManager.default.moveItem(at: dir(d.name), to: dir(new))
         var renamed = d
         renamed.name = new
@@ -473,12 +491,15 @@ public enum Desktops {
         try await launch(d, installing: nil)
     }
 
+    /// Whether the machine that runs has real drives, whatever its settings say by now.
+    private static func hasDrives(_ pid: pid_t) -> Bool { Daemon.shell("/bin/ps", ["-ww", "-o", "args=", "-p", "\(pid)"]).contains(" --drive ") }
+
     /// Shuts it down, or after half a minute stops its machine. Windows may be installing updates, so it gets ten, and
-    /// a server has things to put away, so what's from an ISO gets two.
+    /// a server has things to put away, and a slow drive much to write, so what's from an ISO or has drives gets two.
     public static func stop(_ d: Desktop) async {
         guard let pid = runningPID(d) else { return }
         if state(d) != .running { kill(pid, SIGTERM) } else if d.usesFirmware { kill(pid, SIGUSR1) } else { _ = try? await run(d, "systemctl poweroff", timeout: 10) }
-        let patience = d.isWindows ? 6000 : d.isISO ? 1200 : 300
+        let patience = d.isWindows ? 6000 : d.isISO || hasDrives(pid) ? 1200 : 300
         for k in 0..<patience + 100 where runningPID(d) == pid {
             // Again now and then: while it's still starting, nothing in it listens for the power button.
             if d.isISO, k > 0, k < patience, k % 100 == 0 { kill(pid, SIGUSR1) }
@@ -491,24 +512,46 @@ public enum Desktops {
     /// Stops it and deletes its disk and everything else of it.
     public static func delete(_ d: Desktop) async throws {
         if let pid = runningPID(d) {
-            kill(pid, SIGTERM)
+            // Real drives outlive it, so what the system in it has yet to write goes to them first.
+            if hasDrives(pid) { await stop(d) } else { kill(pid, SIGTERM) }
             for _ in 0..<50 where runningPID(d) == pid { try await Task.sleep(for: .milliseconds(100)) }
             if runningPID(d) == pid { kill(pid, SIGKILL) }
         }
         guard Machines.isValidName(d.name) else { return }
+        // Its machine has this until it has ended, and an export until the copy is complete.
+        let lock = open(file(d, "lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        defer { close(lock) }
+        var tries = 0
+        while flock(lock, LOCK_EX | LOCK_NB) != 0, errno == EWOULDBLOCK {
+            tries += 1
+            guard tries < 50 else { throw VM.Failure("\(d.name) is being exported. Delete it once that's done.") }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         try FileManager.default.removeItem(at: dir(d.name))
     }
 
     /// Starts its machine, on another network if macOS still holds its own, as it does after a machine that was killed,
     /// until the Mac restarts.
     static func launch(_ d: Desktop, installing image: URL?) async throws {
-        var d = d, held: Set<Int> = []
+        // One start at a time: one may be waiting for macOS's password, and after two Harbor wouldn't know which process has the machine.
+        let turn = open(file(d, "starting").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        defer { close(turn) }
+        await Task.detached { _ = flock(turn, LOCK_EX) }.value
+        if runningPID(d) != nil { return }
+        // Its settings may have changed since `d` was read.
+        var d = list().first { $0.name == d.name } ?? d, held: Set<Int> = []
+        if let b = d.bridge, !bridges().contains(where: { $0.id == b }) { throw VM.Failure("\(d.name) is to be on the network of \(b), which this Mac doesn't have now.") }
         // Once, as macOS asks for a password each time.
         let wanted = d.drives ?? [], drives = try await Task.detached { try Drives.open(wanted) }.value
         defer { drives.forEach { close($0) } }
+        // And again while macOS waited for the password.
+        if !wanted.isEmpty, let now = list().first(where: { $0.name == d.name }) {
+            guard now.drives ?? [] == wanted else { throw Drives.Asked(description: "\(d.name)'s drives were changed while macOS asked for the password. Start it again.") }
+            d = now
+        }
         while true {
             do { return try await launchOnce(d, installing: image, drives: drives) } catch {
-                guard VM.tail(of: file(d, "vm.log")).contains("vmnet network failed (1001)"), held.count < 5 else { throw error }
+                guard VM.tail(of: file(d, "vm.log")).contains("vmnet network failed (1001)"), held.count < 5 else { throw drives.isEmpty ? error : Drives.Asked(description: "\(error)") }
                 held.insert(d.net)
                 d.net = try freeNetwork(besides: held)
                 try save(d)
@@ -526,6 +569,7 @@ public enum Desktops {
                     "--mac", d.mac ?? String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * macScale))",
                     "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))"]
         if let bridge = d.bridge { args += ["--bridge", bridge, "--address", file(d, "address").path] }
+        else { try "10.88.\(d.net).2\n".write(to: file(d, "address"), atomically: true, encoding: .utf8) }
         if d.usesFirmware {
             let firmware = root.appendingPathComponent("firmware.fd")
             try VM.copyIfChanged(WindowsSetup.files().appendingPathComponent("firmware.fd"), to: firmware)
@@ -542,9 +586,10 @@ public enum Desktops {
             if FileManager.default.fileExists(atPath: HTTPS.authorityFile.path) { try VM.copyIfChanged(HTTPS.authorityFile, to: file(d, "setup/harbor-ca.crt")) }
             // What DesktopSetup.macNames runs: host.harbor.local's ports (vm/guest/harbor-mac.c), without which only what
             // listens on every address answers, and the video driver (vm/desktop/video), without which the CPU does video.
+            try? VM.copyIfChanged(file(d, "key.pub"), to: file(d, "setup/key.pub"))
             give(d, ["harbor-mac": "harbor-mac", "video.sh": "video.sh", "trust.sh": "trust.sh", "harbor_drv_video.so": d.isX86 ? "video-x86_64.so" : "video-arm64.so"])
         }
-        args += drives.flatMap { ["--drive", "\($0)"] }
+        args += (d.drives ?? []).enumerated().flatMap { ["--drive", "\(3 + $0.offset):\(Drives.id($0.element))"] }  // where spawnDetached puts `drives`
         let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, inherit: drives, env: ["DYLD_LIBRARY_PATH=\(d.gpu == true ? "\(bin.path)/windows:" : "")\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
         trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
@@ -563,7 +608,7 @@ public enum Desktops {
             guard let from = shared(from) else { trace("desktop \(d.name): \(from) is missing from the app"); continue }
             let to = file(d, "setup").appendingPathComponent(name)
             try? VM.copyIfChanged(from, to: to)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
+            lchmod(to.path, 0o755)  // a build may not have it so. Not of what a link leads to, which the desktop can make there
         }
     }
 
@@ -644,9 +689,8 @@ public enum Desktops {
 
     // MARK: Inside it
 
-    /// A key for this machine alone.
-    static func makeKey(_ d: Desktop) throws {
-        let key = file(d, "key")
+    /// A key for one machine alone.
+    static func makeKey(_ key: URL) throws {
         let out = Daemon.shell("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "harbor", "-f", key.path])
         guard FileManager.default.fileExists(atPath: key.path) else { throw VM.Failure("Could not make a key: \(out)") }
     }

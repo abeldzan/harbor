@@ -92,9 +92,11 @@ static void open_peers(void) {
 // On a network that isn't the Mac's, only the guest knows its address. It says it in each ARP packet.
 static void learn_address(const uint8_t *frame, size_t n) {
     static uint32_t last;
+    static uint8_t from[ETHER_ADDR_LEN];  // who said it
     const uint8_t *arp = frame + ETHER_HDR_LEN;
     if (n < ETHER_HDR_LEN + 28 || frame[12] != 8 || frame[13] != 6 || arp[2] != 8 || arp[3] != 0) return;
-    if (memcmp(arp + 8, own.mac, ETHER_ADDR_LEN)) return;  // of a machine inside it
+    // Of a machine inside it; or of the guest's own bridge, which then has the address instead of the card.
+    if (last && memcmp(arp + 8, own.mac, ETHER_ADDR_LEN) && memcmp(arp + 8, from, ETHER_ADDR_LEN)) return;
     uint32_t ip = address_at(arp + 14);
     if (!ip || ip == last || ip >> 16 == 0xa9fe) return;  // 0: it asks whether an address is free. 169.254: it got none
     char part[1024], text[INET_ADDRSTRLEN + 1];
@@ -103,11 +105,15 @@ static void learn_address(const uint8_t *frame, size_t n) {
     FILE *f = fopen(part, "w");
     if (!f) return;
     bool written = fprintf(f, "%s\n", inet_ntop(AF_INET, &a, text, sizeof text)) > 0;
-    if (fclose(f) == 0 && written && rename(part, own.address) == 0) last = ip;
+    if (fclose(f) == 0 && written && rename(part, own.address) == 0) {
+        last = ip;
+        memcpy(from, arp + 8, sizeof from);
+    }
 }
 
 // macOS gives the VM the address reserved for its card only if that's what it calls itself. Some systems (netplan's) go
-// by an identifier they made up: it's blanked out, and then the card's address counts.
+// by an identifier they made up: it's blanked out, and then the card's address counts. On the Mac's network too, where a
+// copy of a system calls itself the same, and a router could give both one address.
 static void ask_by_mac(uint8_t *frame, size_t n) {
     const uint8_t *ip = frame + ETHER_HDR_LEN;
     if (n < ETHER_HDR_LEN + 20 || frame[12] != 8 || frame[13] != 0 || ip[9] != IPPROTO_UDP) return;
@@ -130,8 +136,8 @@ static void *vmnet_from_vm(void *arg) {
     for (;;) {
         ssize_t n = recv(vmnet_fd, buf, sizeof buf, 0);
         if (n <= 0) continue;
-        if (!own.bridge) ask_by_mac((uint8_t *)buf, (size_t)n);
-        else if (own.address) learn_address((uint8_t *)buf, (size_t)n);
+        ask_by_mac((uint8_t *)buf, (size_t)n);
+        if (own.bridge && own.address) learn_address((uint8_t *)buf, (size_t)n);
         if (!known && n >= ETHER_HDR_LEN) {  // its first frame has the address that peers' frames are for
             memcpy(guest_mac, buf + ETHER_ADDR_LEN, sizeof guest_mac);
             open_peers();
@@ -195,6 +201,15 @@ static vmnet_return_t start_shared(struct vm_network net, dispatch_queue_t queue
 // Starts vmnet_iface on the network that the Mac's interface `name` is on.
 static vmnet_return_t start_bridged(const char *name, dispatch_queue_t queue) {
     __block vmnet_return_t started_status = VMNET_FAILURE;
+    // vmnet never answers about an interface that isn't there, such as an adapter that was unplugged.
+    __block bool there = false;
+    xpc_object_t shared = vmnet_copy_shared_interface_list();
+    if (shared) xpc_array_apply(shared, ^bool(size_t k, xpc_object_t v) {
+        (void)k;
+        const char *s = xpc_string_get_string_ptr(v);
+        return !(there = s && !strcmp(s, name));
+    });
+    if (!there) return VMNET_INVALID_ARGUMENT;
     xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_BRIDGED_MODE);
     xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, name);
@@ -205,7 +220,7 @@ static vmnet_return_t start_bridged(const char *name, dispatch_queue_t queue) {
         started_status = s;
         dispatch_semaphore_signal(started);
     });
-    if (vmnet_iface) dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    if (vmnet_iface) dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
     return started_status;
 }
 
