@@ -1,5 +1,5 @@
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index c2c9836..d14f2a0 100644
+index c2c9836..fbbe5c9 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
 @@ -56,6 +56,9 @@ struct InodeData {
@@ -39,7 +39,19 @@ index c2c9836..d14f2a0 100644
              InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
          };
  
-@@ -878,6 +892,10 @@ impl PassthroughFs {
+@@ -585,8 +599,9 @@ fn stat_xattr_common(
+         st.st_gid = gid;
+     }
+     if let Some(mode) = mode {
+-        if mode as u16 & libc::S_IFMT == 0 {
+-            st.st_mode = (st.st_mode & libc::S_IFMT) | mode as u16;
++        // A link stays one: the guest sets this mode, and one it calls a folder would be followed.
++        if mode as u16 & libc::S_IFMT == 0 || st.st_mode & libc::S_IFMT == libc::S_IFLNK {
++            st.st_mode = (st.st_mode & libc::S_IFMT) | (mode as u16 & !libc::S_IFMT);
+         } else {
+             st.st_mode = mode as u16;
+         }
+@@ -878,6 +893,10 @@ impl PassthroughFs {
              parent,
              name.to_string_lossy()
          );
@@ -50,7 +62,7 @@ index c2c9836..d14f2a0 100644
          let data = self
              .inodes
              .read()
-@@ -885,6 +903,9 @@ impl PassthroughFs {
+@@ -885,6 +904,9 @@ impl PassthroughFs {
              .get(&parent)
              .cloned()
              .ok_or_else(ebadf)?;
@@ -60,7 +72,7 @@ index c2c9836..d14f2a0 100644
  
          let cstr = CString::new(format!(
              "/.vol/{}/{}/{}",
-@@ -922,7 +943,7 @@ impl PassthroughFs {
+@@ -922,7 +944,7 @@ impl PassthroughFs {
              InodeHandle::Path(c_path) => unsafe {
                  libc::open(
                      c_path.as_ptr(),
@@ -69,7 +81,7 @@ index c2c9836..d14f2a0 100644
                  )
              },
              // Check if we have recently unlinked the inode and kept open a file descriptor to it.
-@@ -1168,6 +1189,7 @@ impl PassthroughFs {
+@@ -1168,6 +1190,7 @@ impl PassthroughFs {
          name: &CStr,
          flags: libc::c_int,
      ) -> io::Result<()> {
@@ -77,7 +89,7 @@ index c2c9836..d14f2a0 100644
          let ihandle = self.inode_to_handle(parent, true)?;
  
          let (fd, close_fd) = match ihandle {
-@@ -1403,7 +1425,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
+@@ -1403,7 +1426,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
  
      let tmp_mode = st.st_mode | libc::S_IWUSR;
      let ret = match file {
@@ -86,7 +98,7 @@ index c2c9836..d14f2a0 100644
          InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
      };
      if ret < 0 {
-@@ -1415,7 +1437,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
+@@ -1415,7 +1438,7 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
      let secctx_ret = do_set_secctx(file, &secctx, options);
  
      let ret = match file {
@@ -95,7 +107,7 @@ index c2c9836..d14f2a0 100644
          InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
      };
      if ret < 0 {
-@@ -1435,7 +1457,11 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
+@@ -1435,7 +1458,11 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
  fn remove_security_capability(file: &InodeHandle) {
      let ret = match file {
          InodeHandle::Path(path) => unsafe {
@@ -108,7 +120,7 @@ index c2c9836..d14f2a0 100644
          },
          InodeHandle::Fd(fd) => unsafe {
              libc::fremovexattr(*fd, SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
-@@ -1559,6 +1585,7 @@ impl FileSystem for PassthroughFs {
+@@ -1559,6 +1586,7 @@ impl FileSystem for PassthroughFs {
                  inode: fuse::ROOT_ID,
                  ino: st.st_ino,
                  dev: st.st_dev,
@@ -116,7 +128,7 @@ index c2c9836..d14f2a0 100644
                  refcount: AtomicU64::new(2),
                  unlinked_fd: AtomicI64::new(-1),
                  read_only_file: Mutex::new(Weak::new()),
-@@ -1661,6 +1688,7 @@ impl FileSystem for PassthroughFs {
+@@ -1661,6 +1689,7 @@ impl FileSystem for PassthroughFs {
                      inode,
                      ino: st.st_ino,
                      dev: st.st_dev,
@@ -124,7 +136,7 @@ index c2c9836..d14f2a0 100644
                      refcount: AtomicU64::new(1),
                      unlinked_fd: AtomicI64::new(-1),
                      read_only_file: Mutex::new(Weak::new()),
-@@ -2391,7 +2419,16 @@ impl FileSystem for PassthroughFs {
+@@ -2391,7 +2420,16 @@ impl FileSystem for PassthroughFs {
          let link_c_path = self.name_to_path(newparent, newname)?;
  
          // Safe because this doesn't modify any memory and we check the return value.
@@ -142,7 +154,7 @@ index c2c9836..d14f2a0 100644
          if res == 0 {
              self.lookup(ctx, newparent, newname)
          } else {
-@@ -2631,7 +2668,7 @@ impl FileSystem for PassthroughFs {
+@@ -2631,7 +2669,7 @@ impl FileSystem for PassthroughFs {
                      value.as_ptr() as *const libc::c_void,
                      value.len(),
                      0,
@@ -151,7 +163,7 @@ index c2c9836..d14f2a0 100644
                  )
              },
              InodeHandle::Fd(fd) => unsafe {
-@@ -2686,7 +2723,7 @@ impl FileSystem for PassthroughFs {
+@@ -2686,7 +2724,7 @@ impl FileSystem for PassthroughFs {
                          std::ptr::null_mut(),
                          size as libc::size_t,
                          0,
@@ -160,7 +172,7 @@ index c2c9836..d14f2a0 100644
                      )
                  } else {
                      libc::getxattr(
-@@ -2695,7 +2732,7 @@ impl FileSystem for PassthroughFs {
+@@ -2695,7 +2733,7 @@ impl FileSystem for PassthroughFs {
                          buf.as_mut_ptr() as *mut libc::c_void,
                          size as libc::size_t,
                          0,
@@ -169,7 +181,7 @@ index c2c9836..d14f2a0 100644
                      )
                  }
              },
-@@ -2747,7 +2784,7 @@ impl FileSystem for PassthroughFs {
+@@ -2747,7 +2785,7 @@ impl FileSystem for PassthroughFs {
                      c_path.as_ptr(),
                      buf.as_mut_ptr() as *mut libc::c_char,
                      512,
@@ -178,7 +190,7 @@ index c2c9836..d14f2a0 100644
                  )
              },
              InodeHandle::Fd(fd) => unsafe {
-@@ -2816,7 +2853,7 @@ impl FileSystem for PassthroughFs {
+@@ -2816,7 +2854,7 @@ impl FileSystem for PassthroughFs {
          // Safe because this doesn't modify any memory and we check the return value.
          let res = match self.inode_to_handle(inode, true)? {
              InodeHandle::Path(c_path) => unsafe {
@@ -187,7 +199,7 @@ index c2c9836..d14f2a0 100644
              },
              InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
          };
-@@ -3115,6 +3152,7 @@ mod tests {
+@@ -3115,6 +3153,7 @@ mod tests {
      use super::*;
      use crate::virtio::fs::read_only::PassthroughFsRo;
      use std::fs;
@@ -195,10 +207,28 @@ index c2c9836..d14f2a0 100644
      use std::path::PathBuf;
  
      const CTX: Context = Context {
-@@ -3177,6 +3215,67 @@ mod tests {
+@@ -3177,6 +3216,85 @@ mod tests {
          }
      }
  
++    #[test]
++    fn a_link_stays_one_whatever_mode_it_is_given() {
++        let share = Share::with_file("stays");
++        let outside = share.dir.with_extension("outside");
++        fs::create_dir_all(&outside).unwrap();
++        fs::write(outside.join("secret"), b"secret").unwrap();
++        std::os::unix::fs::symlink(&outside, share.dir.join("folder")).unwrap();
++        let folder = share.inode("folder");
++        let mut attr: bindings::stat64 = unsafe { std::mem::zeroed() };
++        attr.st_mode = libc::S_IFDIR | 0o755;
++        let _ = share.fs.setattr(CTX, folder, attr, None, SetattrValid::MODE);
++        share.fs.forget(CTX, folder, 1);
++
++        let folder = share.inode("folder");
++        assert!(share.fs.lookup(CTX, folder, c"secret").is_err());
++        fs::remove_dir_all(&outside).unwrap();
++    }
++
 +    #[test]
 +    fn a_link_never_leads_out_of_the_share() {
 +        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
