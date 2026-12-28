@@ -238,7 +238,7 @@ int main(int argc, char **argv) {
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
         if (!windows) video_start();  // Windows' driver doesn't use it
-        screen_add_devices(devices, windows, direct3d, width, height, dpi, refresh);
+        screen_add_devices(devices, windows, firmware, direct3d, width, height, dpi, refresh);
         // Windows has no driver for virtio sound, nor do all of Linux's kernels.
         void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);
         check("sound", err);

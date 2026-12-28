@@ -240,9 +240,12 @@ static void set_cursor(uint32_t s, const uint8_t *px, uint32_t w, uint32_t h, ui
 enum { ev_syn, ev_key, ev_rel, ev_abs };
 struct device { bool is_pointer; KrunInputEvent q[4096]; unsigned r, w; int p[2]; pthread_mutex_t m; };
 static struct device keyboard = {.m = PTHREAD_MUTEX_INITIALIZER}, mouse = {.is_pointer = true, .m = PTHREAD_MUTEX_INITIALIZER};
-// The movement has a mouse of its own: Windows' driver takes a device that both points and moves for a touch screen, and
-// Linux's Xorg ignores where one points.
+// Windows' driver takes a device that both points and moves for a touch screen, and Linux's Xorg ignores where one points.
+// So the movement has a mouse of its own in Windows and systems from an ISO. Harbor's own have Wayland and one mouse, whose
+// events stay in order: in Omarchy, the app sends how far the mouse went and then where it is each time.
+// shortcut: with two, those may come in either order, delay the place if a pointer ends up beside the Mac's
 static struct device moving = {.is_pointer = true, .m = PTHREAD_MUTEX_INITIALIZER};
+static bool apart;
 
 static void push(struct device *d, const KrunInputEvent *e, unsigned n) {
     pthread_mutex_lock(&d->m);
@@ -283,7 +286,7 @@ static uint8_t codes(struct device *d, uint8_t type, uint8_t *b) {
     if (type == ev_key) { b[34] = 31; return 35; }            // BTN_LEFT, RIGHT, MIDDLE, SIDE, EXTRA
     if (d == &moving) { b[0] = 3; return type == ev_rel; }    // REL_X, REL_Y
     if (type == ev_rel && windows) { b[0] = 0x40; b[1] = 1; return 2; }  // wheels
-    if (type == ev_rel) { b[0] = 0x40; b[1] = 0x19; return 2; }  // and their high-resolution kind
+    if (type == ev_rel) { b[0] = apart ? 0x40 : 0x43; b[1] = 0x19; return 2; }  // REL_X, REL_Y, wheels, and their high-resolution kind
     if (type == ev_abs) { b[0] = 3; return 1; }               // ABS_X, ABS_Y
     return 0;
 }
@@ -336,7 +339,7 @@ static void handle(int from, struct screen_message m, void *payload) {
     case screen_key: press(m.v[0], m.v[1]); break;
     case screen_release: release_keys(); break;
     case screen_move: PUSH(&mouse, {ev_abs, 0, MAX(0, MIN(32767, m.v[0]))}, {ev_abs, 1, MAX(0, MIN(32767, m.v[1]))}); break;
-    case screen_nudge: PUSH(&moving, {ev_rel, 0, m.v[0]}, {ev_rel, 1, m.v[1]}); break;
+    case screen_nudge: PUSH(apart ? &moving : &mouse, {ev_rel, 0, m.v[0]}, {ev_rel, 1, m.v[1]}); break;
     case screen_button: click(m.v[0], m.v[1]); break;
     case screen_scroll:
         if (windows) { scroll_notches(m.v[0], m.v[1]); break; }
@@ -454,14 +457,14 @@ static void fit_windows(void) {
     });
 }
 
-void screen_add_devices(void *devices, bool is_windows, bool direct3d, int w, int h, int dpi, int refresh) {
+void screen_add_devices(void *devices, bool is_windows, bool firmware, bool direct3d, int w, int h, int dpi, int refresh) {
     monitor.width = w; monitor.height = h; monitor.dpi = dpi; monitor.refresh = refresh;
-    windows = is_windows;
+    windows = is_windows; apart = firmware;
     if (windows) fit_windows();
     krun_set_boot_screen(show_boot);
     add_gpu(devices, direct3d);
     static const KrunInputBackendVtable input = KRUN_VTABLE(KrunInputBackendVtable, .device_name = device_name, .serial_number = nothing, .device_ids = ids,
         .event_capabilities = capabilities, .abs_info = axis, .properties = nothing, .create_event_source = events);
     struct device *all[] = {&keyboard, &mouse, &moving};
-    for (int k = 0; k < 3; k++) krun_device_manager_add(devices, krun_input_device_new(krun_vtable_handle_new(KRUN_INPUT_BACKEND_TYPE_TAG, &input, all[k])));
+    for (int k = 0; k < (apart ? 3 : 2); k++) krun_device_manager_add(devices, krun_input_device_new(krun_vtable_handle_new(KRUN_INPUT_BACKEND_TYPE_TAG, &input, all[k])));
 }
