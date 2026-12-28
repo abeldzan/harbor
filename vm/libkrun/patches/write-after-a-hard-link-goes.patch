@@ -1,0 +1,79 @@
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index d14f2a0..309b8c7 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -1157,6 +1157,11 @@ impl PassthroughFs {
+ 
+     fn store_unlinked_fd(&self, ctx: &Context, unlinked_fd: RawFd) -> io::Result<bool> {
+         let st = fstat(ctx, self.cfg.ownership(), unlinked_fd, true)?;
++        // A file with another name left is still reached by its path, also to write to it, which
++        // this descriptor can't. A folder has only one name, and counts 2 links without it too.
++        if st.st_nlink > 0 && st.st_mode & libc::S_IFMT != libc::S_IFDIR {
++            return Ok(false);
++        }
+         let altkey = InodeAltKey {
+             ino: st.st_ino,
+             dev: st.st_dev,
+@@ -3329,6 +3334,62 @@ mod tests {
+         assert_eq!(types, expected);
+     }
+ 
++    #[test]
++    fn a_file_is_written_after_one_of_its_names_goes() {
++        let share = Share::with_file("first");
++        let file = share.inode("first");
++        let write = |bytes: &[u8]| {
++            let handle = share.open(file, libc::O_WRONLY);
++            let data = share.fs.handles.read().unwrap()[&handle].clone();
++            let mut out = &*data.file.read().unwrap();
++            io::Write::write_all(&mut out, bytes)
++        };
++        let truncate = |size| {
++            let mut attr: bindings::stat64 = unsafe { std::mem::zeroed() };
++            attr.st_size = size;
++            share.fs.setattr(CTX, file, attr, None, SetattrValid::SIZE)
++        };
++
++        share.fs.link(CTX, file, fuse::ROOT_ID, c"second").unwrap();
++        share.fs.unlink(CTX, fuse::ROOT_ID, c"second").unwrap();
++        write(b"written").unwrap();
++        assert_eq!(truncate(3).unwrap().0.st_size, 3);
++
++        share.fs.link(CTX, file, fuse::ROOT_ID, c"second").unwrap();
++        fs::write(share.dir.join("new"), b"new").unwrap();
++        share
++            .fs
++            .rename(CTX, fuse::ROOT_ID, c"new", fuse::ROOT_ID, c"second", 0)
++            .unwrap();
++        write(b"again").unwrap();
++        assert_eq!(truncate(2).unwrap().0.st_size, 2);
++        assert_eq!(fs::read(share.dir.join("first")).unwrap(), b"ag");
++        assert_eq!(fs::read(share.dir.join("second")).unwrap(), b"new");
++
++        // Without a name, only the descriptor kept for it leads to it.
++        share.fs.unlink(CTX, fuse::ROOT_ID, c"first").unwrap();
++        let (st, _) = share.fs.getattr(CTX, file, None).unwrap();
++        assert_eq!((st.st_size, st.st_nlink), (2, 0));
++    }
++
++    #[test]
++    fn a_folder_is_there_after_its_name_goes() {
++        let share = Share::with_file("file");
++        for name in ["removed", "replaced", "new"] {
++            fs::create_dir(share.dir.join(name)).unwrap();
++        }
++        let (removed, replaced) = (share.inode("removed"), share.inode("replaced"));
++
++        share.fs.rmdir(CTX, fuse::ROOT_ID, c"removed").unwrap();
++        share
++            .fs
++            .rename(CTX, fuse::ROOT_ID, c"new", fuse::ROOT_ID, c"replaced", 0)
++            .unwrap();
++        for folder in [removed, replaced] {
++            share.fs.getattr(CTX, folder, None).unwrap();
++        }
++    }
++
+     #[test]
+     fn read_only_handles_of_one_inode_share_a_host_file() {
+         let share = Share::with_file("shared");
