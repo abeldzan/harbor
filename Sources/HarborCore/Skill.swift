@@ -133,6 +133,7 @@ public enum Skill {
         |---|---|
         | A machine | its own path, `/Users/...` or `/Volumes/...`, unless made with `files: false` |
         | A Linux desktop | `/media/USER/Mac/FOLDER`, once shared; the file manager shows it in the drive Mac |
+        | One from the user's ISO | `/mnt/FOLDER`, once shared and after `sudo mount -t virtiofs Mac /mnt` in it |
         | A Windows desktop | `Z:\FOLDER`, once shared; File Explorer shows it in This PC, in the drive Mac (Z:) |
         | A container | where its `-v` or compose `volumes` put it |
 
@@ -155,7 +156,8 @@ public enum Skill {
 
         A desktop is a VM with a screen: Ubuntu or Fedora (GNOME), CachyOS (KDE), Omarchy (Hyprland), or Windows 11.
         Start it with `start` first. In a Linux desktop, `run` executes commands as its user, which is faster and surer than
-        clicking: use the screen for what only the screen shows. Windows takes no commands, only the screen.
+        clicking: use the screen for what only the screen shows. Windows takes no commands, only the screen. So does a system
+        the user installed from an ISO (`"desktop": "iso"` in `list`), unless it has an SSH server.
 
         Work the screen as a person does, in a loop:
 

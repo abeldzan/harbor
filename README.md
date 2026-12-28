@@ -36,6 +36,8 @@ you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
   your Mac's files. systemd runs them (all but Alpine, and sandboxes without your files), so services you enable start with the machine.
 - **[Linux desktops](https://harbor.abeldzan.dev/guide/desktops/)**: Ubuntu or Fedora (GNOME), CachyOS (KDE) or Omarchy (Hyprland), each a VM of
   its own, drawn by the Mac's GPU, for ARM or x86.
+- **[Your own ISO](https://harbor.abeldzan.dev/guide/desktops/#your-own-iso)**: any Linux for ARM, such as a NAS system, with an address on your
+  home network, your external drives, and a start by itself. One file moves it to another Mac.
 - **[Windows 11](https://harbor.abeldzan.dev/guide/desktops/)**: Windows 11 Pro for ARM. Harbor downloads it from Microsoft and installs it by
   itself. It needs a licence of your own, and has sound, a shared clipboard and shared folders, but no 3D yet.
 - **[AI agents](https://harbor.abeldzan.dev/guide/agents/)**: `hb mcp` lets Claude Code, Cursor, Codex and other agents manage machines and

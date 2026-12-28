@@ -6,7 +6,7 @@
 // screen.m: what Linux draws, for the app to show, and the app's input. vm.m: the VM itself.
 bool screen_start(const char *name, const char *socket_path);
 /// `devices` is either kind of device manager. `direct3d`: Windows has Harbor's GPU driver.
-void screen_add_devices(void *devices, bool pci, bool direct3d, int width, int height, int dpi, int refresh);
+void screen_add_devices(void *devices, bool windows, bool direct3d, int width, int height, int dpi, int refresh);
 void video_start(void);  // video.m: decodes and encodes Linux's video
 /// The console port of Linux's SPICE agent: ends of pipes for libkrun.
 bool agent_start(int *guest_reads, int *guest_writes);
@@ -34,10 +34,11 @@ struct host_video {
 };
 bool krun_gpu_set_host_video(struct host_video video);     // before the VM starts
 bool krun_gpu_displays_changed(void);                      // Linux asks for display_info again
-// Windows' balloon: how many pages of 4 KiB the guest should give back, and what it says, by VIRTIO_BALLOON_S_* tag
+// The balloon of a system that doesn't give memory back by itself: how many pages of 4 KiB the guest should give back, and what it says, by VIRTIO_BALLOON_S_* tag
 // (UINT64_MAX for none) with the pages it had given then. Both false until its driver starts.
 bool krun_balloon_set_target(uint32_t pages);
 bool krun_balloon_stats(uint64_t *stats, size_t count, uint32_t *pages);
+void krun_balloon_deflate_on_oom(void);  // before its device is made: Linux takes pages back rather than stop programs
 void *krun_snd_device_new(KrunError *err);
 // A shared folder of links, each of which the guest sees as what it points to.
 KrunResult krun_fs_device_set_root_links(KrunFsDevice handle, bool root_links, KrunError *err);

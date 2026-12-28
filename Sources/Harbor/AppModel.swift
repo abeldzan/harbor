@@ -222,15 +222,43 @@ final class AppModel {
             try await Desktops.start(d)
         }
     }
+    func eject(_ d: Desktop) { act("desktop:\(d.name)") { try Desktops.eject(d) } }
+    func export(_ d: Desktop) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(d.name).\(Desktops.copyExtension)"
+        panel.message = "\(d.name) with its disk, to keep or to import in Harbor on another Mac. Whoever has the file can read what's on the disk."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        act("desktop:\(d.name)") { try await Desktops.export(d, to: url) }
+    }
+    func importDesktop() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: Desktops.copyExtension)!]
+        panel.message = "Choose a machine that Harbor exported."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let base = url.deletingPathExtension().lastPathComponent.lowercased()
+        // Its file's name, so that a second copy of one is a matter of naming the file.
+        let name = Desktops.isValidName(base) ? base : nil
+        act("import:\(url.path)") { try await Desktops.importCopy(url, name: name) }
+    }
     func remove(_ d: Desktop) {
         deselect(.machines, "desktop:\(d.name)")
         act("desktop:\(d.name)") { try await Desktops.delete(d) }
     }
 
-    /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
     func createDesktop(_ name: String, _ system: Desktops.System, password: String, memoryGiB: Int, diskGiB: Int, x86: Bool, gpu: Bool) {
+        makeDesktop(name, logo: system.logo) {
+            try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: x86, gpu: gpu, progress: $0)
+        }
+    }
+
+    func createDesktop(_ name: String, iso: URL, memoryGiB: Int, diskGiB: Int) {
+        makeDesktop(name, logo: Desktops.ownISO.logo) { try await Desktops.create(name: name, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, progress: $0) }
+    }
+
+    /// Makes a desktop, which takes minutes: its row shows how far it is, and its screen the installer.
+    private func makeDesktop(_ name: String, logo: String, _ make: @escaping @Sendable (@escaping @Sendable (String) -> Void) async throws -> Void) {
         desktopProgress[name] = "Preparing"
-        pendingLogos[name] = system.logo
+        pendingLogos[name] = logo
         Task {
             // The installer says what it's doing in a file.
             let watch = Task {
@@ -246,7 +274,7 @@ final class AppModel {
                 }
             }
             do {
-                try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: x86, gpu: gpu) { line in
+                try await make { line in
                     Task { @MainActor in if self.desktopProgress[name] != nil { self.desktopProgress[name] = line } }
                 }
             } catch { self.error = String(describing: error) }

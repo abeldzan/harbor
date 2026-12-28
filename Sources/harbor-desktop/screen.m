@@ -426,7 +426,7 @@ static KrunDisplayContext context(void *i, KrunError *err) {
     return krun_vtable_handle_new(KRUN_DISPLAY_CONTEXT_TYPE_TAG, &v, NULL);
 }
 
-static void add_gpu(void *devices, bool pci, bool direct3d) {
+static void add_gpu(void *devices, bool direct3d) {
     krun_gpu_set_host_screen((struct host_screen){present_memory, release_memory, set_cursor});
     KrunError err = NULL;
     if (direct3d) {
@@ -436,7 +436,7 @@ static void add_gpu(void *devices, bool pci, bool direct3d) {
     KrunGpuDevice card = krun_gpu_device_new(direct3d ? KRUN_GPU_CAPSET_NEPTUNE : KRUN_GPU_CAPSET_VENUS, &err);
     check("gpu", err);
     // Only the 3D driver uses shared memory, which makes all of Windows' memory be mapped in 4 KiB pages.
-    if (pci && !direct3d) krun_gpu_device_set_shm_size(card, 0);
+    if (windows && !direct3d) krun_gpu_device_set_shm_size(card, 0);
     static const KrunDisplayBackendVtable display = KRUN_VTABLE(KrunDisplayBackendVtable, .max_displays = one_display, .features = features, .create_context = context);
     krun_gpu_device_set_display_backend(card, krun_vtable_handle_new(KRUN_DISPLAY_BACKEND_TYPE_TAG, &display, NULL));
     krun_device_manager_add(devices, card);
@@ -453,12 +453,12 @@ static void fit_windows(void) {
     });
 }
 
-void screen_add_devices(void *devices, bool pci, bool direct3d, int w, int h, int dpi, int refresh) {
+void screen_add_devices(void *devices, bool is_windows, bool direct3d, int w, int h, int dpi, int refresh) {
     monitor.width = w; monitor.height = h; monitor.dpi = dpi; monitor.refresh = refresh;
-    windows = pci;
+    windows = is_windows;
     if (windows) fit_windows();
     krun_set_boot_screen(show_boot);
-    add_gpu(devices, pci, direct3d);
+    add_gpu(devices, direct3d);
     static const KrunInputBackendVtable input = KRUN_VTABLE(KrunInputBackendVtable, .device_name = device_name, .serial_number = nothing, .device_ids = ids,
         .event_capabilities = capabilities, .abs_info = axis, .properties = nothing, .create_event_source = events);
     struct device *all[] = {&keyboard, &mouse, &moving};

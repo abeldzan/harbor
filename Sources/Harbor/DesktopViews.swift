@@ -32,8 +32,9 @@ struct DesktopRow: View {
             }
             Divider()
             Button("Copy Domain") { copy(d.domain) }
-            Button("Copy IP Address") { copy(d.address) }
+            Button("Copy IP Address") { copy(d.address) }.disabled(d.address.isEmpty)
             Divider()
+            Button("Export…") { model.export(d) }.disabled(state != .stopped).help(state == .stopped ? "" : "Shut it down to export it")
             Button("Rename…", action: onRename).disabled(state != .stopped).help(state == .stopped ? "" : "Shut it down to rename it")
             Button("Delete…", role: .destructive, action: onDelete)
         }
@@ -56,7 +57,7 @@ struct DesktopBadge: View {
 
     var body: some View {
         ImageBadge(image: Desktops.systems.first { $0.id == desktop.system }?.logo ?? desktop.system, size: size, dim: !state.isOn,
-                   dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer", isSystem: true)
+                   dot: state == .running && size == Metrics.rowIcon ? .green : nil, symbol: "desktopcomputer", isSystem: !desktop.isISO)
     }
 }
 
@@ -71,7 +72,7 @@ struct DesktopDetail: View {
         Group {
             switch model.desktopTab {
             case .info, .settings: DesktopSettings(desktop: d, state: state)
-            case .terminal where !d.isWindows:
+            case .terminal where d.takesCommands:
                 if state == .running {
                     ProcessTerminal(title: d.name) { await Desktops.waitUntilUp(d) ? Desktops.shell(d) : nil }
                         .padding(.leading, 8)
@@ -94,7 +95,7 @@ struct DesktopDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.desktopTab, tabs: d.isWindows ? [.screen, .settings] : [.screen, .settings, .terminal])
+                SegmentedTabs(selection: $model.desktopTab, tabs: d.takesCommands ? [.screen, .settings, .terminal] : [.screen, .settings])
             }
             ToolbarItemGroup {
                 if model.isBusy(d) {
@@ -191,6 +192,9 @@ struct DesktopSettings: View {
     let desktop: Desktop
     let state: Desktops.State
     @State private var changed = false
+    /// The drives to choose from, while the question is there.
+    @State private var drives: [Drive]?
+    @State private var bridges: [(id: String, name: String)] = []
 
     var body: some View {
         let d = desktop
@@ -211,6 +215,69 @@ struct DesktopSettings: View {
                 if state != .stopped { restartNote }
             }
             Section {
+                Toggle("Start when Harbor opens", isOn: .init(get: { d.autostart == true }, set: { on in change { $0.autostart = on ? true : nil } }))
+            } footer: {
+                Text("That's when you log in, if Open at login is on in Harbor's settings. To have \(d.name) back after a power cut without you there, the Mac also has to log in by itself (System Settings, Users & Groups).")
+            }
+            Section {
+                Picker("Network", selection: setting(\.bridge)) {
+                    Text("Behind this Mac").tag(String?.none)
+                    ForEach(bridges, id: \.id) { Text("Your network, by \($0.name)").tag(String?.some($0.id)) }
+                    if let b = d.bridge, !bridges.contains(where: { $0.id == b }) { Text("Your network, by \(b) (not there now)").tag(String?.some(b)) }
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(d.bridge == nil ? "Only this Mac reaches it. On your network, your router gives it an address of its own and every device there reaches it."
+                         : "Your router gives it an address of its own, and every device on your network reaches it, so set good passwords in it. Containers' names and host.harbor.local don't work in it.")
+                    if state != .stopped { restartNote }
+                }
+            }
+            Section {
+                ForEach(d.drives ?? [], id: \.self) { drive in
+                    HStack {
+                        Image(systemName: "externaldrive").foregroundStyle(.secondary)
+                        VStack(alignment: .leading) {
+                            Text(drive.name)
+                            Text("\(drive.size), \(drive.serial)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                        Spacer()
+                        Button { change(restart: true) { $0.drives?.removeAll { $0 == drive } } } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless)
+                            .help("Take \(drive.name) away from \(d.name)")
+                            .accessibilityLabel("Take \(drive.name) away from \(d.name)")
+                    }
+                }
+                Button("Add a Drive…") {
+                    let taken = Set(model.desktops.flatMap { $0.drives ?? [] })
+                    Task { drives = await Task.detached { Drives.list().filter { !taken.contains($0) } }.value }
+                }
+            } header: {
+                Text("Drives")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("External drives \(d.name) has whole and for itself, such as a NAS's hard drives. macOS asks for an administrator's password each time it starts with one, also when it starts by itself.")
+                    if state != .stopped { restartNote }
+                }
+            }
+            .confirmationDialog(drives?.isEmpty == true ? "No drive to add" : "Which drive should \(d.name) have?", isPresented: .init(get: { drives != nil }, set: { if !$0 { drives = nil } }), presenting: drives) { found in
+                ForEach(found, id: \.self) { drive in
+                    Button("\(drive.name) (\(drive.size))") { change(restart: true) { $0.drives = ($0.drives ?? []) + [drive] } }
+                }
+            } message: { found in
+                Text(found.isEmpty ? "Connect an external drive that no other machine has. Drives that don't tell their serial number, or have sectors of 4096 bytes, can't be used."
+                     : "\(d.name) gets the whole drive, and can erase what's on it. While \(d.name) runs, the Mac can't use the drive.")
+            }
+            if d.isISO {
+                if Desktops.hasISO(d) {
+                    Section {
+                        LabeledContent("ISO", value: d.systemName)
+                        Button("Eject") { model.eject(d) }.disabled(state != .stopped || model.isBusy(d))
+                    } footer: {
+                        Text("\(d.name) starts from it until a system is on its disk. Once that's done, shut \(d.name) down and eject it.")
+                    }
+                }
+            }
+            Section {
                 ForEach(Desktops.shareTags(d), id: \.path) { share in
                     HStack {
                         Image(systemName: "folder").foregroundStyle(.secondary)
@@ -229,13 +296,25 @@ struct DesktopSettings: View {
             } header: {
                 Text("Shared Folders")
             } footer: {
-                Text("Only the folders here are shared, and \(d.name) has them as soon as they are. \(d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC" : "Files in Linux shows them in the drive Mac").")
+                Text("Only the folders here are shared, and \(d.name) has them as soon as they are. \(d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC" : d.isISO ? "The first command below shows them in it" : "Files in Linux shows them in the drive Mac").")
+            }
+            if d.isISO {
+                Section {
+                    command("See the shared folders", Desktops.mountShares)
+                    command("Use the Mac's video hardware", Desktops.installVideo)
+                } header: {
+                    Text("To Run in Its Terminal")
+                } footer: {
+                    Text("Harbor didn't set this system up, so these are up to you. The second gives programs that use VA-API the Mac's decoder and encoder for H.264 and HEVC, and its decoder for VP9 and, on M3 and later, AV1.")
+                }
             }
             Section {
                 LabeledContent("Status", value: status)
                 LabeledContent("Domain") { Text(d.domain).textSelection(.enabled) }
-                LabeledContent("IP") { Text(d.address).monospacedDigit().textSelection(.enabled) }
-                LabeledContent("User") { Text(d.user).textSelection(.enabled) }
+                LabeledContent("IP") {
+                    if d.address.isEmpty { Text(state == .running ? "Waiting for your router" : "Your router gives it one") } else { Text(d.address).monospacedDigit().textSelection(.enabled) }
+                }
+                if !d.user.isEmpty { LabeledContent("User") { Text(d.user).textSelection(.enabled) } }
                 LabeledContent("Architecture", value: d.isX86 ? "x86-64, emulated (slower than native)" : "arm64")
                 if d.isWindows { LabeledContent("Graphics", value: d.gpu == true ? "The Mac's GPU (Windows runs in test mode)" : "No GPU") }
                 LabeledContent("Disk") {
@@ -247,6 +326,19 @@ struct DesktopSettings: View {
             }
         }
         .formStyle(.grouped)
+        .task { bridges = await Task.detached { Desktops.bridges() }.value }
+    }
+
+    private func command(_ title: String, _ line: String) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Text(line).font(.caption.monospaced()).lineLimit(1).truncationMode(.tail).textSelection(.enabled).help(line)
+                Button { copy(line) } label: { Image(systemName: "doc.on.doc") }
+                    .buttonStyle(.borderless)
+                    .help("Copy the command")
+                    .accessibilityLabel("Copy the command")
+            }
+        }
     }
 
     @ViewBuilder var restartNote: some View {
@@ -259,20 +351,18 @@ struct DesktopSettings: View {
     }
 
     private func setting<T>(_ key: WritableKeyPath<Desktop, T>) -> Binding<T> {
-        Binding(get: { desktop[keyPath: key] }, set: {
-            var d = desktop
-            d[keyPath: key] = $0
-            model.save(d)
-            changed = true
-        })
+        Binding(get: { desktop[keyPath: key] }, set: { new in change(restart: true) { $0[keyPath: key] = new } })
     }
 
-    /// Not through `setting`: a desktop gets and loses folders while it runs.
-    private func setShares(_ paths: [String]) {
+    /// `restart`: it takes the change when it next starts.
+    private func change(restart: Bool = false, _ edit: (inout Desktop) -> Void) {
         var d = desktop
-        d.shares = paths.isEmpty ? nil : paths
+        edit(&d)
         model.save(d)
+        if restart { changed = true }
     }
+
+    private func setShares(_ paths: [String]) { change { $0.shares = paths.isEmpty ? nil : paths } }
 
     private func addFolders() {
         let panel = NSOpenPanel()

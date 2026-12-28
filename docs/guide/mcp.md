@@ -24,7 +24,7 @@ Each tool is an `hb` command run for the agent, so it sees what you would see in
 | `restart` | Restart a machine, container or pod | |
 | `delete` | Delete a machine or container. A machine's disk and snapshots go with it | |
 
-Windows desktops, and images without `sh`, can't run commands.
+Windows desktops, ones from your own ISO, and images without `sh`, can't run commands.
 
 ## Machines and sandboxes
 

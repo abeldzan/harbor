@@ -14,6 +14,8 @@ public enum Daemon {
         let network = [(subnet: VM.hostIP, prefix: VM.prefix, gateway: VM.hostIP)]
         dns.update(records: [:], networks: network)
 
+        // Not after the VM below, which they don't need: a server in one is up even if Docker isn't.
+        Task.detached { await Desktops.startAutomatic() }
         try await VM.start()
         let socket = try Relay.unix(Harbor.socketPath, to: Relay.docker)
         let ports = PortForwards()

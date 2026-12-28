@@ -96,7 +96,7 @@ public enum MCP {
         Tool(name: "run",
              description: "Run a shell command (sh -c) in a machine, container or pod, and return its output and exit status. "
                  + "In a machine it runs as the user, from their home, starting the machine if it's stopped. "
-                 + "Windows desktops and images without sh can't run commands.",
+                 + "Windows desktops, ones from the user's own ISO (list says iso) and images without sh can't run commands.",
              properties: ["name": nameProperty, "command": ["type": "string", "description": "The command, for sh -c."],
                           "timeout_seconds": ["type": "integer", "description": "Stop it after this long (default 120, at most 3600)."]],
              required: ["name", "command"], annotations: ["readOnlyHint": false, "destructiveHint": true, "openWorldHint": true]) { a in

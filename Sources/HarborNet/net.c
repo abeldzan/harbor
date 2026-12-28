@@ -89,6 +89,40 @@ static void open_peers(void) {
     pthread_create(&t, NULL, peers_to_vm, NULL);
 }
 
+// On a network that isn't the Mac's, only the guest knows its address. It says it in each ARP packet.
+static void learn_address(const uint8_t *frame, size_t n) {
+    static uint32_t last;
+    const uint8_t *arp = frame + ETHER_HDR_LEN;
+    if (n < ETHER_HDR_LEN + 28 || frame[12] != 8 || frame[13] != 6 || arp[2] != 8 || arp[3] != 0) return;
+    if (memcmp(arp + 8, own.mac, ETHER_ADDR_LEN)) return;  // of a machine inside it
+    uint32_t ip = address_at(arp + 14);
+    if (!ip || ip == last || ip >> 16 == 0xa9fe) return;  // 0: it asks whether an address is free. 169.254: it got none
+    char part[1024], text[INET_ADDRSTRLEN + 1];
+    struct in_addr a = {htonl(ip)};
+    snprintf(part, sizeof part, "%s.part", own.address);
+    FILE *f = fopen(part, "w");
+    if (!f) return;
+    bool written = fprintf(f, "%s\n", inet_ntop(AF_INET, &a, text, sizeof text)) > 0;
+    if (fclose(f) == 0 && written && rename(part, own.address) == 0) last = ip;
+}
+
+// macOS gives the VM the address reserved for its card only if that's what it calls itself. Some systems (netplan's) go
+// by an identifier they made up: it's blanked out, and then the card's address counts.
+static void ask_by_mac(uint8_t *frame, size_t n) {
+    const uint8_t *ip = frame + ETHER_HDR_LEN;
+    if (n < ETHER_HDR_LEN + 20 || frame[12] != 8 || frame[13] != 0 || ip[9] != IPPROTO_UDP) return;
+    size_t udp = ETHER_HDR_LEN + (ip[0] & 15) * 4, options = udp + 8 + 240;
+    if (n <= options || frame[udp + 2] != 0 || frame[udp + 3] != 67) return;
+    for (size_t k = options; k + 1 < n && frame[k] != 255; k += frame[k] ? 2 + (size_t)frame[k + 1] : 1) {
+        size_t size = 2 + (size_t)frame[k + 1];
+        if (frame[k] != 61 || k + size > n) continue;
+        if (size == 9 && frame[k + 2] == 1) return;  // Ethernet and its address
+        memset(frame + k, 0, size);
+        frame[udp + 6] = frame[udp + 7] = 0;  // no checksum
+        return;
+    }
+}
+
 static void *vmnet_from_vm(void *arg) {
     (void)arg;
     char buf[65536];
@@ -96,6 +130,8 @@ static void *vmnet_from_vm(void *arg) {
     for (;;) {
         ssize_t n = recv(vmnet_fd, buf, sizeof buf, 0);
         if (n <= 0) continue;
+        if (!own.bridge) ask_by_mac((uint8_t *)buf, (size_t)n);
+        else if (own.address) learn_address((uint8_t *)buf, (size_t)n);
         if (!known && n >= ETHER_HDR_LEN) {  // its first frame has the address that peers' frames are for
             memcpy(guest_mac, buf + ETHER_ADDR_LEN, sizeof guest_mac);
             open_peers();
@@ -128,13 +164,8 @@ static void vmnet_to_vm(void) {
 
 static void forward_signal(int sig) { kill(vm_pid, sig); }
 
-// Runs in the parent: starts the network on fd, waits for the VM to exit, stops the network, exits like the VM.
-static int vmnet_serve(struct vm_network net, int fd) {
-    vmnet_fd = fd;
-    own = net;
-    signal(SIGTERM, forward_signal);
-    signal(SIGINT, forward_signal);
-    signal(SIGHUP, forward_signal);
+// Starts vmnet_iface on a network of the VM's own, behind the Mac.
+static vmnet_return_t start_shared(struct vm_network net, dispatch_queue_t queue) {
     vmnet_return_t status;
     vmnet_network_configuration_ref config = vmnet_network_configuration_create(VMNET_SHARED_MODE, &status);
     if (config && vmnet_network_configuration_set_ipv4_subnet(config, &net.host, &net.mask) == VMNET_SUCCESS) {
@@ -147,22 +178,51 @@ static int vmnet_serve(struct vm_network net, int fd) {
         }
     }
     vmnet_network_ref network = config ? vmnet_network_create(config, &status) : NULL;
+    if (!network) return status;
     __block vmnet_return_t started_status = VMNET_FAILURE;
+    xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);  // the guest uses its own MAC
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    vmnet_iface = vmnet_interface_start_with_network(network, desc, queue, ^(vmnet_return_t s, xpc_object_t p) {
+        (void)p;
+        started_status = s;
+        dispatch_semaphore_signal(started);
+    });
+    if (vmnet_iface) dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    return started_status;
+}
+
+// Starts vmnet_iface on the network that the Mac's interface `name` is on.
+static vmnet_return_t start_bridged(const char *name, dispatch_queue_t queue) {
+    __block vmnet_return_t started_status = VMNET_FAILURE;
+    xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
+    xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, VMNET_BRIDGED_MODE);
+    xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, name);
+    xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    vmnet_iface = vmnet_start_interface(desc, queue, ^(vmnet_return_t s, xpc_object_t p) {
+        (void)p;
+        started_status = s;
+        dispatch_semaphore_signal(started);
+    });
+    if (vmnet_iface) dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+    return started_status;
+}
+
+// Runs in the parent: starts the network on fd, waits for the VM to exit, stops the network, exits like the VM.
+static int vmnet_serve(struct vm_network net, int fd) {
+    vmnet_fd = fd;
+    own = net;
+    if (net.bridge) own.peers = NULL;  // nor does it have the address that peers know it by
+    signal(SIGTERM, forward_signal);
+    signal(SIGINT, forward_signal);
+    signal(SIGHUP, forward_signal);
     dispatch_queue_t queue = dispatch_queue_create("harbor.vmnet", DISPATCH_QUEUE_SERIAL);
-    if (network) {
-        xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
-        xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);  // the guest uses its own MAC
-        dispatch_semaphore_t started = dispatch_semaphore_create(0);
-        vmnet_iface = vmnet_interface_start_with_network(network, desc, queue, ^(vmnet_return_t s, xpc_object_t p) {
-            (void)p;
-            started_status = s;
-            dispatch_semaphore_signal(started);
-        });
-        if (vmnet_iface) dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
-    }
-    if (!vmnet_iface || started_status != VMNET_SUCCESS) {
+    vmnet_return_t status = net.bridge ? start_bridged(net.bridge, queue) : start_shared(net, queue);
+    if (!vmnet_iface || status != VMNET_SUCCESS) {
         // 1001 on a subnet that worked before: an earlier VM on it was killed (kill -9) and macOS still holds it.
-        fprintf(stderr, "harbor-vm: vmnet network failed (%d)\n", network ? started_status : status);
+        if (net.bridge) fprintf(stderr, "harbor-vm: could not join the network %s is on (%d)\n", net.bridge, status);
+        else fprintf(stderr, "harbor-vm: vmnet network failed (%d)\n", status);
         kill(vm_pid, SIGKILL);
         waitpid(vm_pid, NULL, 0);
         return 3;
@@ -213,7 +273,7 @@ int vm_network_fork(struct vm_network net) {
     signal(SIGUSR1, power_button);
     int code = vmnet_serve(net, pair[0]);
     if (code == VM_RESTART && net.restart) {
-        for (int fd = 3; fd < getdtablesize() && fd < 1024; fd++) close(fd);
+        for (int fd = 3; fd < getdtablesize() && fd < 1024; fd++) if (fd > 63 || !(net.keep >> fd & 1)) close(fd);
         execv(net.restart[0], net.restart);
     }
     exit(code);

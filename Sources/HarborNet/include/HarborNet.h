@@ -1,4 +1,5 @@
-// A VM's network on the Mac: a vmnet interface (shared mode: NAT to the internet, reachable from the Mac).
+// A VM's network on the Mac: a vmnet interface (shared mode: NAT to the internet, reachable from the Mac; or bridged: on
+// the network the Mac is on, with an address of its own there).
 #pragma once
 #include <net/ethernet.h>
 #include <netinet/in.h>
@@ -11,6 +12,9 @@ struct vm_network {
     const struct ether_addr *mac;  // if set, macOS's DHCP and DNS servers serve the network, and give this MAC the address after the Mac's
     const char *peers;  // if set, a folder of sockets through which the container VM's network and the desktops' reach each other
     char *const *restart;  // if set, the command this process becomes when the VM exits with VM_RESTART
+    uint64_t keep;  // the descriptors `restart` keeps, a bit each: the drives it was given
+    const char *bridge;  // if set, the Mac's interface (en0) to join the network of, instead of all the above but `mac` and `restart`
+    const char *address;  // with `bridge`: the file that gets the guest's address there, once it's seen
 };
 
 /// Forks, so call it while the process has one thread. In the child, which becomes the VM, returns a datagram socket

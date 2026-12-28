@@ -1,5 +1,7 @@
 import CoreGraphics
 import Foundation
+import SystemConfiguration
+import vmnet
 
 /// A machine with a desktop, Linux or Windows: a VM of its own with a disk, a screen, a GPU, sound and an address on the Mac's side.
 public struct Desktop: Codable, Sendable, Hashable, Identifiable {
@@ -24,12 +26,37 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     /// installed before there was one, which don't have it.
     public var gpu: Bool? = nil
 
+    /// The name of the file it was installed from, if that was somebody's own ISO: Harbor knows nothing of the system in it.
+    public var iso: String? = nil
+    /// The Mac's interface (en0) whose network it's on, with an address of its own there. Missing: on its own, behind the Mac.
+    public var bridge: String? = nil { didSet { if bridge != nil, mac == nil { mac = Self.newMAC() } } }
+    /// Its network card's address, which has to be the only one on `bridge` and stay the same: routers go by it, and so do
+    /// the settings of some systems. Missing in those Harbor set up that were never on one: it's made from `net`.
+    var mac: String? = nil
+    /// Its address on `bridge`, which its router chose, once it's known. Only `Desktops.list` sets it.
+    public internal(set) var lan: String? = nil
+    /// The Mac's external drives it has for itself.
+    public var drives: [Drive]? = nil
+    /// Harbor starts it when it starts.
+    public var autostart: Bool? = nil
+
+    static func newMAC() -> String {
+        // x2: given out by nobody, so no other card has it.
+        (["52"] + (0..<5).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }).joined(separator: ":")
+    }
+
     public var isX86: Bool { x86 == true }
     public var isWindows: Bool { system == "windows" }
+    public var isISO: Bool { system == Desktops.ownISO.id }
+    /// It starts as a PC does, from its disk, rather than with Harbor's kernel.
+    var usesFirmware: Bool { isWindows || isISO }
+    /// Harbor can run commands in it.
+    public var takesCommands: Bool { !usesFirmware }
     public var id: String { name }
-    public var address: String { "10.88.\(net).2" }
+    /// Empty while it isn't known, which is only on `bridge`.
+    public var address: String { bridge == nil ? "10.88.\(net).2" : lan ?? "" }
     public var domain: String { "\(name).\(Harbor.domain)" }
-    public var systemName: String { Desktops.systems.first { $0.id == system }?.name ?? system }
+    public var systemName: String { iso ?? Desktops.systems.first { $0.id == system }?.name ?? system }
 }
 
 extension Desktop {
@@ -92,6 +119,9 @@ public enum Desktops {
         System(id: "windows", name: "Windows 11 Pro", detail: "for ARM", logo: "ghcr.io/microsoft/windows", downloads: (4_527_171_158, 0), minimumDiskGiB: 64),
     ]
 
+    /// Not one of `systems`, which Harbor downloads and sets up.
+    public static let ownISO = System(id: "iso", name: "Your Own ISO", detail: "Linux for ARM", logo: "", downloads: (0, 0), minimumDiskGiB: 8)
+
     public enum State: Sendable, Equatable {
         case stopped, running
         /// The system is being put on the disk: what it's doing now.
@@ -119,8 +149,11 @@ public enum Desktops {
 
     public static func list() -> [Desktop] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        return names.compactMap { try? JSONDecoder().decode(Desktop.self, from: Data(contentsOf: dir($0).appendingPathComponent("desktop.json"))) }
-            .sorted { $0.name < $1.name }
+        return names.compactMap { name in
+            guard var d = try? JSONDecoder().decode(Desktop.self, from: Data(contentsOf: dir(name).appendingPathComponent("desktop.json"))) else { return nil }
+            d.lan = d.bridge == nil ? nil : (try? String(contentsOf: file(d, "address"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return d
+        }.sorted { $0.name < $1.name }
     }
 
     public static func state(_ d: Desktop) -> State {
@@ -158,12 +191,12 @@ public enum Desktops {
 
     /// Their names for Harbor's DNS.
     static func dnsRecords() -> [String: [String]] {
-        Dictionary(uniqueKeysWithValues: list().filter { runningPID($0) != nil }.map { ($0.domain.lowercased(), [$0.address]) })
+        Dictionary(uniqueKeysWithValues: list().filter { !$0.address.isEmpty && runningPID($0) != nil }.map { ($0.domain.lowercased(), [$0.address]) })
     }
 
     /// Their networks, for Harbor's DNS.
     static func networks() -> [(subnet: String, prefix: Int, gateway: String)] {
-        list().map { ("10.88.\($0.net).0", 24, "10.88.\($0.net).1") }
+        list().filter { $0.bridge == nil }.map { ("10.88.\($0.net).0", 24, "10.88.\($0.net).1") }
     }
 
     /// A name also has to fit in a Unix socket's path (104 bytes) and a service name.
@@ -208,7 +241,11 @@ public enum Desktops {
     }
 
     /// Where the desktop has a shared folder.
-    public static func sharePlace(_ d: Desktop, _ tag: String) -> String { d.isWindows ? "Z:\\\(tag)" : "/media/\(d.user)/Mac/\(tag)" }
+    public static func sharePlace(_ d: Desktop, _ tag: String) -> String { d.isWindows ? "Z:\\\(tag)" : d.isISO ? "/mnt/\(tag)" : "/media/\(d.user)/Mac/\(tag)" }
+    /// What puts the shared folders at `sharePlace` in a system that Harbor didn't set up.
+    public static let mountShares = "sudo mount -t virtiofs Mac /mnt"
+    /// What has its programs use the Mac's media engine for video, as the desktops Harbor sets up do by themselves.
+    public static let installVideo = "sudo sh -c 'mkdir -p /run/harbor && mount -t virtiofs harbor /run/harbor && sh /run/harbor/video.sh; umount /run/harbor'"
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
@@ -246,6 +283,84 @@ public enum Desktops {
         try await readResult(d)
         guard state(d) == .stopped else { throw VM.Failure("\(system.name) was not installed: \(installerError(d))") }
         try await start(list().first { $0.name == name } ?? d)
+    }
+
+    static let installerISO = "install.iso"
+
+    /// Makes a desktop that starts from an ISO, whose installer then puts a system on its disk. Returns once it has
+    /// started. The ISO stays in it until `eject`: an installed disk goes first.
+    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, progress: @escaping @Sendable (String) -> Void) async throws {
+        guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: dir(name).path) else { throw VM.Failure("There already is a machine named \(name).") }
+        let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, mac: Desktop.newMAC())
+        do {
+            try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir(name).path)
+            try save(d)
+            progress("Copying the ISO")
+            try await Task.detached {
+                let copy = file(d, installerISO), disk = file(d, "disk.img")
+                try fm.copyItem(at: iso.resolvingSymlinksInPath(), to: copy)
+                try checkISO(copy, name: iso.lastPathComponent)
+                guard fm.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]), truncate(disk.path, off_t(max(diskGiB, ownISO.minimumDiskGiB)) << 30) == 0 else {
+                    throw VM.Failure("Could not make a disk of \(diskGiB) GB")
+                }
+                try WindowsSetup.makeVariables(at: file(d, "firmware-vars.fd"))
+                // Its installer is a program in it like any other: there is no state of it here.
+                try Data().write(to: file(d, "setup/installed"))
+            }.value
+        } catch {
+            try? fm.removeItem(at: dir(name))
+            throw error
+        }
+        progress("Starting")
+        try await launch(d, installing: nil)
+    }
+
+    /// Refuses what the firmware can't start, which would only show as an empty screen.
+    static func checkISO(_ file: URL, name: String) throws {
+        let data = try Data(contentsOf: file, options: .alwaysMapped)
+        // The file a PC's firmware starts, as every ISO that starts one has it: one name for each processor.
+        func has(_ loader: String) -> Bool { data.withUnsafeBytes { b in b.baseAddress.map { memmem($0, b.count, loader, loader.utf8.count) != nil } ?? false } }
+        if has("BOOTAA64") { return }
+        throw VM.Failure(has("BOOTX64") ? "\(name) is for Intel processors. This Mac needs the version for ARM (arm64 or aarch64)."
+                                        : "\(name) isn't an ISO that starts a computer with an ARM processor (arm64 or aarch64).")
+    }
+
+    /// Whether the ISO is still in it.
+    public static func hasISO(_ d: Desktop) -> Bool { FileManager.default.fileExists(atPath: file(d, installerISO).path) }
+    /// Takes the ISO out, once the system is on the disk.
+    public static func eject(_ d: Desktop) throws {
+        guard runningPID(d) == nil else { throw VM.Failure("Shut \(d.name) down to eject its ISO.") }
+        try FileManager.default.removeItem(at: file(d, installerISO))
+    }
+
+    /// The networks the Mac is on that a desktop can join, each by its interface.
+    public static func bridges() -> [(id: String, name: String)] {
+        guard let shared = vmnet_copy_shared_interface_list() else { return [] }
+        let usable = Set((0..<xpc_array_get_count(shared)).compactMap { xpc_array_get_string(shared, $0).map { String(cString: $0) } })
+        return ((SCNetworkInterfaceCopyAll() as? [SCNetworkInterface]) ?? []).compactMap { i in
+            guard let id = SCNetworkInterfaceGetBSDName(i) as String?, usable.contains(id) else { return nil }
+            return (id, SCNetworkInterfaceGetLocalizedDisplayName(i) as String? ?? id)
+        }
+    }
+
+    /// Starts those that start with Harbor. When it starts with the Mac, the network or a drive may take a while to be there.
+    static func startAutomatic() async {
+        await withTaskGroup(of: Void.self) { group in
+            for d in list() where d.autostart == true && state(d) == .stopped {
+                group.addTask {
+                    for k in 1...6 {
+                        do { return try await start(d) } catch {
+                            trace("desktop \(d.name): did not start by itself (\(k)): \(error)")
+                            if error is Drives.Refused { return }  // not to ask again and again
+                        }
+                        try? await Task.sleep(for: .seconds(10))
+                    }
+                }
+            }
+        }
     }
 
     /// Its settings, which it takes when it next starts.
@@ -358,12 +473,15 @@ public enum Desktops {
         try await launch(d, installing: nil)
     }
 
-    /// Shuts it down, or after half a minute stops its machine. Windows may be installing updates, so it gets ten.
+    /// Shuts it down, or after half a minute stops its machine. Windows may be installing updates, so it gets ten, and
+    /// a server has things to put away, so what's from an ISO gets two.
     public static func stop(_ d: Desktop) async {
         guard let pid = runningPID(d) else { return }
-        if state(d) != .running { kill(pid, SIGTERM) } else if d.isWindows { kill(pid, SIGUSR1) } else { _ = try? await run(d, "systemctl poweroff", timeout: 10) }
-        let patience = d.isWindows ? 6000 : 300
+        if state(d) != .running { kill(pid, SIGTERM) } else if d.usesFirmware { kill(pid, SIGUSR1) } else { _ = try? await run(d, "systemctl poweroff", timeout: 10) }
+        let patience = d.isWindows ? 6000 : d.isISO ? 1200 : 300
         for k in 0..<patience + 100 where runningPID(d) == pid {
+            // Again now and then: while it's still starting, nothing in it listens for the power button.
+            if d.isISO, k > 0, k < patience, k % 100 == 0 { kill(pid, SIGUSR1) }
             if k == patience { kill(pid, SIGTERM) }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -385,8 +503,11 @@ public enum Desktops {
     /// until the Mac restarts.
     static func launch(_ d: Desktop, installing image: URL?) async throws {
         var d = d, held: Set<Int> = []
+        // Once, as macOS asks for a password each time.
+        let wanted = d.drives ?? [], drives = try await Task.detached { try Drives.open(wanted) }.value
+        defer { drives.forEach { close($0) } }
         while true {
-            do { return try await launchOnce(d, installing: image) } catch {
+            do { return try await launchOnce(d, installing: image, drives: drives) } catch {
                 guard VM.tail(of: file(d, "vm.log")).contains("vmnet network failed (1001)"), held.count < 5 else { throw error }
                 held.insert(d.net)
                 d.net = try freeNetwork(besides: held)
@@ -395,43 +516,55 @@ public enum Desktops {
         }
     }
 
-    private static func launchOnce(_ d: Desktop, installing image: URL?) async throws {
+    private static func launchOnce(_ d: Desktop, installing image: URL?, drives: [Int32]) async throws {
         let bin = try installPrograms()
         try writeSSH(d)
-        for socket in ["screen.sock", "ssh.sock"] { try? FileManager.default.removeItem(at: file(d, socket)) }
+        for old in ["screen.sock", "ssh.sock", "address"] { try? FileManager.default.removeItem(at: file(d, old)) }
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
         var args = ["--name", d.name, "--dir", dir(d.name).path, "--cpus", "\(d.cpus)", "--memory", "\(d.memoryMiB)",
                     "--network", "10.88.\(d.net).1/24", "--peers", Harbor.run.path,
-                    "--mac", String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * macScale))",
+                    "--mac", d.mac ?? String(format: "5a:94:ef:e4:0d:%02x", d.net), "--dpi", "\(Int(110 * macScale))",
                     "--refresh", "\(Int(min(120, max(60, mode?.refreshRate ?? 60))))"]
-        if d.isWindows {
+        if let bridge = d.bridge { args += ["--bridge", bridge, "--address", file(d, "address").path] }
+        if d.usesFirmware {
             let firmware = root.appendingPathComponent("firmware.fd")
             try VM.copyIfChanged(WindowsSetup.files().appendingPathComponent("firmware.fd"), to: firmware)
             args += ["--firmware", firmware.path, "--firmware-vars", file(d, "firmware-vars.fd").path, image == nil ? "--disk" : "--install-disk", file(d, "disk.img").path]
             if image != nil { args += ["--disk", file(d, "installer.img").path] }
-            else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
+            else if d.isISO {
+                // The firmware starts the first it can: the disk, once there is a system on it, and drives only have files.
+                if hasISO(d) { args += ["--readonly-disk", file(d, installerISO).path] }
+                give(d, ["video.sh": "video.sh", "harbor_drv_video.so": "video-arm64.so"])  // for `installVideo`
+                args += ["--linux", "1", "--share", "harbor:\(file(d, "setup").path)", "--links", try linkShares(d, in: file(d, "shares")).path]
+            } else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)
             if FileManager.default.fileExists(atPath: HTTPS.authorityFile.path) { try VM.copyIfChanged(HTTPS.authorityFile, to: file(d, "setup/harbor-ca.crt")) }
             // What DesktopSetup.macNames runs: host.harbor.local's ports (vm/guest/harbor-mac.c), without which only what
             // listens on every address answers, and the video driver (vm/desktop/video), without which the CPU does video.
-            for (name, from) in [("harbor-mac", "harbor-mac"), ("video.sh", "video.sh"), ("trust.sh", "trust.sh"), ("harbor_drv_video.so", d.isX86 ? "video-x86_64.so" : "video-arm64.so")] {
-                guard let from = shared(from) else { trace("desktop \(d.name): \(from) is missing from the app"); continue }
-                let to = file(d, "setup").appendingPathComponent(name)
-                try? VM.copyIfChanged(from, to: to)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
-            }
+            give(d, ["harbor-mac": "harbor-mac", "video.sh": "video.sh", "trust.sh": "trust.sh", "harbor_drv_video.so": d.isX86 ? "video-x86_64.so" : "video-arm64.so"])
         }
-        let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, env: ["DYLD_LIBRARY_PATH=\(d.gpu == true ? "\(bin.path)/windows:" : "")\(bin.path)"])
+        args += drives.flatMap { ["--drive", "\($0)"] }
+        let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, inherit: drives, env: ["DYLD_LIBRARY_PATH=\(d.gpu == true ? "\(bin.path)/windows:" : "")\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
         trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
         for k in 0..<100 {
-            // Windows has no ssh.sock. Its screen is there before the network, which can still fail.
-            if FileManager.default.fileExists(atPath: file(d, d.isWindows ? "screen.sock" : "ssh.sock").path), !d.isWindows || k >= 10 { return }
+            // What starts from firmware has no ssh.sock. Its screen is there before the network, which can still fail.
+            if FileManager.default.fileExists(atPath: file(d, d.usesFirmware ? "screen.sock" : "ssh.sock").path), !d.usesFirmware || k >= 10 { return }
             if runningPID(d) == nil { throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))") }
             try await Task.sleep(for: .milliseconds(100))
         }
         throw VM.Failure("\(d.name) did not start: \(VM.tail(of: file(d, "vm.log")))")
+    }
+
+    /// Puts files of the app's in the folder that Linux has as "harbor".
+    private static func give(_ d: Desktop, _ files: [String: String]) {
+        for (name, from) in files {
+            guard let from = shared(from) else { trace("desktop \(d.name): \(from) is missing from the app"); continue }
+            let to = file(d, "setup").appendingPathComponent(name)
+            try? VM.copyIfChanged(from, to: to)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: to.path)  // a build may not have it so
+        }
     }
 
     private static func linuxArguments(_ d: Desktop, installing image: URL?) throws -> [String] {

@@ -378,11 +378,11 @@ public enum VM {
         trace("vm: started (pid \(pid), \(cpus) CPUs, up to \(memoryMiB) MiB)")
     }
 
-    static func spawnDetached(_ path: String, _ args: [String], log: String, env: [String]) throws -> pid_t {
+    static func spawnDetached(_ path: String, _ args: [String], log: String, inherit: [Int32] = [], env: [String]) throws -> pid_t {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
-        // CLOEXEC_DEFAULT: the VM inherits only stdin/out/err, not the caller's DNS and relay sockets.
+        // CLOEXEC_DEFAULT: the VM inherits only stdin/out/err and `inherit`, not the caller's DNS and relay sockets.
         // SETSIGMASK: Swift's threads block signals, and the VM would inherit that and never see a SIGTERM.
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK))
         var none = sigset_t()
@@ -394,6 +394,7 @@ public enum VM {
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_addopen(&actions, 1, log, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         posix_spawn_file_actions_adddup2(&actions, 1, 2)
+        for fd in inherit { posix_spawn_file_actions_addinherit_np(&actions, fd) }
         let argv = ([path] + args).map { strdup($0) } + [nil]
         let envp = (env + ["PATH=/usr/bin:/bin"]).map { strdup($0) } + [nil]
         defer { (argv + envp).forEach { free($0) } }

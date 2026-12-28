@@ -1,6 +1,6 @@
 ---
 title: Desktops
-description: Install Ubuntu, Fedora, CachyOS, Omarchy or Windows 11 with a full desktop, in a window on your Mac.
+description: Install Ubuntu, Fedora, CachyOS, Omarchy, Windows 11 or a Linux from your own ISO, such as a NAS, in a window on your Mac.
 ---
 A desktop is a Linux or Windows machine with a screen. Each one is a full VM with its own disk, sound and a network, and your Mac's GPU draws it.
 
@@ -41,6 +41,46 @@ Harbor downloads Windows 11 Pro from Microsoft and installs it. You bring your o
 Your Mac's GPU draws Windows through a driver that Microsoft hasn't signed yet, so Windows runs in **test mode**: it says so in a corner of the screen, and accepts other drivers Microsoft hasn't signed. To keep Windows' protection against those, make it without the GPU: add `--no-gpu`, or turn the GPU off in the New Machine sheet.
 
 `hb` can't run commands in Windows. It can [use its screen]({{ '/guide/hb/#a-desktops-screen' | relative_url }}).
+
+## Your own ISO
+
+Any Linux for ARM that starts from an ISO can be a desktop: a NAS system, a server, a distribution Harbor doesn't have. In the New Machine sheet, choose **Your Own ISO** as the system, and then the file. From the terminal:
+
+```sh
+hb new nas --iso ~/Downloads/nas-arm64.iso
+```
+
+It starts from the ISO, and you install the system on its screen, on the disk Harbor made for it (`/dev/vda`). Then shut it down and press **Eject** in its **Settings**.
+
+- The ISO has to be for ARM: its name mostly says `arm64` or `aarch64`. Harbor refuses one for Intel processors.
+- Harbor didn't set this system up, so `hb` can't run commands in it.
+- To see [folders you share](#use-it) in it, run `sudo mount -t virtiofs Mac /mnt` there.
+- To have its programs use your Mac's [media engine](#video), copy the command in **Settings** and run it there. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
+
+## Run a server
+
+These are in the **Settings** of every desktop, and make one that serves your home, such as a NAS.
+
+**Start when Harbor opens** starts it by itself. Turn on **Open at login** in Harbor's own settings too. To have it back after a power cut without you there, the Mac has to start and log in by itself: in System Settings, turn on **Start up automatically after a power failure** (Energy) and choose a user under **Automatically log in as** (Users & Groups), which needs FileVault to be off.
+
+**Network** puts it on your home network, by Ethernet or Wi-Fi. Your router then gives it an address of its own, and phones, TVs and other computers reach it there. **Settings** shows the address once it's known. While it's on your network:
+
+- Everyone on it reaches every port it opens, so set good passwords.
+- `NAME.harbor.local` works on your Mac only.
+- It can't use containers' names or `host.harbor.local`.
+
+**Drives** gives it whole external drives, such as a NAS's hard drives. It can format them, and while it runs your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Harbor knows a drive by its serial number and never takes another in its place; drives without one, or with sectors of 4096 bytes, can't be used.
+
+## Move one to another Mac
+
+Shut the desktop down, right-click it and choose **Export…**. You get one `.harbor` file, with its disk compressed. On the other Mac, press the import button above the list of machines. From the terminal:
+
+```sh
+hb export nas nas.harbor
+hb import nas.harbor
+```
+
+Whoever has the file can read what's on the disk. The imported one starts out with none of the first Mac's shared folders, drives and network, and its network card has a new address, so set these again.
 
 ## ARM or x86
 

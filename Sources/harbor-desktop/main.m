@@ -67,20 +67,31 @@ static void raise_priority(void) {
     }
 }
 
-// Windows' balloon driver gives memory back only when asked, unlike Linux's, which says what it frees: so this asks
-// it for what it doesn't use, except a little, and lets it have a lot at once as soon as it runs short of it.
-static void size_balloon(uint64_t ram) {
-    enum { memfree = 4 };  // VIRTIO_BALLOON_S_MEMFREE: Windows' available memory, its standby cache included
+static void add_network(void *devices, int fd, const uint8_t *mac) {
+    if (fd < 0) return;
+    KrunError err = NULL;
+    KrunNetDevice net = krun_net_device_new_unixgram_fd(KRUN_STR("net"), fd, mac, 0, 0, &err);
+    check("network", err);
+    krun_device_manager_add(devices, net);
+}
+
+// Windows' balloon driver gives memory back only when asked. Linux's says what it frees, but Linux keeps files it has read
+// for as long as it has room (Harbor's own kernel is told not to). So this asks for what they don't use, except a little,
+// and lets them have a lot at once as soon as they run short of it.
+static void size_balloon(uint64_t ram, bool windows) {
+    // VIRTIO_BALLOON_S_MEMFREE is Windows' available memory, its standby cache included; Linux's, its files included, is
+    // VIRTIO_BALLOON_S_AVAIL.
+    const int available = windows ? 4 : 6;
     // Windows' driver takes 400 MB a second out of its balloon, so this has to last while a program starts: with 512 MB,
     // Edge took twice as long to open.
     const int64_t keep = 768ll << 20, low = 512ll << 20;
     const int64_t page = 4096, most = (int64_t)ram - (2ll << 30), step = 512ll << 20, burst = 2ll << 30;
     int64_t target = 0;
     for (int calm = 0;; usleep(250000)) {
-        uint64_t stats[memfree + 1];
+        uint64_t stats[7];
         uint32_t pages;
-        if (!krun_balloon_stats(stats, memfree + 1, &pages) || stats[memfree] == UINT64_MAX) continue;
-        int64_t had = (int64_t)pages * page, spare = (int64_t)stats[memfree], want = target;
+        if (!krun_balloon_stats(stats, 7, &pages) || stats[available] == UINT64_MAX) continue;
+        int64_t had = (int64_t)pages * page, spare = (int64_t)stats[available], want = target;
         if (spare < low) {
             want = MIN(target, had - burst);
             calm = 0;
@@ -120,12 +131,13 @@ int main(int argc, char **argv) {
         }
         signal(SIGPIPE, SIG_IGN);
         signal(SIGUSR1, SIG_IGN);  // the power button
-        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0;
-        const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL, *peers = NULL;
+        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0, linux_iso = 0;
+        const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL, *peers = NULL, *bridge = NULL, *address = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
         const char *disk[8], *share[24], *links = NULL;
         bool readonly[8], install[8];
         int disks = 0, shares = 0;
+        uint64_t drives = 0;
         for (int i = 1; i < argc; i += 2) {
             const char *flag = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value) return fail(flag, -1);
@@ -140,10 +152,19 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--cmdline")) cmdline = value;
             else if ((!strcmp(flag, "--disk") || !strcmp(flag, "--readonly-disk") || !strcmp(flag, "--install-disk")) && disks < 8)
                 readonly[disks] = flag[2] == 'r', install[disks] = flag[2] == 'i', disk[disks++] = value;
+            else if (!strcmp(flag, "--drive") && disks < 8 && atoi(value) > 2 && atoi(value) < 64) {  // open already: only root may
+                char *path = NULL;
+                asprintf(&path, "/dev/fd/%d", atoi(value));
+                drives |= 1ull << atoi(value);
+                readonly[disks] = install[disks] = false, disk[disks++] = path;
+            }
             else if (!strcmp(flag, "--share") && shares < 24) share[shares++] = value;
             else if (!strcmp(flag, "--links")) links = value;
             else if (!strcmp(flag, "--network")) network = value;
             else if (!strcmp(flag, "--peers")) peers = value;
+            else if (!strcmp(flag, "--bridge")) bridge = value;
+            else if (!strcmp(flag, "--address")) address = value;
+            else if (!strcmp(flag, "--linux")) linux_iso = atoi(value);
             else if (!strcmp(flag, "--mac")) { struct ether_addr *m = ether_aton(value); if (!m) return fail(flag, -1); mac = *m; }
             else if (!strcmp(flag, "--size")) { if (sscanf(value, "%dx%d", &width, &height) != 2) return fail(flag, -1); }
             else if (!strcmp(flag, "--dpi")) dpi = atoi(value);
@@ -156,6 +177,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "usage: harbor-desktop --name NAME --dir DIR --kernel IMAGE | --firmware FILE --firmware-vars FILE --disk PATH [options]\n");
             return 2;
         }
+        const bool windows = firmware && !linux_iso;
         if (net_fd < 0) {
             // Two machines writing to one disk would destroy it. Held until this process ends.
             int lock = open([@(dir) stringByAppendingPathComponent:@"lock"].fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -174,7 +196,7 @@ int main(int argc, char **argv) {
             char **restart = calloc(argc + 1, sizeof *restart);
             memcpy(restart, argv, argc * sizeof *restart);
             restart[0] = path;
-            struct vm_network net = {.restart = restart, .peers = peers, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
+            struct vm_network net = {.restart = restart, .keep = drives, .bridge = bridge, .address = address, .peers = peers, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
             if (!net.mask.s_addr || inet_pton(AF_INET, host, &net.host) != 1) return fail("--network", -1);
             if ((net_fd = vm_network_fork(net)) < 0) return fail("network", errno);
             // The VM starts over as a program of its own: Apple's frameworks don't work in a forked child.
@@ -198,6 +220,7 @@ int main(int argc, char **argv) {
         krun_init_log(STDERR_FILENO, KRUN_LOG_LEVEL_ERROR, KRUN_LOG_STYLE_AUTO, KRUN_LOG_OPTIONS_NO_ENV, &err);
         check("log", err);
         void *devices = firmware ? krun_pci_device_manager_new() : krun_mmio_device_manager_new();
+        if (linux_iso) krun_balloon_deflate_on_oom();
         KrunBalloonDevice balloon = krun_balloon_device_new(&err);
         check("balloon", err);
         // Memory Linux frees goes back to macOS.
@@ -210,12 +233,14 @@ int main(int argc, char **argv) {
         shut_down = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
-        if (!firmware) video_start();  // Windows' driver doesn't use it
-        screen_add_devices(devices, firmware != NULL, direct3d, width, height, dpi, refresh);
-        // Windows has no driver for virtio sound.
+        if (!windows) video_start();  // Windows' driver doesn't use it
+        screen_add_devices(devices, windows, direct3d, width, height, dpi, refresh);
+        // Windows has no driver for virtio sound, nor do all of Linux's kernels.
         void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);
         check("sound", err);
         krun_device_manager_add(devices, sound);
+        // Linux names the card after its place, which a disk before it would change: it has more or fewer over time.
+        if (linux_iso) add_network(devices, net_fd, mac.octet);
         for (int k = 0; k < disks; k++) {
             char id[8];
             snprintf(id, sizeof id, "disk%d", k);
@@ -225,11 +250,7 @@ int main(int argc, char **argv) {
             if (install[k]) krun_block_device_set_sync_mode(d, KRUN_SYNC_MODE_NONE);
             krun_device_manager_add(devices, d);
         }
-        if (net_fd >= 0) {
-            KrunNetDevice net = krun_net_device_new_unixgram_fd(KRUN_STR("net"), net_fd, mac.octet, 0, 0, &err);
-            check("network", err);
-            krun_device_manager_add(devices, net);
-        }
+        if (!linux_iso) add_network(devices, net_fd, mac.octet);
         for (int k = 0; k < shares; k++) {
             const char *colon = strchr(share[k], ':');
             if (!colon) return fail("--share", -1);
@@ -250,7 +271,7 @@ int main(int argc, char **argv) {
             krun_device_manager_add(devices, fs);
         }
         unlink(file(@"ssh.sock"));
-        if (!firmware) {  // Windows' driver waits forever for this device to reset, which libkrun's can't.
+        if (!firmware) {  // Nothing answers in a system from an ISO, and Windows' driver waits forever for this device to reset, which libkrun's can't.
             KrunVsockDevice sockets = krun_vsock_device_new(3, 0, &err);
             check("vsock", err);
             krun_vsock_device_add_unix_port(sockets, 22, KRUN_PATH(file(@"ssh.sock")), true);
@@ -293,7 +314,7 @@ int main(int argc, char **argv) {
         [NSThread detachNewThreadWithBlock:^{
             for (;; sleep(1)) @autoreleasepool { raise_priority(); keep_clock(at); }
         }];
-        if (firmware) [NSThread detachNewThreadWithBlock:^{ size_balloon((uint64_t)memory << 20); }];
+        if (firmware) [NSThread detachNewThreadWithBlock:^{ size_balloon((uint64_t)memory << 20, windows); }];
         krun_vmm_run_and_exit(vm, &err);  // only returns on failure
         check("start", err);
         return 1;

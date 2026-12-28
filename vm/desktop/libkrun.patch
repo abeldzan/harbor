@@ -2545,14 +2545,14 @@ index 4188cc4..0fe23e1 100644
  pub mod pci;
  pub mod virtio;
 diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
-index 96a7ebf..a6d6b38 100644
+index 96a7ebf..525efb8 100644
 --- a/src/devices/src/virtio/balloon/device.rs
 +++ b/src/devices/src/virtio/balloon/device.rs
 @@ -1,9 +1,11 @@
  use std::cmp;
  use std::io::Write;
  use std::mem::size_of;
-+use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 +use std::sync::{Arc, Mutex};
  
  use utils::eventfd::EventFd;
@@ -2561,7 +2561,7 @@ index 96a7ebf..a6d6b38 100644
  
  use super::super::{
      ActivateError, ActivateResult, BalloonError, DeviceQueue, DeviceState, QueueConfig,
-@@ -91,6 +93,97 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
+@@ -91,6 +93,107 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
      ranges
  }
  
@@ -2588,6 +2588,16 @@ index 96a7ebf..a6d6b38 100644
 +}
 +
 +static RUNNING: Mutex<Option<(Arc<Control>, InterruptTransport, Arc<EventFd>)>> = Mutex::new(None);
++/// The bindings don't have this one.
++const VIRTIO_BALLOON_F_DEFLATE_ON_OOM: u32 = 2;
++static DEFLATE_ON_OOM: AtomicBool = AtomicBool::new(false);
++
++/// Lets the guest take pages out of its balloon before it stops programs for lack of memory. Linux
++/// does; for balloons made after this.
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_balloon_deflate_on_oom() {
++    DEFLATE_ON_OOM.store(true, Ordering::SeqCst);
++}
 +
 +/// Asks the guest to have `pages` pages of 4 KiB in its balloon, which gives them to the host.
 +/// False if the guest has no driver yet.
@@ -2659,7 +2669,7 @@ index 96a7ebf..a6d6b38 100644
  pub struct Balloon {
      pub(crate) queues: Option<Vec<DeviceQueue>>,
      pub(crate) avail_features: u64,
-@@ -99,6 +192,11 @@ pub struct Balloon {
+@@ -99,19 +202,31 @@ pub struct Balloon {
      pub(crate) device_state: DeviceState,
      config: VirtioBalloonConfig,
      pub(super) reclaim: FreePageReclaim,
@@ -2671,7 +2681,16 @@ index 96a7ebf..a6d6b38 100644
  }
  
  impl Balloon {
-@@ -112,6 +210,11 @@ impl Balloon {
+     pub fn new() -> super::Result<Balloon> {
+         Ok(Balloon {
+             queues: None,
+-            avail_features: AVAIL_FEATURES,
++            avail_features: AVAIL_FEATURES
++                | u64::from(DEFLATE_ON_OOM.load(Ordering::SeqCst))
++                    << VIRTIO_BALLOON_F_DEFLATE_ON_OOM,
+             acked_features: 0,
+             activate_evt: EventFd::new(utils::eventfd::EFD_NONBLOCK)
+                 .map_err(BalloonError::EventFd)?,
              device_state: DeviceState::Inactive,
              config: VirtioBalloonConfig::default(),
              reclaim: Default::default(),
@@ -2683,7 +2702,7 @@ index 96a7ebf..a6d6b38 100644
          })
      }
  
-@@ -119,6 +222,133 @@ impl Balloon {
+@@ -119,6 +234,133 @@ impl Balloon {
          defs::BALLOON_DEV_ID
      }
  
@@ -2817,7 +2836,7 @@ index 96a7ebf..a6d6b38 100644
      pub fn process_frq(&mut self) -> bool {
          debug!("balloon: process_frq()");
          let mem = match self.device_state {
-@@ -205,7 +435,12 @@ impl VirtioDevice for Balloon {
+@@ -205,7 +447,12 @@ impl VirtioDevice for Balloon {
      }
  
      fn read_config(&self, offset: u64, mut data: &mut [u8]) {
@@ -2831,7 +2850,7 @@ index 96a7ebf..a6d6b38 100644
          let config_len = config_slice.len() as u64;
          if offset >= config_len {
              error!("Failed to read config space");
-@@ -219,6 +454,13 @@ impl VirtioDevice for Balloon {
+@@ -219,6 +466,13 @@ impl VirtioDevice for Balloon {
      }
  
      fn write_config(&mut self, offset: u64, data: &[u8]) {
@@ -2845,7 +2864,7 @@ index 96a7ebf..a6d6b38 100644
          warn!(
              "balloon: guest driver attempted to write device config (offset={:x}, len={:x})",
              offset,
-@@ -247,6 +489,11 @@ impl VirtioDevice for Balloon {
+@@ -247,6 +501,11 @@ impl VirtioDevice for Balloon {
          }
  
          self.queues = Some(queues);
@@ -2857,7 +2876,7 @@ index 96a7ebf..a6d6b38 100644
          self.device_state = DeviceState::Activated(mem, interrupt);
  
          Ok(())
-@@ -266,6 +513,10 @@ impl VirtioDevice for Balloon {
+@@ -266,6 +525,10 @@ impl VirtioDevice for Balloon {
              }
          }
          while self.activate_evt.read().is_ok() {}
@@ -2868,7 +2887,7 @@ index 96a7ebf..a6d6b38 100644
          self.acked_features = 0;
          self.device_state = DeviceState::Inactive;
          true
-@@ -477,6 +728,82 @@ mod tests {
+@@ -477,6 +740,82 @@ mod tests {
          );
      }
  
@@ -3239,10 +3258,19 @@ index 20a47a1..09bc278 100644
      pub(super) fn report(&self, ranges: &[(u64, u32)]) {
          for (i, &(addr, len)) in ranges.iter().enumerate() {
 diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
-index cd4f4b2..7061a44 100644
+index cd4f4b2..35df6d0 100644
 --- a/src/devices/src/virtio/block/device.rs
 +++ b/src/devices/src/virtio/block/device.rs
-@@ -26,7 +26,9 @@ use imago::{
+@@ -14,6 +14,8 @@ use std::num::NonZeroUsize;
+ use std::os::linux::fs::MetadataExt;
+ #[cfg(target_os = "macos")]
+ use std::os::macos::fs::MetadataExt;
++#[cfg(target_os = "macos")]
++use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+ use std::path::{Path, PathBuf};
+ use std::result;
+ use std::sync::{Arc, RwLock};
+@@ -26,7 +28,9 @@ use imago::{
  use log::{error, warn};
  use utils::eventfd::{EFD_NONBLOCK, EventFd};
  use virtio_bindings::{
@@ -3253,7 +3281,74 @@ index cd4f4b2..7061a44 100644
  };
  use vm_memory::{ByteValued, GuestMemoryMmap};
  
-@@ -334,7 +336,10 @@ impl Block {
+@@ -85,6 +89,8 @@ pub(crate) struct DiskProperties {
+     pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+     nsectors: u64,
+     image_id: Vec<u8>,
++    /// Set if this is a drive of the Mac's, not a file.
++    drive: Option<Arc<File>>,
+ }
+ 
+ impl DiskProperties {
+@@ -109,9 +115,26 @@ impl DiskProperties {
+             nsectors: disk_size >> SECTOR_SHIFT,
+             image_id: disk_image_id,
+             file: disk_image,
++            drive: None,
+         })
+     }
+ 
++    /// Has a drive write out its own cache, which fsync doesn't on macOS. Some can't be asked to.
++    pub fn sync_drive(&self) -> io::Result<()> {
++        #[cfg(target_os = "macos")]
++        if let Some(drive) = &self.drive {
++            const DKIOCSYNCHRONIZECACHE: libc::c_ulong = 0x2000_6416;
++            // SAFETY: this request has no argument, and the descriptor is open.
++            if unsafe { libc::ioctl(drive.as_raw_fd(), DKIOCSYNCHRONIZECACHE) } != 0 {
++                let e = io::Error::last_os_error();
++                if !matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOTTY)) {
++                    return Err(e);
++                }
++            }
++        }
++        Ok(())
++    }
++
+     pub fn nsectors(&self) -> u64 {
+         self.nsectors
+     }
+@@ -191,7 +214,7 @@ impl Drop for DiskProperties {
+                     error!("Failed to flush block data on drop.");
+                 }
+                 // Sync data out to physical media on host.
+-                if self.file.write().unwrap().sync().is_err() {
++                if self.file.write().unwrap().sync().is_err() || self.sync_drive().is_err() {
+                     error!("Failed to sync block data on drop.")
+                 }
+             }
+@@ -249,6 +272,7 @@ pub struct Block {
+     cache_type: CacheType,
+     disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+     disk_image_id: Vec<u8>,
++    drive: Option<Arc<File>>,
+     worker_thread: Option<JoinHandle<()>>,
+     worker_stopfd: EventFd,
+     parallel_reads: bool,
+@@ -290,6 +314,13 @@ impl Block {
+             .open(&disk_image_path)?;
+ 
+         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
++        #[cfg(target_os = "macos")]
++        let drive = {
++            let kind = disk_image.metadata()?.file_type();
++            (kind.is_block_device() || kind.is_char_device()).then(|| Arc::new(disk_image))
++        };
++        #[cfg(not(target_os = "macos"))]
++        let drive: Option<Arc<File>> = None;
+ 
+         let file_opts = StorageOpenOptions::new()
+             .write(!is_disk_read_only)
+@@ -334,12 +365,19 @@ impl Block {
              | (1u64 << VIRTIO_BLK_F_SEG_MAX)
              | (1u64 << VIRTIO_BLK_F_DISCARD)
              | (1u64 << VIRTIO_BLK_F_WRITE_ZEROES)
@@ -3265,6 +3360,52 @@ index cd4f4b2..7061a44 100644
  
          if sync_mode != SyncMode::None {
              avail_features |= 1u64 << VIRTIO_BLK_F_FLUSH;
+         }
+ 
++        if drive.is_some() {  // holes are for files
++            avail_features &= !(1u64 << VIRTIO_BLK_F_DISCARD | 1u64 << VIRTIO_BLK_F_WRITE_ZEROES);
++        }
++
+         if is_disk_read_only {
+             avail_features |= 1u64 << VIRTIO_BLK_F_RO;
+         };
+@@ -366,6 +404,7 @@ impl Block {
+             cache_type,
+             disk_image,
+             disk_image_id,
++            drive,
+             avail_features,
+             acked_features: 0u64,
+             device_state: DeviceState::Inactive,
+@@ -458,7 +497,7 @@ impl VirtioDevice for Block {
+             ActivateError::BadActivate
+         })?;
+ 
+-        let disk = match self.disk.take() {
++        let mut disk = match self.disk.take() {
+             Some(d) => d,
+             None => DiskProperties::new(
+                 Arc::clone(&self.disk_image),
+@@ -467,6 +506,7 @@ impl VirtioDevice for Block {
+             )
+             .map_err(|_| ActivateError::BadActivate)?,
+         };
++        disk.drive.clone_from(&self.drive);
+ 
+         let worker = BlockWorker::new(
+             blk_q,
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index f3ea0b8..e62aa95 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -545,6 +545,7 @@ impl BlockWorker {
+                     let diskfile = disk.file.write().unwrap();
+                     diskfile.flush().map_err(RequestError::FlushingToDisk)?;
+                     diskfile.sync().map_err(RequestError::FlushingToDisk)?;
++                    disk.sync_drive().map_err(RequestError::FlushingToDisk)?;
+                     Ok(0)
+                 }
+                 CacheType::Unsafe => Ok(0),
 diff --git a/src/devices/src/virtio/console/device.rs b/src/devices/src/virtio/console/device.rs
 index 10ab92a..cd38d02 100644
 --- a/src/devices/src/virtio/console/device.rs

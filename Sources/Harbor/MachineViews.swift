@@ -40,7 +40,9 @@ struct MachinesList: View {
         .navigationTitle("Machines")
         .navigationSubtitle(model.listed ? "\(model.runningMachines) running" : "")
         .toolbar {
-            ToolbarItem {
+            ToolbarItemGroup {
+                if model.busy.contains(where: { $0.hasPrefix("import:") }) { ProgressView().controlSize(.small) }
+                Button { model.importDesktop() } label: { Label("Import Machine", systemImage: "square.and.arrow.down") }.help("Import a machine with a desktop that Harbor exported")
                 Button { creating = true } label: { Label("New Machine", systemImage: "plus") }.help("New machine")
             }
         }
@@ -134,6 +136,7 @@ struct NewMachineSheet: View {
     @State private var x86 = false
     @State private var system = Desktops.systems[0]
     @State private var gpu = true
+    @State private var iso: URL?
     @State private var password = ""
     @State private var memoryGiB = Desktops.defaultMemoryGiB
     @State private var diskGiB = Desktops.defaultDiskGiB
@@ -149,8 +152,17 @@ struct NewMachineSheet: View {
                 TextField("Name", text: $name, prompt: Text(defaultName))
                 if hasDesktop {
                     Picker("System", selection: $system) {
-                        ForEach(Desktops.systems) { Text("\($0.name) (\($0.detail))").tag($0) }
+                        ForEach(Desktops.systems + [Desktops.ownISO]) { Text("\($0.name) (\($0.detail))").tag($0) }
                     }
+                }
+                if ownISO {
+                    LabeledContent("ISO") {
+                        HStack {
+                            if let iso { Text(iso.lastPathComponent).lineLimit(1).truncationMode(.middle) }
+                            Button("Choose…", action: chooseISO)
+                        }
+                    }
+                } else if hasDesktop {
                     Picker("Processor", selection: system.x86Only || system.isWindows ? .constant(system.x86Only) : $x86) {
                         Text("ARM (as fast as your Mac)").tag(false)
                         Text("Intel x86-64 (translated, slower)").tag(true)
@@ -187,14 +199,16 @@ struct NewMachineSheet: View {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
-                    if hasDesktop {
+                    if ownISO, let iso {
+                        model.createDesktop(effectiveName, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB)
+                    } else if hasDesktop {
                         model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86, gpu: gpu)
                     } else {
                         model.createMachine(effectiveName, distro, x86: x86 || distro.x86Only)
                     }
                     dismiss()
                 }
-                .disabled(!isValid(effectiveName) || isTaken(effectiveName) || hasDesktop && password.isEmpty)
+                .disabled(!isValid(effectiveName) || isTaken(effectiveName) || (ownISO ? iso == nil : hasDesktop && password.isEmpty))
             }
         }
     }
@@ -207,7 +221,9 @@ struct NewMachineSheet: View {
                 Text("A container or machine is already named \(name).").foregroundStyle(.red)
             }
             Group {
-                if hasDesktop, system.isWindows {
+                if ownISO {
+                    Text("Any Linux for ARM (arm64 or aarch64) that starts from an ISO, such as a NAS system. It starts from it, and you install it on its screen; ISOs for Intel processors don't start. Memory and disk space are only taken as it uses them. An address on your home network, external drives and starting with Harbor are in its Settings.")
+                } else if hasDesktop, system.isWindows {
                     Text("The password is for your user \(Desktops.defaultUser) in Windows. Downloads \(ByteCountFormatter.string(fromByteCount: system.download(x86: false), countStyle: .file)) from Microsoft the first time, then installs, which takes several minutes. It needs about 30 GB on your Mac and a Windows 11 Pro license of your own. Programs made for Intel run too; Windows translates them.")
                     if gpu { Text("With the Mac's GPU, video and windows are smoother. Microsoft hasn't signed Harbor's driver for it yet, so Windows runs in test mode: it says so in a corner of the screen, and accepts other drivers Microsoft hasn't signed.") }
                 } else if hasDesktop {
@@ -221,8 +237,16 @@ struct NewMachineSheet: View {
         .font(.caption)
     }
 
+    var ownISO: Bool { hasDesktop && system == Desktops.ownISO }
+    func chooseISO() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.init(filenameExtension: "iso")!]
+        panel.message = "Choose the ISO of a Linux for ARM."
+        if panel.runModal() == .OK { iso = panel.url }
+    }
+
     var isX86: Bool { hasDesktop && system.isWindows ? false : x86 || hasDesktop && system.x86Only }
-    var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 ? "intel" : "desktop")" : distro.id }
+    var defaultName: String { hasDesktop ? "\(system.id)-\(isX86 && !ownISO ? "intel" : "desktop")" : distro.id }
     var effectiveName: String { name.isEmpty ? defaultName : name }
     /// Up to three quarters of the Mac's memory.
     var memorySizes: [Int] { Desktops.memorySizes }

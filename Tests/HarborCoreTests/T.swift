@@ -1156,3 +1156,97 @@ func fileBrowserUploads() async throws {
     #expect(Updates.isHomebrewed(app, caskroom: caskroom))
     #expect(!Updates.isHomebrewed(dir.appendingPathComponent("dist/Harbor.app"), caskroom: caskroom))
 }
+
+@Test func anISOHasToStartAnARMProcessor() throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString).iso")
+    defer { try? FileManager.default.removeItem(at: file) }
+    func check(_ content: String) throws { try Data(content.utf8).write(to: file); try Desktops.checkISO(file, name: "nas.iso") }
+    try check("CD001 BOOTX64 EFI BOOTAA64EFI")  // some start both
+    #expect { try check("CD001 BOOTX64 EFI") } throws: { "\($0)".contains("for Intel processors") }
+    #expect { try check("") } throws: { "\($0)".contains("isn't an ISO") }
+    #expect(!Desktops.systems.contains(Desktops.ownISO))  // Harbor can't download it
+}
+
+@Test func aDesktopOnTheHomeNetworkHasAnAddressOfItsOwn() throws {
+    // One made before there was a choice.
+    var d = try JSONDecoder().decode(Desktop.self, from: Data(#"{"name":"nas","system":"iso","iso":"nas.iso","user":"","cpus":2,"memoryMiB":4096,"net":3,"sharesFiles":false}"#.utf8))
+    #expect(d.address == "10.88.3.2" && d.mac == nil && d.drives == nil && d.autostart == nil && d.isISO && !d.takesCommands && d.systemName == "nas.iso")
+    d.bridge = "en0"
+    let mac = try #require(d.mac)
+    #expect(mac.range(of: "^52(:[0-9a-f]{2}){5}$", options: .regularExpression) != nil)  // given out by nobody, for one card
+    #expect(d.address.isEmpty)  // until its router has given it one
+    d.lan = "192.168.1.50"
+    #expect(d.address == "192.168.1.50")
+    d.bridge = nil
+    #expect(d.address == "10.88.3.2")
+    d.bridge = "en1"
+    #expect(d.mac == mac)  // the router knows it by this
+}
+
+@Test func aDriveIsTheOneThatWasChosenOrNone() throws {
+    let red = Drive(name: "WD Red", serial: "A1", bytes: 4_000_787_030_016), twin = Drive(name: "WD Red", serial: "A2", bytes: 4_000_787_030_016)
+    #expect(try Drives.device(of: twin, among: [(red, "/dev/disk4", 512), (twin, "/dev/disk5", 512)]) == "/dev/disk5")
+    #expect { try Drives.device(of: red, among: [(twin, "/dev/disk5", 512)]) } throws: { "\($0)".contains("isn't connected") }
+    #expect { try Drives.device(of: red, among: [(red, "/dev/disk4", 512), (red, "/dev/disk5", 512)]) } throws: { "\($0)".contains("can't tell") }
+    #expect { try Drives.device(of: red, among: [(red, "/dev/disk4", 4096)]) } throws: { "\($0)".contains("4096 bytes") }
+}
+
+@Test func aDriveIsHandedOverAndReachesTheMachine() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let drive = dir.appendingPathComponent("drive"), log = dir.appendingPathComponent("log"), authopen = dir.appendingPathComponent("authopen")
+    try "what's on it".write(to: drive, atomically: true, encoding: .utf8)
+    // In place of macOS's, which asks for a password: the same answer over the same socket.
+    try """
+        #!/usr/bin/python3 -I
+        import array, os, socket, sys
+        assert sys.argv[1:4] == ["-stdoutpipe", "-o", "2"]
+        fd = os.open(sys.argv[4], os.O_RDWR)
+        socket.socket(fileno=1).sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+        """.write(to: authopen, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: authopen.path)
+    let fd = try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: authopen.path)
+    defer { close(fd) }
+    #expect((3..<64).contains(fd))
+    // Only what it's given goes to the machine's process.
+    let other = open(drive.path, O_RDONLY)
+    defer { close(other) }
+    let pid = try VM.spawnDetached("/bin/sh", ["-c", "cat <&\(fd); [ -e /dev/fd/\(other) ] && echo leaked"], log: log.path, inherit: [fd], env: [])
+    var status: Int32 = 0
+    waitpid(pid, &status, 0)
+    #expect(try String(contentsOf: log, encoding: .utf8) == "what's on it")
+    #expect(throws: Drives.Refused.self) { try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: "/usr/bin/false") }  // Cancel
+}
+
+@Test func aCopyFromAStrangerIsOnlyADesktop() async throws {
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: dir) }
+    /// Packs `d` as a copy, once `change` has done something to its folder.
+    func unpack(_ d: Desktop, _ change: (URL) throws -> Void = { _ in }) async throws -> Desktop {
+        try? fm.removeItem(at: dir)
+        let from = dir.appendingPathComponent("from"), to = dir.appendingPathComponent("to"), copy = dir.appendingPathComponent("nas.harbor")
+        for f in [from.appendingPathComponent("setup"), to] { try fm.createDirectory(at: f, withIntermediateDirectories: true) }
+        try JSONEncoder().encode(d).write(to: from.appendingPathComponent("desktop.json"))
+        for f in ["disk.img", "setup/installed"] { try Data("x".utf8).write(to: from.appendingPathComponent(f)) }
+        try change(from)
+        #expect(Daemon.shell("/usr/bin/tar", ["-c", "--zstd", "-f", copy.path, "-C", from.path] + (try fm.contentsOfDirectory(atPath: from.path))).isEmpty)
+        return try await Desktops.unpack(copy, in: to)
+    }
+    func nas(_ system: String = "iso", user: String = "") -> Desktop { Desktop(name: "nas", system: system, user: user, cpus: 2, memoryMiB: 4096, net: 3, sharesFiles: false) }
+    #expect(try await unpack(nas()).name == "nas")
+    #expect(try await unpack(nas("ubuntu", user: "ada")).user == "ada")
+    // The machine would write to that file of the Mac's.
+    await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try fm.removeItem(at: $0.appendingPathComponent("disk.img")); try fm.createSymbolicLink(at: $0.appendingPathComponent("disk.img"), withDestinationURL: URL(filePath: "/etc/hosts")) } }
+    // The machine would have that folder of the Mac's.
+    let folder = fm.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)")
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    try Data().write(to: folder.appendingPathComponent("installed"))
+    await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try fm.removeItem(at: $0.appendingPathComponent("setup")); try fm.createSymbolicLink(at: $0.appendingPathComponent("setup"), withDestinationURL: folder) } }
+    // Harbor runs this one on the Mac.
+    await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try Data("x".utf8).write(to: $0.appendingPathComponent("ssh")) } }
+    await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try fm.removeItem(at: $0.appendingPathComponent("disk.img")) } }
+    await #expect(throws: VM.Failure.self) { try await unpack(nas("beos", user: "ada")) }
+    await #expect(throws: VM.Failure.self) { try await unpack(nas("ubuntu", user: "a; reboot")) }
+}

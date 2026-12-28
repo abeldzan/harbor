@@ -36,6 +36,10 @@ let usage = """
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
                                        --no-gpu is for Windows, which runs in test mode to load Harbor's GPU driver
+      hb new NAME --iso FILE           make one that starts from an ISO of yours, of a Linux for ARM; you install
+                                       it on its screen, in Harbor
+      hb export DESKTOP FILE           write a desktop that is shut down to one file, with its disk
+      hb import FILE [NAME]            make a desktop from one, on this Mac or another
 
       hb share DESKTOP FOLDER...       share folders of the Mac with a desktop, which can change what's in them;
                                        it has them at once, also while it runs
@@ -187,7 +191,7 @@ let takes: [String: (flags: Set<String>, names: Int)] = [
     "start": ([], 1), "stop": ([], 1), "restart": ([], 1), "rm": (["-f", "--force"], 1), "rename": ([], 2),
     "snapshot": ([], 2), "snapshots": ([], 1), "rollback": ([], 2), "new": (["--intel", "--temp", "--no-files", "--offline"], 2),
     "new --desktop": (["--desktop", "--intel", "--no-gpu"], 2), "share": ([], .max), "unshare": ([], .max), "shares": ([], 1),
-    "skill": ([], 0), "version": ([], 0),
+    "new --iso": ([], 1), "export": ([], 2), "import": ([], 2), "skill": ([], 0), "version": ([], 0),
 ]
 
 /// A machine's options in words: temporary, no files, offline.
@@ -223,7 +227,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         execv(c.executable, &argv)
         fail("can't run \(c.executable): \(String(cString: strerror(errno)))")
     }
-    if d.isWindows, command == "shell" || command == "run" { fail("\(d.name) runs Windows, which hb can't run commands in: open it in Harbor.") }
+    if !d.takesCommands, command == "shell" || command == "run" { fail("\(d.name) runs \(d.isWindows ? "Windows" : d.systemName), which hb can't run commands in: open it in Harbor.") }
     switch command {
     case "shell":
         await ready()
@@ -254,6 +258,12 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
         }
         do { try await Desktops.delete(d) } catch { fail("\(error)") }
         print("\(d.name): deleted")
+    case "export":
+        guard let path = args.first else { fail("hb export \(d.name) FILE") }
+        let file = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: file.path) { fail("\(path) is already there.") }
+        do { try await Desktops.export(d, to: file) } catch { fail("\(error)") }
+        print("\(d.name): exported to \(path)")
     case "rename":
         guard let new = args.first else { fail("hb rename \(d.name) NEW") }
         do { try await Desktops.rename(d, to: new) } catch { fail("\(error)") }
@@ -282,12 +292,15 @@ func newDesktop(_ name: String, _ id: String, x86: Bool, gpu: Bool) async {
     defer { password = "" }
     do {
         try await Desktops.create(name: name, system: system, user: Desktops.defaultUser, password: password, memoryGiB: Desktops.defaultMemoryGiB,
-                                  diskGiB: Desktops.defaultDiskGiB, x86: x86, gpu: gpu) { line in
-            if isatty(1) == 1 { print("\r\u{1B}[K\(line)", terminator: ""); fflush(stdout) } else { print(line) }
-        }
+                                  diskGiB: Desktops.defaultDiskGiB, x86: x86, gpu: gpu, progress: progress)
     } catch { fail("\(error)") }
     if isatty(1) == 1 { print() }
     print("Ready. Harbor shows its screen\(system.isWindows ? "." : "; hb shell \(name) opens a shell in it.")")
+}
+
+/// What a machine that takes minutes to make says meanwhile.
+func progress(_ line: String) {
+    if isatty(1) == 1 { print("\r\u{1B}[K\(line)", terminator: ""); fflush(stdout) } else { print(line) }
 }
 
 setlinebuf(stdout)  // progress lines in order with stderr's, through a pipe too
@@ -307,14 +320,16 @@ let tail: Int? = (verb == "logs" ? take("-n", from: &args) : nil).map {
 }
 /// `hb rm NAME --snapshot SNAPSHOT`
 let snapshot = verb == "rm" ? take("--snapshot", from: &args) : nil
-if let ok = takes[verb == "new" && args.contains("--desktop") ? "new --desktop" : verb] {
+/// `hb new NAME --iso FILE`
+let iso = verb == "new" ? take("--iso", from: &args) : nil
+if let ok = takes[iso != nil ? "new --iso" : verb == "new" && args.contains("--desktop") ? "new --desktop" : verb] {
     if let flag = args.first(where: { $0.hasPrefix("-") && !ok.flags.contains($0) }) { fail("hb \(command) has no \(flag) here: hb help shows what it takes.") }
     let names = args.filter { !$0.hasPrefix("-") }
     if names.count > ok.names { fail("hb \(command) doesn't take \(names[ok.names]): hb help shows what it takes.") }
 }
 let desktops = Desktops.list()
 if let name = args.first(where: { !$0.hasPrefix("-") }), let d = desktops.first(where: { $0.name == name }),
-   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete", "rename", "snapshot", "snapshots", "rollback"].contains(command) {
+   ["shell", "ssh", "sh", "run", "exec", "logs", "log", "open", "start", "stop", "restart", "rm", "delete", "rename", "export", "snapshot", "snapshots", "rollback"].contains(command) {
     if command == "run" || command == "exec", args.count < 2 { fail("hb run NAME COMMAND...") }
     await desktop(d, verb, Array(args.drop { $0 != name }.dropFirst()) + args.prefix { $0 != name })
 } else if let d = desktops.first(where: { $0.name == command }) {
@@ -550,6 +565,16 @@ case "shares":
     if rows.isEmpty { print("No shared folders: hb share \(args.first ?? "DESKTOP") FOLDER shares one.") }
     table("SHARED FOLDERS", rows)
 
+case "export":  // a desktop's went to desktop()
+    fail(args.count < 2 ? "hb export DESKTOP FILE" : "no desktop is named \(args[0]), and only desktops can be exported. hb ls shows what there is.")
+
+case "import":
+    guard let path = args.first else { fail("hb import FILE [NAME]") }
+    do {
+        let d = try await Desktops.importCopy(URL(fileURLWithPath: path), name: args.dropFirst().first)
+        print("\(d.name): imported; hb start \(d.name) starts it")
+    } catch { fail("\(error)") }
+
 case "start", "stop", "restart":
     guard let name = args.first else { fail("hb \(command) NAME") }
     let t = find(name, in: await everything())
@@ -624,6 +649,14 @@ case "new", "create":
     guard let name = args.first, !name.hasPrefix("-") else { fail("hb new NAME [DISTRO] [--intel] [--temp] [--no-files] [--offline]") }
     guard Machines.isValidName(name) else { fail("a machine name is lowercase letters, digits and dashes, like my-box.") }
     if desktops.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
+    if let iso {
+        do {
+            try await Desktops.create(name: name, iso: URL(fileURLWithPath: iso), memoryGiB: Desktops.defaultMemoryGiB, diskGiB: Desktops.defaultDiskGiB, progress: progress)
+        } catch { fail("\(error)") }
+        if isatty(1) == 1 { print() }
+        print("Started. Harbor shows its screen, where you install it.")
+        break
+    }
     let id = args.dropFirst().first { !$0.hasPrefix("-") } ?? "ubuntu"
     if args.contains("--desktop") { await newDesktop(name, id, x86: args.contains("--intel"), gpu: !args.contains("--no-gpu")); break }
     guard let distro = Machines.distros.first(where: { $0.id == id }) else {
