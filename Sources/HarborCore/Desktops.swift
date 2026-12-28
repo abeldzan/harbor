@@ -509,7 +509,7 @@ public enum Desktops {
         if runningPID(d) == pid { kill(pid, SIGKILL) }
     }
 
-    /// Whether the event that asks Harbor to quit says that the Mac shuts down, restarts or logs out, which ends desktops too.
+    /// Whether the event that asks Harbor to quit says that the Mac shuts down, restarts or logs out, which ends the VMs too.
     public static func macIsEnding(_ quit: NSAppleEventDescriptor?) -> Bool {
         guard let why = quit?.attributeDescriptor(forKeyword: kAEQuitReason)?.typeCodeValue else { return false }
         return [kAEShutDown, kAERestart, kAEReallyLogOut].contains(why)

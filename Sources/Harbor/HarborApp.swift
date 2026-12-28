@@ -57,14 +57,16 @@ struct HarborApp: App {
     }
 }
 
-/// Desktops outlive Harbor, but not the Mac's session: macOS would kill them, and what they hadn't written yet is lost.
+/// The VMs outlive Harbor, but not the Mac's session: macOS would kill them, and what they hadn't written yet is lost.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
         guard Desktops.macIsEnding(NSAppleEventManager.shared().currentAppleEvent) else { return .terminateNow }
-        trace("the Mac is shutting down, restarting or logging out: shutting desktops down")
+        trace("the Mac is shutting down, restarting or logging out: shutting containers and desktops down")
         // macOS waits 45 seconds for this, and then calls the restart off rather than killing anything.
         Task {
+            async let containers: Void = VM.stop(forGood: true)
             await Desktops.stopAll()
+            await containers
             app.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

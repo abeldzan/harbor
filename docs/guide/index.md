@@ -39,6 +39,8 @@ curl http://hello.harbor.local
 [Names and HTTPS]({{ '/guide/names/' | relative_url }}) explains how the names are made.
 
 > Harbor serves Docker, names and ports while it is open. Close the window and it carries on in the menu bar. Turn on **Open at login** to have it ready when you log in.
+>
+> Quitting Harbor leaves containers, machines and desktops running. When you shut your Mac down, restart it or log out, Harbor first stops them cleanly, [as long as it's open]({{ '/guide/desktops/#run-a-server' | relative_url }}). Machines, and containers with a restart policy, start again when it next opens.
 
 ## Update
 
