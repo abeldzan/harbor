@@ -129,14 +129,22 @@ func summary(_ name: String, state: String = "running", status: String = "Up 2 m
         inet_pton(AF_INET, "127.0.0.1", &to.sin_addr)
         return withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }
     }
+    // Within a second: a program that another test starts has a copy of this one's sockets for an instant.
+    func closes() -> Bool {
+        for _ in 0..<100 {
+            if !answers() { return true }
+            usleep(10_000)
+        }
+        return false
+    }
     let ports = PortForwards()
     ports.sync([web])
     holder.stop()
-    #expect(!answers())
+    #expect(closes())
     ports.sync([web])
     #expect(answers())
     ports.sync([])
-    #expect(!answers())
+    #expect(closes())
 }
 
 @Test func portForwardsFollowPublishedPorts() {
