@@ -5717,7 +5717,7 @@ index 8e821e9..8016d26 100644
                                  self.process_rx_queue_event();
                              }
 diff --git a/src/devices/src/virtio/pci.rs b/src/devices/src/virtio/pci.rs
-index d73b6f7..5807f61 100644
+index d73b6f7..59aec88 100644
 --- a/src/devices/src/virtio/pci.rs
 +++ b/src/devices/src/virtio/pci.rs
 @@ -34,6 +34,7 @@ const PCI_BAR0_INDEX: u8 = 0;
@@ -5922,10 +5922,19 @@ index d73b6f7..5807f61 100644
              let relative = offset - MSIX_TABLE_OFFSET;
              let (chunks, _) = data.as_chunks::<DWORD_SIZE>();
              for (index, chunk) in chunks.iter().enumerate() {
-@@ -602,6 +619,54 @@ impl PciQueueRegisters {
+@@ -602,6 +619,64 @@ impl PciQueueRegisters {
      }
  }
  
++static GPU_IS_VGA: AtomicBool = AtomicBool::new(false);
++
++/// Makes the GPU a VGA card, for whose driver Linux takes the firmware's screen away: with both, what
++/// runs there may draw on the one that nobody sees. For GPUs made after this.
++#[unsafe(no_mangle)]
++pub extern "C" fn krun_gpu_is_vga() {
++    GPU_IS_VGA.store(true, Ordering::SeqCst);
++}
++
 +/// The PCI class and subclass of a virtio device. Linux gives no addresses to devices that have none,
 +/// unless the firmware's are kept, as on x86.
 +fn pci_class(device_type: u32) -> u16 {
@@ -5933,6 +5942,7 @@ index d73b6f7..5807f61 100644
 +        1 => 0x0200,      // network
 +        2 => 0x0100,      // disk
 +        3 | 19 => 0x0780, // console and sockets: communication
++        16 if GPU_IS_VGA.load(Ordering::SeqCst) => 0x0300,
 +        16 => 0x0380,     // display, not VGA: Windows on ARM can't start one
 +        18 => 0x0980,     // input
 +        25 => 0x0401,     // sound
@@ -5977,7 +5987,7 @@ index d73b6f7..5807f61 100644
  struct PciConfigSpace([u8; PCI_CONFIG_SIZE]);
  
  impl Default for PciConfigSpace {
-@@ -657,6 +722,7 @@ pub struct VirtioPciTransport {
+@@ -657,6 +732,7 @@ pub struct VirtioPciTransport {
      config: PciConfigSpace,
      bar_base: u32,
      bar_probe: bool,
@@ -5985,7 +5995,7 @@ index d73b6f7..5807f61 100644
      interrupt: PciInterrupt,
      device_interrupt: InterruptTransport,
      capabilities: Vec<Capability>,
-@@ -679,7 +745,7 @@ impl VirtioPciTransport {
+@@ -679,7 +755,7 @@ impl VirtioPciTransport {
          msi_sender: Option<Arc<dyn PciMsiSender>>,
          bar_base: u32,
      ) -> Result<Self, CreatePciTransportError> {
@@ -5994,7 +6004,7 @@ index d73b6f7..5807f61 100644
              let locked = device.try_lock().expect(
                  "Mutex of VirtioDevice should not be locked when creating virtio-pci transport",
              );
-@@ -688,16 +754,18 @@ impl VirtioPciTransport {
+@@ -688,16 +764,18 @@ impl VirtioPciTransport {
                  locked.device_name().to_string(),
                  locked.avail_features(),
                  locked.config_len(),
@@ -6017,7 +6027,7 @@ index d73b6f7..5807f61 100644
          let device_config_len =
              device_config_len.ok_or(CreatePciTransportError::UnknownDeviceConfigLength)?;
          let device_config_end = if msi_sender.is_some() {
-@@ -731,22 +799,33 @@ impl VirtioPciTransport {
+@@ -731,22 +809,33 @@ impl VirtioPciTransport {
              .iter()
              .map(|queue| PciQueueRegisters::new(queue.size))
              .collect();
@@ -6054,7 +6064,7 @@ index d73b6f7..5807f61 100644
              interrupt,
              device_interrupt,
              capabilities,
-@@ -815,7 +894,8 @@ impl VirtioPciTransport {
+@@ -815,7 +904,8 @@ impl VirtioPciTransport {
          device_type: u32,
          device_config_len: u32,
          interrupt_line: u8,
@@ -6064,7 +6074,7 @@ index d73b6f7..5807f61 100644
      ) -> (
          PciConfigSpace,
          Vec<Capability>,
-@@ -875,6 +955,7 @@ impl VirtioPciTransport {
+@@ -875,6 +965,7 @@ impl VirtioPciTransport {
          config.write_u16(pci_config::COMMAND, PCI_COMMAND_MEMORY);
          config.write_u16(pci_config::STATUS, PCI_CAPABILITY_LIST_STATUS);
          config.write_u8(pci_config::REVISION_ID, PCI_REVISION_MODERN);
@@ -6072,7 +6082,7 @@ index d73b6f7..5807f61 100644
          config.write_u8(pci_config::HEADER_TYPE, PCI_HEADER_TYPE_ENDPOINT);
          config.write_u16(pci_config::SUBSYSTEM_VENDOR_ID, PCI_VENDOR_ID_VIRTIO);
          config.write_u16(
-@@ -920,25 +1001,56 @@ impl VirtioPciTransport {
+@@ -920,25 +1011,56 @@ impl VirtioPciTransport {
              }
          }
  
@@ -6138,7 +6148,7 @@ index d73b6f7..5807f61 100644
          config.write_u32(
              offset + msix_cap::TABLE,
              MSIX_TABLE_OFFSET as u32 | bar_index,
-@@ -980,6 +1092,9 @@ impl VirtioPciTransport {
+@@ -980,6 +1102,9 @@ impl VirtioPciTransport {
                  .get(offset - PCI_BAR0_OFFSET)
                  .copied()
                  .unwrap_or(PCI_UNIMPLEMENTED_READ_BYTE),
@@ -6148,7 +6158,7 @@ index d73b6f7..5807f61 100644
              _ => self
                  .config
                  .read_u8(offset)
-@@ -1491,6 +1606,11 @@ impl PciFunction for VirtioPciTransport {
+@@ -1491,6 +1616,11 @@ impl PciFunction for VirtioPciTransport {
                      }
                      self.bar_base = u32::from_le_bytes(bytes) & VIRTIO_PCI_BAR0_ADDRESS_MASK;
                  }
@@ -6160,7 +6170,7 @@ index d73b6f7..5807f61 100644
                  _ => {
                      if let Some(cap_offset) = self.pci_cfg_cap_offset {
                          let cap_field = register.checked_sub(cap_offset);
-@@ -1515,6 +1635,15 @@ impl PciFunction for VirtioPciTransport {
+@@ -1515,6 +1645,15 @@ impl PciFunction for VirtioPciTransport {
                  .config
                  .read_u16(pci_config::COMMAND)
                  .expect("PCI command register fits in configuration space");
@@ -6176,7 +6186,7 @@ index d73b6f7..5807f61 100644
              let bus_master_enabled = command & PCI_COMMAND_MASTER != 0;
              self.bus_master_enabled
                  .store(bus_master_enabled, Ordering::Release);
-@@ -1588,7 +1717,7 @@ impl PciFunction for VirtioPciTransport {
+@@ -1588,7 +1727,7 @@ impl PciFunction for VirtioPciTransport {
  mod tests {
      use super::*;
      use crate::BusDevice;
@@ -6185,7 +6195,7 @@ index d73b6f7..5807f61 100644
      use std::sync::atomic::{AtomicBool, Ordering};
      use vm_memory::GuestAddress;
  
-@@ -1629,9 +1758,14 @@ mod tests {
+@@ -1629,9 +1768,14 @@ mod tests {
          activated: bool,
          queue_config: &'static [QueueConfig],
          config_len: u32,
@@ -6200,7 +6210,7 @@ index d73b6f7..5807f61 100644
          fn avail_features(&self) -> u64 {
              1u64 << VIRTIO_F_VERSION_1
          }
-@@ -1717,6 +1851,15 @@ mod tests {
+@@ -1717,6 +1861,15 @@ mod tests {
          queue_config: &'static [QueueConfig],
          msi_sender: Option<Arc<dyn PciMsiSender>>,
          config_len: u32,
@@ -6216,7 +6226,7 @@ index d73b6f7..5807f61 100644
      ) -> Result<(VirtioPciTransport, Arc<DummyIntxLine>), CreatePciTransportError> {
          let mem =
              GuestMemoryMmap::from_ranges(&[(GuestAddress(0), TEST_GUEST_MEMORY_SIZE)]).unwrap();
-@@ -1728,6 +1871,7 @@ mod tests {
+@@ -1728,6 +1881,7 @@ mod tests {
                  activated: false,
                  queue_config,
                  config_len,
@@ -6224,7 +6234,7 @@ index d73b6f7..5807f61 100644
              })),
              5,
              intx_line.clone(),
-@@ -1837,6 +1981,89 @@ mod tests {
+@@ -1837,6 +1991,89 @@ mod tests {
          );
      }
  
@@ -6314,7 +6324,7 @@ index d73b6f7..5807f61 100644
      #[test]
      fn bar_probe_and_device_configuration_are_routed() {
          let mut transport = transport();
-@@ -2533,6 +2760,35 @@ mod tests {
+@@ -2533,6 +2770,35 @@ mod tests {
          assert_eq!(isr, [VIRTIO_ISR_CONFIG]);
      }
  

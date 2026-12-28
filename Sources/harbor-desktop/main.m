@@ -224,7 +224,7 @@ int main(int argc, char **argv) {
         krun_init_log(STDERR_FILENO, KRUN_LOG_LEVEL_ERROR, KRUN_LOG_STYLE_AUTO, KRUN_LOG_OPTIONS_NO_ENV, &err);
         check("log", err);
         void *devices = firmware ? krun_pci_device_manager_new() : krun_mmio_device_manager_new();
-        if (linux_iso) krun_balloon_deflate_on_oom();
+        if (linux_iso) { krun_balloon_deflate_on_oom(); krun_gpu_is_vga(); }
         KrunBalloonDevice balloon = krun_balloon_device_new(&err);
         check("balloon", err);
         // Memory Linux frees goes back to macOS.

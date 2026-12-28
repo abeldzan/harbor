@@ -46,6 +46,7 @@ void *krun_hda_device_new(KrunError *err);  // an Intel HD Audio card, which Win
 // The same for a machine with UEFI firmware, which starts Windows: its flash, and the screen it draws on, which is
 // memory that lasts as long as the VM.
 void *krun_pci_device_manager_new(void);
+void krun_gpu_is_vga(void);  // before the GPU is made: Linux takes the firmware's screen away for its driver
 void krun_payload_set_firmware_vars(KrunPayload payload, KrunPath path);
 bool krun_press_power_button(void);  // Windows shuts down
 bool krun_set_boot_screen(void (*show)(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride));  // before the VM starts
