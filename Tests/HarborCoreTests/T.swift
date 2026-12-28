@@ -1122,3 +1122,29 @@ func fileBrowserUploads() async throws {
     #expect(a.cpu(since: b) == 0 && a.cpu(since: a) == 0)
     #expect(VM.Load("") == nil && VM.Load("sh: /proc/stat: not found") == nil)
 }
+
+@Test func updatesAreFoundInTheCaskAndOnTheDisk() throws {
+    #expect(Updates.version(inCask: "cask \"harbor\" do\n  version \"0.1.10\"\n  sha256 \"e4\"\n") == "0.1.10")
+    #expect(Updates.version(inCask: "404: Not Found") == nil)
+    #expect(Updates.isNewer("0.1.10", than: "0.1.9") && !Updates.isNewer("0.1.9", than: "0.1.9") && !Updates.isNewer("0.1.9", than: "0.1.10"))
+
+    let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: dir) }
+    let app = dir.appendingPathComponent("Harbor.app"), caskroom = dir.appendingPathComponent("Caskroom")
+    try fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+    func put(_ version: String) throws {
+        try (["CFBundleShortVersionString": version] as NSDictionary).write(to: app.appendingPathComponent("Contents/Info.plist"))
+    }
+    try put(Harbor.version)
+    #expect(Updates.inPlace(app) == nil)
+    try put("999.0")
+    #expect(Updates.inPlace(app) == Updates.Update(version: "999.0", installed: true))
+
+    // Homebrew's record links to the app it installed, which may not be this one.
+    #expect(!Updates.isHomebrewed(app, caskroom: caskroom))
+    let record = caskroom.appendingPathComponent("0.1.3")
+    try fm.createDirectory(at: record, withIntermediateDirectories: true)
+    try fm.createSymbolicLink(at: record.appendingPathComponent("Harbor.app"), withDestinationURL: app)
+    #expect(Updates.isHomebrewed(app, caskroom: caskroom))
+    #expect(!Updates.isHomebrewed(dir.appendingPathComponent("dist/Harbor.app"), caskroom: caskroom))
+}

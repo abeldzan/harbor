@@ -201,14 +201,45 @@ struct NoSelection: View {
     }
 }
 
-/// Shown at the bottom of the sidebar only while the Linux VM starts or when it's down.
+/// Shown at the bottom of the sidebar only while the Linux VM starts, when it's down, or when Harbor has a new version.
 struct StatusFooter: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        VStack(spacing: 0) { status.transition(.move(edge: .bottom).combined(with: .opacity)) }
-            .animation(Motion.move, value: model.busy.contains("service"))
-            .animation(Motion.move, value: model.serviceProblem == nil)
+        VStack(spacing: 0) {
+            Group {
+                status
+                if let update = model.update { row(update) }
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+        .animation(Motion.move, value: model.busy.contains("service"))
+        .animation(Motion.move, value: model.serviceProblem == nil)
+        .animation(Motion.move, value: model.update)
+    }
+
+    func row(_ update: Updates.Update) -> some View {
+        HStack(spacing: 8) {
+            if model.busy.contains("update") {
+                ProgressView().controlSize(.small)
+                Text("Updating to \(update.version)…").font(.callout).lineLimit(1)
+                Spacer(minLength: 4)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Harbor \(update.version)").font(.callout).lineLimit(1)
+                    Link("What's New", destination: update.page).font(.caption)
+                }
+                Spacer(minLength: 4)
+                Button(model.updateStep) { model.takeUpdate() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!model.canUpdate)
+                    .help(update.installed ? "Harbor quits and opens again. Containers keep running, but docker commands in progress are cut off." : "Harbor \(update.version) is available")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder var status: some View {

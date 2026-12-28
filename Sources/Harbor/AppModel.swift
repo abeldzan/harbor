@@ -106,6 +106,28 @@ final class AppModel {
     var error: String?
     var busy: Set<String> = []
 
+    /// A newer version of Harbor.
+    var update: Updates.Update?
+    /// What's next for it: Homebrew installs it, then Harbor restarts as it. Without Homebrew, its page opens.
+    var updateStep: String { update?.installed == true ? "Restart" : Updates.homebrewed ? "Update" : "View" }
+    /// Restarting would cut off what the app is in the middle of.
+    var canUpdate: Bool { busy.isEmpty && desktopProgress.isEmpty }
+
+    func takeUpdate() {
+        guard let update else { return }
+        if update.installed {
+            do { try Updates.relaunch() } catch { self.error = String(describing: error); return }
+            NSApp.terminate(nil)
+        } else if Updates.homebrewed {
+            act("update") {
+                let installed = try await Updates.install()
+                await MainActor.run { self.update = installed }
+            }
+        } else {
+            NSWorkspace.shared.open(update.page)
+        }
+    }
+
     /// A deletion waiting for a yes; the main window asks.
     struct Deletion {
         let title: String, detail: String, button: String
@@ -251,6 +273,13 @@ final class AppModel {
         }
         // Runs for the app's lifetime, not a window's: the menu bar menu stays current with every window closed.
         Task { await boot() }
+        Task {
+            while true {
+                // Offline, what was found before stays.
+                if let found = try? await Updates.check(), found != update { update = found }
+                try? await Task.sleep(for: .seconds(3600))
+            }
+        }
     }
 
     private var pendingSelection: String?

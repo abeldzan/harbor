@@ -49,6 +49,10 @@ struct HarborMenu: View {
             Button("Restart Linux VM…") { confirmRestart() }.disabled(model.busy.contains("service"))
         }
         Divider()
+        if let update = model.update {
+            Button(model.busy.contains("update") ? "Updating to Harbor \(update.version)…" : "Harbor \(update.version): \(model.updateStep)") { model.takeUpdate() }
+                .disabled(!model.canUpdate)
+        }
         Button("Open Harbor") { show(nil) }.keyboardShortcut("o")
         Button("Activity") { openWindow(id: "activity"); NSApp.activate() }
         SettingsLink { Text("Settings…") }.keyboardShortcut(",")
