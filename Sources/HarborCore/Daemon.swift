@@ -153,7 +153,8 @@ public enum Daemon {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        try? p.run()
+        // Nothing would ever close the pipe's other end.
+        do { try p.run() } catch { return "" }
         // Read before waiting: output past the pipe buffer (64 KB) blocks the child until someone reads it.
         let out = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()

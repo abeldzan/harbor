@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "harbor-vm", targets: ["harbor-vm"]),
         .executable(name: "harbor-desktop", targets: ["harbor-desktop"]),
         .executable(name: "harbor-wim", targets: ["harbor-wim"]),
+        .executable(name: "harbor-drives", targets: ["harbor-drives"]),
         .library(name: "HarborVMHooks", type: .dynamic, targets: ["HarborVMHooks"]),
     ],
     dependencies: [
@@ -28,6 +29,8 @@ let package = Package(
         ),
         .executableTarget(name: "harbord", dependencies: ["HarborCore"]),
         .executableTarget(name: "hb", dependencies: ["HarborCore"]),
+        // Runs as root, installed once a user lets a desktop open its drives without a password.
+        .executableTarget(name: "harbor-drives", dependencies: ["HarborCore"]),
         // libkrun with Harbor's patches, built by `just libkrun` into build/lib; at run time it sits next to harbor-vm.
         .executableTarget(
             name: "harbor-vm",

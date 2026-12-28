@@ -218,6 +218,7 @@ final class AppModel {
     func save(_ d: Desktop) {
         do { try Desktops.save(d) } catch { self.error = String(describing: error); return }
         if let k = desktops.firstIndex(where: { $0.name == d.name }) { desktops[k] = d }
+        Task.detached { DriveHelper.forgetUnused() }
     }
     func stop(_ d: Desktop) { act("desktop:\(d.name)") { await Desktops.stop(d) } }
     func restart(_ d: Desktop) {

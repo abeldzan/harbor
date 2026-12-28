@@ -13,6 +13,7 @@ swift build -c "$CONFIG" --product hb
 swift build -c "$CONFIG" --product harbor-vm
 swift build -c "$CONFIG" --product HarborVMHooks
 swift build -c "$CONFIG" --product harbor-wim
+swift build -c "$CONFIG" --product harbor-drives
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 APP=dist/Harbor.app
 rm -rf "$APP"
@@ -22,6 +23,7 @@ cp "$BIN/harbord" "$APP/Contents/MacOS/harbord"
 cp "$BIN/hb" "$APP/Contents/MacOS/hb"
 cp "$BIN/harbor-vm" "$APP/Contents/MacOS/harbor-vm"
 cp "$BIN/harbor-wim" "$APP/Contents/MacOS/harbor-wim"
+cp "$BIN/harbor-drives" "$APP/Contents/MacOS/harbor-drives"
 cp "$BIN/libHarborVMHooks.dylib" "$APP/Contents/MacOS/libHarborVMHooks.dylib"
 # libkrun with Harbor's patches (vm/libkrun/patches): built by `just libkrun` (not in git).
 [ -f build/lib/libkrun.2.dylib ] || { echo "build/lib/libkrun.2.dylib is missing: run \`just libkrun\` first" >&2; exit 1; }
@@ -95,6 +97,8 @@ codesign --force --deep --sign - "$APP"
 # harbor-vm and harbor-desktop need Hypervisor.framework and vmnet; signed after --deep so its entitlements stay.
 codesign --force --sign - -i dev.harbor.vm --entitlements Resources/harbor-vm.entitlements "$APP/Contents/MacOS/harbor-vm"
 codesign --force --sign - -i dev.harbor.desktop --entitlements Resources/harbor-vm.entitlements "$APP/Contents/MacOS/harbor-desktop"
+# Runs as root and has Full Disk Access: the hardened runtime keeps other programs from running their code in it.
+codesign --force --sign - -i dev.harbor.drives --options runtime "$APP/Contents/MacOS/harbor-drives"
 # Re-seal the app over the re-signed programs (without --deep, which would strip its entitlements).
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"

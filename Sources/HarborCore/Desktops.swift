@@ -545,6 +545,7 @@ public enum Desktops {
             try await Task.sleep(for: .milliseconds(100))
         }
         try FileManager.default.removeItem(at: dir(d.name))
+        DriveHelper.forgetUnused()
     }
 
     /// Starts its machine, on another network if macOS still holds its own, as it does after a machine that was killed,

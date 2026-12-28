@@ -1349,6 +1349,100 @@ func fileBrowserUploads() async throws {
     #expect { try Drives.openAsAdmin(drive.path, name: "WD Red", authopen: authopen.path) } throws: { "\($0)".contains("couldn't open \(drive.path)") }
 }
 
+@Test func theDriveHelperOpensOnlyWhatAnAdministratorListed() throws {
+    let dir = URL(fileURLWithPath: "/tmp/h\(UInt32.random(in: 0...UInt32.max))"), list = dir.appendingPathComponent("list.json").path, socketPath = dir.appendingPathComponent("s").path
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func file(_ name: String) throws -> String { let f = dir.appendingPathComponent(name); try name.write(to: f, atomically: true, encoding: .utf8); return f.path }
+    let mine = Drive(name: "WD Red", serial: "A1", bytes: 4), other = Drive(name: "Family Photos", serial: "B2", bytes: 4), gone = Drive(name: "Old", serial: "C3", bytes: 4), me = "\(getuid())"
+    let there = [(drive: mine, device: try file("red"), sector: 512), (drive: other, device: try file("photos"), sector: 512)]
+    func allow(_ all: [String: [Drive]]) throws { try JSONEncoder().encode(all).write(to: URL(fileURLWithPath: list)); chmod(list, 0o644) }
+
+    // As launchd does: a connection, and the helper for it.
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    defer { close(listener) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(socketPath.utf8)) }
+    try #require(withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0 && listen(listener, 4) == 0)
+    nonisolated(unsafe) var removed = false
+    func served(owner: uid_t = getuid(), connected: [(drive: Drive, device: String, sector: Int)]? = nil, _ asking: () -> (fd: Int32?, said: String)?) -> (fd: Int32?, said: String)? {
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) let all = connected ?? there
+        Thread.detachNewThread {
+            let c = accept(listener, nil, nil)
+            DriveHelper.serve(c, list: list, owner: owner, connected: { all }, uninstall: { removed = true })
+            close(c)
+            done.signal()
+        }
+        defer { done.wait() }
+        return asking()
+    }
+    func ask(_ what: DriveHelper.Request.What, _ drive: Drive) -> (fd: Int32?, said: String)? { served { DriveHelper.ask(.init(what: what, drive: drive), at: socketPath) } }
+    func refuses(_ drive: Drive, _ why: String, _ what: DriveHelper.Request.What = .open, owner: uid_t = getuid(), connected: [(drive: Drive, device: String, sector: Int)]? = nil) -> Bool {
+        let a = served(owner: owner, connected: connected) { DriveHelper.ask(.init(what: what, drive: drive), at: socketPath) }
+        return a?.fd == nil && a?.said.contains(why) == true
+    }
+    let nobody = "No administrator has allowed"
+
+    #expect(refuses(mine, nobody))  // no list
+    try allow(["0": [mine, other], "\(getuid() + 1)": [mine]])
+    #expect(refuses(mine, nobody))  // another user's
+    try allow([me: [mine, gone]])
+    #expect(refuses(other, nobody) && refuses(other, nobody, .check) && refuses(other, nobody, .forget))
+    #expect(refuses(Drive(name: "WD Red", serial: "A1", bytes: 5), nobody) && refuses(Drive(name: "WD Red", serial: "../B2", bytes: 4), nobody))
+    #expect(refuses(mine, nobody, owner: getuid() + 1))  // a list that someone else wrote
+    chmod(list, 0o666)
+    #expect(refuses(mine, nobody))  // or that others can change
+    chmod(list, 0o644)
+    let aside = dir.appendingPathComponent("aside").path
+    rename(list, aside)
+    symlink(aside, list)
+    #expect(refuses(mine, nobody))  // or a link to one
+    unlink(list)
+    rename(aside, list)
+    #expect(refuses(gone, "isn't connected") && refuses(mine, "can't tell which", connected: there + there) && refuses(mine, "sectors of 4096", connected: [(mine, there[0].device, 4096)]))
+    // What isn't a request, or is too much of one, or names a device.
+    for junk in ["", "{", #"{"what":"open","drive":"/dev/rdisk0"}"#, #"{"what":"erase","drive":{"name":"WD Red","serial":"A1","bytes":4}}"#, String(repeating: "x", count: 9000)] {
+        let answer = served {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            defer { close(fd) }
+            var on: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, 4)
+            guard VM.connectUnix(fd, socketPath) else { return nil }
+            _ = Array(junk.utf8).withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            shutdown(fd, SHUT_WR)
+            return Drives.receive(fd)
+        }
+        #expect(answer?.fd == nil && answer?.said != "+")
+    }
+
+    let red = try #require(ask(.open, mine)?.fd)
+    var text = [UInt8](repeating: 0, count: 3)
+    #expect(red >= 64 && read(red, &text, 3) == 3 && String(decoding: text, as: UTF8.self) == "red" && fcntl(red, F_GETFL) & O_ACCMODE == O_RDWR)
+    #expect(refuses(mine, "Another machine is using"))  // while the first has it
+    close(red)
+    let again = try #require(ask(.open, mine)?.fd)
+    close(again)
+    let checked = ask(.check, mine)
+    #expect(checked?.said == "+" && checked?.fd == nil)
+
+    #expect(ask(.forget, gone)?.said == "+" && !removed && DriveHelper.drives(in: list, owner: getuid()) == [me: [mine]])
+    #expect(ask(.forget, mine)?.said == "+" && removed)  // with the last, itself
+
+    // Several at once: none is lost, and none comes back.
+    let many = (0..<20).map { Drive(name: "D", serial: "\($0)", bytes: 1) }
+    DispatchQueue.concurrentPerform(iterations: 20) { k in _ = try? DriveHelper.change(list, owner: getuid()) { $0[me, default: []].append(many[k]) } }
+    #expect(Set(DriveHelper.drives(in: list, owner: getuid())[me] ?? []) == Set(many))
+    DispatchQueue.concurrentPerform(iterations: 19) { k in _ = try? DriveHelper.change(list, owner: getuid()) { $0[me]?.removeAll { $0 == many[k] } } }
+    #expect(DriveHelper.drives(in: list, owner: getuid()) == [me: [many[19]]])
+
+    // What a drive calls itself doesn't get to be part of what root runs.
+    let command = DriveHelper.installCommand(from: "/Applications/It's Harbor.app/x", adding: try JSONEncoder().encode([Drive(name: "'; touch /tmp/owned; echo \"$(id)\" `id`", serial: "1", bytes: 1)]))
+    #expect(!command.contains("owned") && !command.contains("id)") && command.contains("'/Applications/It'\\''s Harbor.app/x'"))
+    #expect((try PropertyListSerialization.propertyList(from: Data(DriveHelper.jobPlist().utf8), format: nil) as? [String: Any])?["Label"] as? String == "dev.harbor.drives")
+}
+
 @Test func aCopyHasTheWholeDiskAndTakesNoMore() async throws {
     let fm = FileManager.default, to = fm.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)"), copy = to.appendingPathExtension("harbor")
     let d = Desktop(name: "zz-export-\(UInt32.random(in: 0...UInt32.max))", system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)

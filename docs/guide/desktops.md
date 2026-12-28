@@ -86,7 +86,14 @@ macOS waits 45 seconds for Harbor. If a desktop needs longer, such as Windows wh
 - `NAME.harbor.local` works on your Mac only.
 - It can't use containers' names or `host.harbor.local`.
 
-**Drives** gives it whole external drives, such as a NAS's hard drives. A NAS usually erases a drive to set up its storage, so copy what you need somewhere else first. Harbor shows what's on a drive, and asks before it gives one with files. Add them only once the system is installed: an installer can erase every drive it sees. While it runs, your Mac can't use them. macOS asks for an administrator's password each time it starts with one, so it can't start alone after a power cut. Drives without a serial number, or with sectors of 4096 bytes, can't be used.
+**Drives** gives it whole external drives, such as a NAS's hard drives. A NAS usually erases a drive to set up its storage, so copy what you need somewhere else first. Harbor shows what's on a drive, and asks before it gives one with files. Add them only once the system is installed: an installer can erase every drive it sees. While it runs, your Mac can't use them. Drives without a serial number, or with sectors of 4096 bytes, can't be used.
+
+macOS asks for an administrator's password each time it starts with a drive. To have it start alone, such as after a power cut, turn on **Open without a password** under **Drives**:
+
+1. Type the password once. Harbor installs a small helper that runs as an administrator and opens these drives, and no others. For a drive you add later, press **Allow…** there.
+2. If Settings says that one step is left, press **Open Settings…** and turn on **Harbor Drives** under **Full Disk Access**. If it isn't in the list, drag it there from the Finder window that opens too.
+
+The helper can't tell Harbor from other programs you run on this Mac. While the desktop is off, they could open these drives too, and change what's on them. Turn the switch off, take the drives away or delete the desktop, and the helper forgets them. It removes itself with the last one, so do that before you delete Harbor.
 
 Harbor knows a drive by its name, size and serial number. Many USB docks and enclosures only tell a serial number of their own, so don't put another drive of the same size in one: Harbor would take it for the first. In the desktop, use a drive by its name in `/dev/disk/by-id`, which starts with its serial number and stays the same when you add or take away others.
 

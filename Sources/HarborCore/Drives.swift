@@ -12,8 +12,7 @@ public struct Drive: Codable, Sendable, Hashable {
 }
 
 /// The Mac's external drives, whole, for desktops. Only root may open one, so macOS asks for an administrator each time
-/// a desktop with one starts.
-// shortcut: no helper that runs as root and opens them unasked; it would need Harbor signed with a developer ID to know who asks.
+/// a desktop with one starts, unless one let `DriveHelper` open it.
 public enum Drives {
     /// What went wrong once macOS had asked for a password. Another try would ask again.
     struct Asked: Error, CustomStringConvertible { let description: String }
@@ -118,8 +117,7 @@ public enum Drives {
                 guard said.contains("was successful") else { throw VM.Failure("\(drive.name) is in use on the Mac: \(said.trimmingCharacters(in: .whitespacesAndNewlines))") }
             }
             for (drive, device) in zip(drives, devices) {
-                // Its raw device: what's written to the other one goes to the drive later, and macOS doesn't say if that fails.
-                let fd = try openAsAdmin(device.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk"), name: drive.name)
+                let fd = try DriveHelper.open(drive) ?? openAsAdmin(DriveHelper.raw(device), name: drive.name)
                 opened.append(fd)
                 // Another drive can have got its number while macOS waited for the password. Once open, it keeps it.
                 guard (try? Self.device(of: drive, among: connected())) == device else { throw Asked(description: "\(drive.name) was disconnected meanwhile.") }
@@ -149,29 +147,37 @@ public enum Drives {
         try p.run()
         try? theirs.close()  // so that reading ends if authopen does
 
-        // One byte with one descriptor beside it: a cmsghdr of 12 bytes, then the descriptor.
-        var byte: UInt8 = 0, control = [UInt32](repeating: 0, count: 8)
-        let n = withUnsafeMutablePointer(to: &byte) { b in
-            var iov = iovec(iov_base: b, iov_len: 1)
-            return control.withUnsafeMutableBytes { c in
-                withUnsafeMutablePointer(to: &iov) { v in
+        let given = receive(pair[0]).fd
+        p.waitUntilExit()
+        guard let given else {
+            let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw Asked(description: said.isEmpty || said.contains("AuthorizationCopyRights") ? "\(name) needs an administrator of this Mac to agree each time it's used. The desktop's Settings can change that, under Drives."
+                                                                                              : "Could not open \(name): \(said)")
+        }
+        return given
+    }
+
+    /// A short answer from `socket`, and the descriptor that came with it, if any.
+    static func receive(_ socket: Int32) -> (fd: Int32?, said: String) {
+        var bytes = [UInt8](repeating: 0, count: 1024), control = [UInt32](repeating: 0, count: 8), length: socklen_t = 0
+        let n = bytes.withUnsafeMutableBytes { b in
+            control.withUnsafeMutableBytes { c in
+                var iov = iovec(iov_base: b.baseAddress, iov_len: b.count)
+                return withUnsafeMutablePointer(to: &iov) { v in
                     var m = msghdr(msg_name: nil, msg_namelen: 0, msg_iov: v, msg_iovlen: 1, msg_control: c.baseAddress, msg_controllen: socklen_t(c.count), msg_flags: 0)
                     var got: Int
-                    repeat { got = recvmsg(pair[0], &m, 0) } while got < 0 && errno == EINTR
-                    return got >= 0 && m.msg_controllen >= 16 ? got : -1
+                    repeat { got = recvmsg(socket, &m, 0) } while got < 0 && errno == EINTR
+                    length = m.msg_controllen
+                    return got
                 }
             }
         }
-        p.waitUntilExit()
-        guard n >= 0, control[0] >= 16, control[1] == UInt32(SOL_SOCKET), control[2] == UInt32(SCM_RIGHTS) else {
-            let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Asked(description: said.isEmpty || said.contains("AuthorizationCopyRights") ? "\(name) needs an administrator of this Mac to agree each time it's used."
-                                                                                              : "Could not open \(name): \(said)")
-        }
+        let said = String(decoding: bytes.prefix(max(n, 0)), as: UTF8.self)
+        // A cmsghdr of 12 bytes, then the descriptor.
+        guard n >= 0, length >= 16, control[0] >= 16, control[1] == UInt32(SOL_SOCKET), control[2] == UInt32(SCM_RIGHTS) else { return (nil, said) }
         // Above the numbers that VM.spawnDetached gives them in the machine's process, so that none takes another's place.
         let fd = Int32(bitPattern: control[3]), high = fcntl(fd, F_DUPFD_CLOEXEC, 64)
         close(fd)
-        guard high >= 0 else { throw Asked(description: "Could not open \(name): Harbor has too many files open.") }
-        return high
+        return (high < 0 ? nil : high, high < 0 ? "Harbor has too many files open." : said)
     }
 }

@@ -16,6 +16,9 @@ struct DesktopSettings: View {
     @State private var login = SMAppService.mainApp.status
     /// The drives that are connected. Missing until they're known.
     @State private var connected: [Drive]?
+    /// What Harbor's helper says to opening its drives. Missing: nobody has allowed it to.
+    @State private var helper: DriveHelper.Answer?
+    @State private var asksAdmin = false
     @State private var addingDrive = false
     @State private var removingISO = false
     @State private var showsPowerCut = false
@@ -50,14 +53,17 @@ struct DesktopSettings: View {
         // Its own changes, those of hb and AI agents, and each time it starts.
         .task(id: "\(d.hashValue) \(state == .running) \(model.isBusy(d))") { needsRestart = await Task.detached { Desktops.needsRestart(d) }.value }
         .task(id: d.drives) {
+            await readHelper()
             guard d.drives?.isEmpty == false else { return }
             while !Task.isCancelled {
-                connected = await Task.detached { Drives.found(taken: [:]).map(\.drive) }.value
+                let now = await Task.detached { Drives.found(taken: [:]).map(\.drive) }.value
+                if connected != nil, now != connected { await readHelper() }
+                connected = now
                 try? await Task.sleep(for: .seconds(5))
             }
         }
         // Back from System Settings.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await readMac() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await readMac(); await readHelper() } }
         .sheet(isPresented: $addingDrive) { AddDriveSheet(desktop: d) { drive in change { $0.drives = ($0.drives ?? []) + [drive] } } }
     }
 
@@ -140,7 +146,7 @@ struct DesktopSettings: View {
 
     /// What's still between a power cut and having it back with nobody there.
     private func afterPowerCut(_ mac: Unattended) -> some View {
-        let d = desktop, locked = d.drives?.isEmpty == false
+        let d = desktop, hasDrives = d.drives?.isEmpty == false, locked = hasDrives && helper != .works
         let alone = mac.startsUp != false && mac.logsIn && login == .enabled && !locked
         return DisclosureGroup(isExpanded: $showsPowerCut) {
             VStack(alignment: .leading, spacing: 10) {
@@ -151,7 +157,7 @@ struct DesktopSettings: View {
                      mac.logsIn ? nil : mac.fileVault ? "macOS only does that with FileVault off, and then whoever takes this Mac can read its disk. Otherwise, log in after a power cut."
                      : "In Users & Groups, choose yourself under “Automatically log in as”.", open: mac.fileVault ? nil : "Users-Groups-Settings")
                 step("Harbor opens and starts \(d.name)", done: login == .enabled)
-                if locked { step("Its drives open without you", done: false, "They don't: macOS asks for an administrator's password each time \(d.name) starts with one.") }
+                if hasDrives { step("Its drives open without a password", done: !locked, !locked ? nil : helper == nil ? "Turn that on under Drives." : "See what's missing under Drives.") }
             }
             .padding(.vertical, 6)
         } label: {
@@ -187,12 +193,46 @@ struct DesktopSettings: View {
                 HaveRow(symbol: gone ? "externaldrive.badge.xmark" : "externaldrive", title: drive.name, detail: "\(drive.size), serial number \(drive.serial)",
                         problem: gone ? "Not connected. \(d.name) can't start without it." : nil, remove: "Take \(drive.name) away from \(d.name)") { change { $0.drives?.removeAll { $0 == drive } } }
             }
+            if !own.isEmpty { withoutPassword }
             Button("Add a Drive…") { addingDrive = true }
         } header: {
             Text("Drives")
         } footer: {
             Text(!installed ? "Add them once the system is installed. An installer can erase every drive it sees." : own.isEmpty ? "External hard drives and SSDs for \(d.name) alone, such as a NAS's."
-                 : "macOS asks for an administrator's password each time \(d.name) starts with a drive. While it runs, your Mac can't use the drive.")
+                 : "While \(d.name) runs, your Mac can't use its drives.")
+        }
+    }
+
+    @ViewBuilder private var withoutPassword: some View {
+        let d = desktop, own = d.drives ?? []
+        Toggle(isOn: .init(get: { helper != nil }, set: { on in
+            changeHelper { on ? DriveHelper.allow(own) : DriveHelper.forget(own) ? "" : DriveHelper.remove() }
+        })) {
+            Text("Open without a password")
+            Text(helper == nil ? "macOS asks for an administrator's password each time \(d.name) starts. Turn this on to be asked once, now. Programs you run on this Mac can then open these drives too, while \(d.name) is off."
+                 : "Programs you run on this Mac can open these drives too, while \(d.name) is off.")
+        }
+        .disabled(asksAdmin)
+        switch helper {
+        case .needsAccess:
+            LabeledContent {
+                Button("Open Settings…") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: DriveHelper.program)])
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")!)
+                }
+            } label: {
+                Label("One step is left, in System Settings", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+                Text("Under Full Disk Access, turn on Harbor Drives. If it isn't there, drag it into the list from the Finder window that opens too. Until then, macOS still asks for the password.")
+            }
+        case .lacks(let drive):
+            LabeledContent {
+                Button("Allow…") { changeHelper { DriveHelper.allow(own) } }.disabled(asksAdmin)
+            } label: {
+                Label("macOS still asks for the password for \(drive.name) (\(drive.serial))", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+            }
+        case .fails(let why) where own.allSatisfy { connected?.contains($0) != false }:
+            Label(why, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+        default: EmptyView()
         }
     }
 
@@ -304,6 +344,22 @@ struct DesktopSettings: View {
         mac = await Task.detached { Unattended.read() }.value
     }
 
+    private func readHelper() async {
+        let own = desktop.drives ?? []
+        helper = await Task.detached { DriveHelper.state(own) }.value
+    }
+
+    /// `change` returns what went wrong, if anything.
+    private func changeHelper(_ change: @escaping @Sendable () -> String) {
+        asksAdmin = true
+        Task {
+            let problem = await Task.detached(operation: change).value
+            if !problem.isEmpty { model.error = problem }
+            await readHelper()
+            asksAdmin = false
+        }
+    }
+
     private func openAtLogin() {
         do { try SMAppService.mainApp.register() } catch { model.error = "Could not have Harbor open at login: \(error.localizedDescription)" }
         login = SMAppService.mainApp.status
@@ -387,7 +443,7 @@ private struct AddDriveSheet: View {
                         if !pick.volumes.isEmpty {
                             Label("There are files on this drive. A NAS usually erases a drive to set up its storage, so copy what you need somewhere else first.", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
                         }
-                        Text("\(desktop.name) gets the whole drive, and while it runs your Mac can't use it. macOS asks for an administrator's password each time it starts. If the drive is in a dock or enclosure, don't swap it for another of the same size: Harbor may take that for this one.")
+                        Text("\(desktop.name) gets the whole drive, and while it runs your Mac can't use it. macOS asks for an administrator's password each time it starts, unless you change that under Drives. If the drive is in a dock or enclosure, don't swap it for another of the same size: Harbor may take that for this one.")
                     }
                 }
             }
