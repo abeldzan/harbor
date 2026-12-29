@@ -67,7 +67,8 @@ public struct Unattended: Sendable, Equatable {
     public let fileVault: Bool
 
     init(power: String, vault: String, user: String?) {
-        startsUp = power.split(separator: "\n").map { $0.split(separator: " ") }.first { $0.first == "autorestart" }.map { $0.last == "1" }
+        let settings: [[Substring]] = power.split(separator: "\n").map { $0.split(separator: " ") }  // in one line with the next, Swift 6.2 gives up on it
+        startsUp = settings.first { $0.first == "autorestart" }.map { $0.last == "1" }
         fileVault = vault.contains("FileVault is On")
         logsIn = user?.isEmpty == false && !fileVault
     }
