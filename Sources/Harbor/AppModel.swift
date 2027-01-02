@@ -314,6 +314,16 @@ final class AppModel {
             try await Desktops.start(d)
         }
     }
+    /// Gives one without a screen its screen back, for which one that runs is restarted.
+    func turnOnScreen(_ d: Desktop) {
+        let runs = desktopState(d) == .running
+        act("desktop:\(d.name)") {
+            guard var now = Desktops.list().first(where: { $0.name == d.name }) else { return }
+            now.screen = nil
+            try Desktops.save(now)
+            if runs { await Desktops.stop(now); try await Desktops.start(now) }
+        }
+    }
     /// Takes its ISO out, for which one that runs is restarted.
     func eject(_ d: Desktop) {
         let runs = desktopState(d) == .running
@@ -370,9 +380,9 @@ final class AppModel {
         }
     }
 
-    func createDesktop(_ name: String, iso: URL, memoryGiB: Int, diskGiB: Int, bridge: String?, autostart: Bool) {
+    func createDesktop(_ name: String, iso: URL, memoryGiB: Int, diskGiB: Int, in folder: URL?, bridge: String?, autostart: Bool) {
         makeDesktop(name, logo: Desktops.ownISO.logo) {
-            try await Desktops.create(name: name, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, bridge: bridge, autostart: autostart, progress: $0)
+            try await Desktops.create(name: name, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, in: folder, bridge: bridge, autostart: autostart, progress: $0)
         }
     }
 

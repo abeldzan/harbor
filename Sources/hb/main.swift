@@ -36,8 +36,9 @@ let usage = """
                                        make one with a screen, which Harbor shows
                                        SYSTEM: \(Desktops.systems.map(\.id).joined(separator: " or "))
                                        --no-gpu is for Windows, which runs in test mode to load Harbor's GPU driver
-      hb new NAME --iso FILE           make one that starts from an ISO of yours, of a Linux for ARM; you install
-                                       it on its screen, in Harbor
+      hb new NAME --iso FILE [--in FOLDER]
+                                       make one that starts from an ISO of yours, of a Linux for ARM; you install
+                                       it on its screen, in Harbor. Its disk is in FOLDER, as on another drive
       hb export DESKTOP FILE           write a desktop that is shut down to one file, with its disk
       hb import FILE [NAME]            make a desktop from one, on this Mac or another
 
@@ -335,6 +336,8 @@ let tail: Int? = (verb == "logs" ? take("-n", from: &args) : nil).map {
 let snapshot = verb == "rm" ? take("--snapshot", from: &args) : nil
 /// `hb new NAME --iso FILE`
 let iso = verb == "new" ? take("--iso", from: &args) : nil
+/// `hb new NAME --iso FILE --in FOLDER`
+let diskFolder = iso != nil ? take("--in", from: &args) : nil
 /// `hb share DESKTOP FOLDER --at PLACE`
 let place = verb == "share" ? take("--at", from: &args) : nil
 if let ok = takes[iso != nil ? "new --iso" : verb == "new" && args.contains("--desktop") ? "new --desktop" : verb] {
@@ -700,7 +703,8 @@ case "new", "create":
     if desktops.contains(where: { $0.name == name }) { fail("\(name) is taken. hb ls shows what there is.") }
     if let iso {
         do {
-            try await Desktops.create(name: name, iso: URL(fileURLWithPath: iso), memoryGiB: Desktops.defaultMemoryGiB, diskGiB: Desktops.defaultDiskGiB, progress: progress)
+            try await Desktops.create(name: name, iso: URL(fileURLWithPath: iso), memoryGiB: Desktops.defaultMemoryGiB, diskGiB: Desktops.defaultDiskGiB,
+                                      in: diskFolder.map { URL(fileURLWithPath: $0) }, progress: progress)
         } catch { fail("\(error)") }
         if isatty(1) == 1 { print() }
         print("Started. Harbor shows its screen, where you install it.")

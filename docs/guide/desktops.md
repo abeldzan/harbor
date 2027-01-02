@@ -56,7 +56,10 @@ From the terminal:
 
 ```sh
 hb new nas --iso ~/Downloads/nas-arm64.iso
+hb new nas --iso ~/Downloads/nas-arm64.iso --in /Volumes/SSD   # its disk on an external SSD
 ```
+
+**Where**, under **Disk**, puts the system's disk in a folder you choose, such as on an external SSD. [What holds for virtual disks](#virtual-disks) holds for it too, except that it's deleted with the machine. The copy of the ISO stays on your Mac until you remove it.
 
 Once the system is installed, it starts from its own disk (`/dev/vda`). If the installer comes up again, press **Remove…** next to **Installer** under **System** in its **Settings**.
 
@@ -68,7 +71,8 @@ Once the system is installed, it starts from its own disk (`/dev/vda`). If the i
 - Your Mac is `10.88.N.1` in it, its gateway, where only servers that listen on every address answer. `host.harbor.local` doesn't work there, containers' names may not either, and it doesn't trust Harbor's certificate by itself.
 - After your Mac has slept, its clock is behind until its own time service sets it. chrony does that for a large difference only with `makestep 1 -1` in its settings.
 - To have its programs use your Mac's [media engine](#video), log in to its terminal on the **Screen** tab, press **Type on Its Screen** next to **Faster video** under **System** in **Settings**, and press Return. You can also copy the command. Do it again after Harbor updates. A service, such as a media server, may also need `LIBVA_DRIVER_NAME=harbor` and `LIBVA_DRIVERS_PATH=/usr/local/lib/harbor` in its environment.
-- In fnOS, that command also sets up its own media service, and what shows graphics cards on its home page and in its settings. Then turn on the GPU for video there, where it's called **AMD Device 1050**. Its AI features can't use it. fnOS can't play standard (not HDR) video with picture subtitles, as Blu-rays have, while it's on.
+- In fnOS, that command also sets up its own media service, and what shows graphics cards on its home page and in its settings. Then turn on the GPU for video there, where it's called **AMD Device 1050**. Its AI features can't use it: their switch says that there's no hardware acceleration device. fnOS can't play standard (not HDR) video with picture subtitles, as Blu-rays have, while it's on.
+- If you only use it over the network, you can turn **Screen** off under **System** in **Settings**, and restart it there. It then has no graphics card, which saves some memory (40 to 80 MB with fnOS), and **Faster video** doesn't work. Leave it on if it plays or converts video. You can turn it on again at any time.
 
 ## Run a server
 
@@ -77,6 +81,8 @@ These are in the **Settings** of every desktop, and make one that serves your ho
 **Start by itself** starts it each time Harbor opens. If Harbor doesn't open when you log in, **Turn On** below it changes that. **After a power cut** says whether it would come back with nobody there, and what's missing: the Mac has to start and log in by itself. In System Settings, that's **Start up automatically after a power failure** (Energy) and **Automatically log in as** (Users & Groups), which needs FileVault to be off. Then whoever takes your Mac can read its disk.
 
 When you shut your Mac down, restart it or log out, Harbor shuts the desktops that run down first, which takes most of them a few seconds. Keep Harbor open for that; its window can be closed. If Harbor isn't open, macOS cuts their power, and what they hadn't written yet is lost. So it is with `sudo reboot` and `sudo shutdown` in the terminal, and when you hold the power button.
+
+You can quit Harbor while desktops run, and they go on. That needs Harbor to be on under **Allow in the Background** in System Settings → General → Login Items & Extensions, which it is unless you turned it off. With it off, macOS cuts their power when you quit Harbor.
 
 macOS waits 45 seconds for Harbor. If a desktop needs longer, such as Windows while it installs updates, macOS doesn't restart and says that Harbor failed to quit. Harbor goes on waiting and quits once the desktop is down; then restart again. If another app stops the restart, open Harbor again to have your desktops back.
 
@@ -184,6 +190,6 @@ Linux sees a virtual graphics card, not an Apple one: there is no driver for App
 
 Memory is a limit: Linux takes what it uses, and the rest stays with your Mac.
 
-A system from your own ISO may say that nearly all of its memory is in use, however little it does: 7 of 8 GB, for one. That isn't what its programs take. Linux would fill memory it doesn't need with files it has read, so Harbor takes that memory back for your Mac, and Linux counts it as used. Programs get it again as soon as they need it. What the desktop really takes from your Mac is in the [Activity window]({{ '/guide/containers/#see-what-is-busy' | relative_url }}).
+A system from your own ISO also keeps files it has read in memory. Once it has been quiet for a moment, Harbor has it let go of them, so your Mac gets that memory back and the system's own figures show what it uses. Right after it read or copied a lot, that can take a minute. What a desktop really takes from your Mac is in the [Activity window]({{ '/guide/containers/#see-what-is-busy' | relative_url }}).
 
 The disk file also grows only as Linux writes to it. Deleting a desktop deletes its disks, but not virtual disks you put elsewhere, and never your files in `/Users` and `/Volumes`.

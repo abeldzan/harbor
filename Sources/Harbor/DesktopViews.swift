@@ -146,7 +146,15 @@ struct DesktopPane: View {
 
     var body: some View {
         let state = model.desktopState(desktop)
-        if state.isOn {
+        if state.isOn, desktop.screen == false, !model.isBusy(desktop) {
+            ContentUnavailableView {
+                Label("\(desktop.name) has no screen", systemImage: "display")
+            } description: {
+                Text("It's turned off in Settings, under System.")
+            } actions: {
+                Button("Turn On and Restart") { model.turnOnScreen(desktop) }
+            }
+        } else if state.isOn, desktop.screen != false {
             DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, controlling: !model.watching.contains(desktop.name),
                           onAgent: { model.watching.insert(desktop.name) }, onPaste: { model.paste($0, on: desktop) }, onGone: { model.scheduleRefresh() }) { window in
                 guard model.fullScreenDesktop == desktop.name else { return }

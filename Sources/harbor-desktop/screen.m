@@ -457,12 +457,19 @@ static void fit_windows(void) {
     });
 }
 
-void screen_add_devices(void *devices, bool is_windows, bool firmware, bool direct3d, int w, int h, int dpi, int refresh) {
+void screen_add_devices(void *devices, bool on, bool is_windows, bool firmware, bool direct3d, int w, int h, int dpi, int refresh) {
     monitor.width = w; monitor.height = h; monitor.dpi = dpi; monitor.refresh = refresh;
     windows = is_windows; apart = firmware;
     if (windows) fit_windows();
     krun_set_boot_screen(show_boot);
-    add_gpu(devices, direct3d);
+    if (on) add_gpu(devices, direct3d);
+    else {
+        // Something small in the card's place: Linux names its network card after its own, and a server's settings go by that name.
+        KrunError err = NULL;
+        KrunRngDevice filler = krun_rng_device_new(&err);
+        check("random numbers", err);
+        krun_device_manager_add(devices, filler);
+    }
     static const KrunInputBackendVtable input = KRUN_VTABLE(KrunInputBackendVtable, .device_name = device_name, .serial_number = nothing, .device_ids = ids,
         .event_capabilities = capabilities, .abs_info = axis, .properties = nothing, .create_event_source = events);
     struct device *all[] = {&keyboard, &mouse, &moving};

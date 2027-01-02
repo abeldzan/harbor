@@ -34,6 +34,7 @@ public final class DesktopControl: @unchecked Sendable {
     public init(_ d: Desktop) throws {
         desktop = d
         guard Desktops.runningPID(d) != nil else { throw VM.Failure("\(d.name) isn't running: hb start \(d.name)") }
+        guard d.screen != false else { throw VM.Failure("\(d.name) has no screen. Turn it on in Harbor, under System in its Settings.") }
         fd = screen_connect(Desktops.screenSocket(d))
         guard fd >= 0 else { throw VM.Failure("\(d.name)'s screen doesn't answer: hb logs \(d.name) shows how it started.") }
         // It keeps telling about frames; reading them keeps it from cutting this off as an app that stopped reading.

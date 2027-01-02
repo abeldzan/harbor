@@ -1322,8 +1322,29 @@ func fileBrowserUploads() async throws {
     d.disks = ["0123abcd"]
     #expect(!Desktops.wasStarted(full, as: d) && Desktops.wasStarted("\(full) --drive 4:harbor-0123abcd", as: d))
     d.disks = nil
+    d.screen = false
+    #expect(!Desktops.wasStarted(full, as: d) && Desktops.wasStarted("\(full) --screen 0", as: d))
+    d.screen = nil
+    #expect(Desktops.wasStarted(full, as: d) && !Desktops.wasStarted("\(full) --screen 0", as: d))
     d.cpus = 4
     #expect(!Desktops.wasStarted(full, as: d))
+}
+
+@Test func aNewDesktopThatFailsLeavesNothingWhereItsDiskWasToGo() async throws {
+    let fm = FileManager.default, name = "zz-new-\(UInt32.random(in: 0...9999))", away = fm.temporaryDirectory.appendingPathComponent(name)
+    try fm.createDirectory(at: away, withIntermediateDirectories: true)
+    defer { for f in [Desktops.dir(name), away] { try? fm.removeItem(at: f) } }
+    let iso = away.appendingPathComponent("x.iso"), disk = away.appendingPathComponent("\(name).img")
+    func make(in folder: URL) async throws { try await Desktops.create(name: name, iso: iso, memoryGiB: 1, diskGiB: 32, in: folder, progress: { _ in }) }
+    try Data("BOOTX64".utf8).write(to: iso)
+    await #expect { try await make(in: away) } throws: { "\($0)".contains("Intel") }
+    #expect(!fm.fileExists(atPath: disk.path) && !fm.fileExists(atPath: Desktops.dir(name).path))
+    // A file that's there isn't taken for its disk, nor deleted.
+    try Data("BOOTAA64".utf8).write(to: iso)
+    try Data("mine".utf8).write(to: disk)
+    await #expect { try await make(in: away) } throws: { "\($0)".contains("already is") }
+    #expect(try String(contentsOf: disk, encoding: .utf8) == "mine" && !fm.fileExists(atPath: Desktops.dir(name).path))
+    await #expect { try await make(in: away.appendingPathComponent("nowhere")) } throws: { "\($0)".contains("no folder") }
 }
 
 @Test func aSystemFromAnISOHasFoldersWhereSomebodyPutThem() throws {

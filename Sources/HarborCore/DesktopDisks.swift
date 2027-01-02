@@ -77,14 +77,21 @@ extension Desktops {
     @discardableResult public static func addDisk(_ name: String, gib: Int, in folder: URL? = nil) throws -> Disk {
         guard (1...65536).contains(gib) else { throw VM.Failure("A disk has 1 to 65536 GB.") }
         return try add(name) { d, id in
-            let file = try place(d, id, in: folder), fd = open(file.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw VM.Failure("Could not make \(file.path): \(String(cString: strerror(errno)))") }
-            defer { close(fd) }
-            guard ftruncate(fd, off_t(gib) << 30) == 0 else {
-                unlink(file.path)
-                throw VM.Failure("Could not make a disk of \(gib) GB: \(String(cString: strerror(errno)))")
-            }
+            let file = try place(d, id, in: folder)
+            try makeDisk(file, gib: gib)
             return file
+        }
+    }
+
+    /// Makes an empty disk, and never in place of a file that's there.
+    static func makeDisk(_ file: URL, gib: Int) throws {
+        let fd = open(file.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw VM.Failure(errno == EEXIST ? "There already is a \(file.path)." : "Could not make \(file.path): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        guard ftruncate(fd, off_t(gib) << 30) == 0 else {
+            let why = String(cString: strerror(errno))
+            unlink(file.path)
+            throw VM.Failure("Could not make a disk of \(gib) GB: \(why)")
         }
     }
 
@@ -213,7 +220,7 @@ extension Desktops {
 
     // MARK: Where they can be
 
-    private static func place(_ d: Desktop, _ id: String, in folder: URL?) throws -> URL {
+    static func place(_ d: Desktop, _ id: String, in folder: URL?) throws -> URL {
         guard let folder else { return file(d, diskPath(id)) }
         try check(folder: folder)
         return folder.standardizedFileURL.appendingPathComponent(id == systemDisk ? "\(d.name).img" : "\(d.name)-\(id).img")

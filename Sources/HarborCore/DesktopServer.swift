@@ -41,6 +41,7 @@ extension Desktops {
         let words = command.split(whereSeparator: \.isWhitespace).map(String.init)
         func given(_ flag: String) -> [String] { zip(words, words.dropFirst()).filter { $0.0 == flag }.map(\.1) }
         return given("--cpus") == ["\(d.cpus)"] && given("--memory") == ["\(d.memoryMiB)"] && given("--bridge") == (d.bridge.map { [$0] } ?? [])
+            && given("--screen") == (d.screen == false ? ["0"] : [])
             && given("--drive").map { $0.split(separator: ":", maxSplits: 1).last.map(String.init) } == handedOver(d)
     }
 

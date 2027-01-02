@@ -30,7 +30,7 @@ This opens a shell in the machine `dev`.
 | `hb snapshot NAME` | Keep what a machine has now, to [roll back]({{ '/guide/machines/#snapshots' | relative_url }}) to. `hb snapshots` lists them |
 | `hb rollback NAME` | Make it again as it was at its newest snapshot, or the one named after it |
 | `hb new NAME SYSTEM --desktop` | Make a [desktop]({{ '/guide/desktops/' | relative_url }}) |
-| `hb new NAME --iso FILE` | Make one that starts from [your own ISO]({{ '/guide/desktops/#your-own-iso' | relative_url }}) |
+| `hb new NAME --iso FILE` | Make one that starts from [your own ISO]({{ '/guide/desktops/#your-own-iso' | relative_url }}). `--in FOLDER` puts its disk there, such as on an external SSD |
 | `hb export DESKTOP FILE` | Write a desktop that is shut down to one file, with its disks |
 | `hb import FILE` | Make a desktop from one. Add a name to call it something else |
 | `hb share DESKTOP FOLDER` | Share a folder of your Mac with a [desktop]({{ '/guide/desktops/' | relative_url }}), at once, and print where the desktop has it |

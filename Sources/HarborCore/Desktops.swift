@@ -43,6 +43,8 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public internal(set) var disks: [String]? = nil
     /// Harbor starts it when it starts.
     public var autostart: Bool? = nil
+    /// False: it has no graphics card, which a server can do without once its system is installed.
+    public var screen: Bool? = nil
 
     static func newMAC() -> String {
         // x2: given out by nobody, so no other card has it.
@@ -325,29 +327,31 @@ public enum Desktops {
     static let installerISO = "install.iso"
 
     /// Makes a desktop that starts from an ISO, whose installer then puts a system on its disk. Returns once it has
-    /// started. The ISO stays in it until `eject`: an installed disk goes first. `bridge` and `autostart` as in `Desktop`.
-    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, bridge: String? = nil, autostart: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws {
+    /// started. The ISO stays in it until `eject`: an installed disk goes first. Its disk is in `folder`, or without one with
+    /// the rest of it. `bridge` and `autostart` as in `Desktop`.
+    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, in folder: URL? = nil, bridge: String? = nil, autostart: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         let fm = FileManager.default
         try await checkFree(name)
         let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, bridge: bridge, mac: Desktop.newMAC(),
                         autostart: autostart ? true : nil)
+        let disk = try place(d, systemDisk, in: folder)
         do {
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir(name).path)
             try save(d)
             progress("Copying the ISO")
             try await Task.detached {
-                let copy = file(d, installerISO), disk = file(d, "disk.img")
+                let copy = file(d, installerISO), own = file(d, diskPath(systemDisk))
                 try fm.copyItem(at: iso.resolvingSymlinksInPath(), to: copy)
                 try fm.setAttributes([.immutable: false], ofItemAtPath: copy.path)  // a locked one couldn't be ejected
                 try checkISO(copy, name: iso.lastPathComponent)
-                guard fm.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]), truncate(disk.path, off_t(max(diskGiB, ownISO.minimumDiskGiB)) << 30) == 0 else {
-                    throw VM.Failure("Could not make a disk of \(diskGiB) GB")
-                }
                 try WindowsSetup.makeVariables(at: file(d, "firmware-vars.fd"))
                 // Its installer is a program in it like any other: there is no state of it here.
                 try Data().write(to: file(d, "setup/installed"))
+                // Last: if anything above fails, nothing is left in somebody's folder.
+                if disk != own { try fm.createSymbolicLink(at: own, withDestinationURL: disk) }
+                try makeDisk(disk, gib: max(diskGiB, ownISO.minimumDiskGiB))
             }.value
         } catch {
             try? fm.removeItem(at: dir(name))
@@ -633,6 +637,7 @@ public enum Desktops {
                 give(d, ["shares.sh": "shares.sh", "video.sh": "video.sh", "harbor_drv_video.so": "video-arm64.so"])  // for `mountShares` and `installVideo`
                 try writePlaces(d)
                 args += ["--linux", "1", "--share", "harbor:\(file(d, "setup").path)", "--links", try linkShares(d, in: file(d, "shares")).path]
+                if d.screen == false { args += ["--screen", "0"] }
             } else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)

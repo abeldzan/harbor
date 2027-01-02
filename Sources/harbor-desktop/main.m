@@ -75,13 +75,44 @@ static void add_network(void *devices, int fd, const uint8_t *mac) {
     krun_device_manager_add(devices, net);
 }
 
-// Windows' balloon driver gives memory back only when asked. Linux's says what it frees, but Linux keeps files it has read
-// for as long as it has room (Harbor's own kernel is told not to). So this asks for what they don't use, except a little,
-// and lets them have a lot at once as soon as they run short of it.
-static void size_balloon(uint64_t ram, bool windows) {
-    // VIRTIO_BALLOON_S_MEMFREE is Windows' available memory, its standby cache included; Linux's, its files included, is
-    // VIRTIO_BALLOON_S_AVAIL.
-    const int available = windows ? 4 : 6;
+enum { FREE = 4, AVAILABLE = 6 };  // VIRTIO_BALLOON_S_MEMFREE, in Windows its standby cache included, and _AVAIL
+
+// Linux says what it frees, but keeps files it has read for as long as it has room (Harbor's own kernel is told not to).
+// What's in its balloon counts as used there, so it's only filled to have Linux drop those files, and then emptied: the
+// Mac has the memory from then until Linux uses it.
+static void drop_files(uint64_t ram) {
+    const int64_t mb = 1 << 20, page = 4096, keep = 768 * mb, low = 512 * mb;
+    int64_t target = 0, before = 0, left = 0;  // `left`: files that stayed the last time, which would again
+    for (int calm = 0, waited = 0;; usleep(250000)) {
+        uint64_t stats[7];
+        uint32_t pages;
+        if (!krun_balloon_stats(stats, 7, &pages) || stats[AVAILABLE] == UINT64_MAX || stats[FREE] == UINT64_MAX) continue;
+        int64_t available = (int64_t)stats[AVAILABLE], files = available - (int64_t)stats[FREE];
+        waited++;
+        if (target) {
+            // Full, short of memory, or at it for 15 seconds.
+            if ((int64_t)pages * page < target - 64 * mb && available > low && waited < 60) continue;
+            target = calm = waited = 0;
+            left = INT64_MAX;
+        } else {
+            calm = llabs(files - before) < 16 * mb ? calm + 1 : 0;
+            before = files;
+            left = MIN(left, files);
+            if (files < MAX(2 * keep, left + keep)) { waited = MIN(waited, 80); continue; }
+            // Once it has read nothing for 5 seconds, or after a minute if it doesn't stop.
+            if (waited < 80 || (calm < 20 && waited < 240)) continue;
+            // What's free has to go in first, so a part of it all would drop nothing. Linux takes about 0.4 seconds of a CPU for a GB.
+            target = MIN(available - keep, (int64_t)ram - 2048 * mb);
+            if (target < keep) { target = waited = 0; continue; }
+            waited = 0;
+        }
+        krun_balloon_set_target((uint32_t)(target / page));
+    }
+}
+
+// Windows' balloon driver gives memory back only when asked. So this asks for what it doesn't use, except a little, and
+// lets it have a lot at once as soon as it runs short of it.
+static void size_balloon(uint64_t ram) {
     // Windows' driver takes 400 MB a second out of its balloon, so this has to last while a program starts: with 512 MB,
     // Edge took twice as long to open.
     const int64_t keep = 768ll << 20, low = 512ll << 20;
@@ -90,8 +121,8 @@ static void size_balloon(uint64_t ram, bool windows) {
     for (int calm = 0;; usleep(250000)) {
         uint64_t stats[7];
         uint32_t pages;
-        if (!krun_balloon_stats(stats, 7, &pages) || stats[available] == UINT64_MAX) continue;
-        int64_t had = (int64_t)pages * page, spare = (int64_t)stats[available], want = target;
+        if (!krun_balloon_stats(stats, 7, &pages) || stats[FREE] == UINT64_MAX) continue;
+        int64_t had = (int64_t)pages * page, spare = (int64_t)stats[FREE], want = target;
         if (spare < low) {
             want = MIN(target, had - burst);
             calm = 0;
@@ -134,7 +165,7 @@ int main(int argc, char **argv) {
         }
         signal(SIGPIPE, SIG_IGN);
         signal(SIGUSR1, SIG_IGN);  // the power button
-        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0, linux_iso = 0;
+        int cpus = 4, memory = 4096, width = 1920, height = 1200, dpi = 220, refresh = 60, net_fd = -1, direct3d = 0, linux_iso = 0, screen = 1;
         const char *name = NULL, *dir = NULL, *kernel = NULL, *firmware = NULL, *vars = NULL, *initrd = NULL, *cmdline = "", *network = NULL, *peers = NULL, *bridge = NULL, *address = NULL;
         struct ether_addr mac = {{0x5a, 0x94, 0xef, 0xe4, 0x0d, 0x01}};
         const char *disk[DISKS], *serial[DISKS] = {0}, *share[24], *links = NULL;
@@ -174,6 +205,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(flag, "--dpi")) dpi = atoi(value);
             else if (!strcmp(flag, "--refresh")) refresh = atoi(value);
             else if (!strcmp(flag, "--direct3d")) direct3d = atoi(value);
+            else if (!strcmp(flag, "--screen")) screen = atoi(value);
             else if (!strcmp(flag, "--network-fd")) net_fd = atoi(value);
             else return fail(flag, -1);
         }
@@ -237,8 +269,8 @@ int main(int argc, char **argv) {
         shut_down = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_event_handler(shut_down, ^{ krun_press_power_button(); });
         dispatch_resume(shut_down);
-        if (!windows) video_start();  // Windows' driver doesn't use it
-        screen_add_devices(devices, windows, firmware, direct3d, width, height, dpi, refresh);
+        if (!windows && screen) video_start();  // Windows' driver doesn't use it, and Linux's reaches it through the graphics card
+        screen_add_devices(devices, screen, windows, firmware, direct3d, width, height, dpi, refresh);
         // Windows has no driver for virtio sound, nor do all of Linux's kernels.
         void *sound = firmware ? krun_hda_device_new(&err) : krun_snd_device_new(&err);
         check("sound", err);
@@ -322,7 +354,7 @@ int main(int argc, char **argv) {
                 if (!firmware) keep_clock(at);  // nothing answers in the others
             }
         }];
-        if (firmware) [NSThread detachNewThreadWithBlock:^{ size_balloon((uint64_t)memory << 20, windows); }];
+        if (firmware) [NSThread detachNewThreadWithBlock:^{ windows ? size_balloon((uint64_t)memory << 20) : drop_files((uint64_t)memory << 20); }];
         // Others use what's on the Mac's network when nobody is at the Mac.
         static id awake;
         if (bridge) awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityIdleSystemSleepDisabled reason:@"A machine serves the network"];

@@ -151,6 +151,8 @@ struct NewMachineSheet: View {
     @State private var password = ""
     @State private var memoryGiB = Desktops.defaultMemoryGiB
     @State private var diskGiB = Desktops.defaultDiskGiB
+    /// Where the disk of one from an ISO goes. Missing: with the rest of it.
+    @State private var folder: URL?
 
     var body: some View {
         Form {
@@ -214,6 +216,7 @@ struct NewMachineSheet: View {
                     Picker("Disk", selection: $diskGiB) {
                         ForEach([32, 64, 128, 256, 512], id: \.self) { Text("Up to \($0) GB").tag($0) }
                     }
+                    if ownISO { DiskPlace(folder: $folder, name: effectiveName) }
                 } footer: {
                     footer
                 }
@@ -233,7 +236,7 @@ struct NewMachineSheet: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Create") {
                     if ownISO, let iso {
-                        model.createDesktop(effectiveName, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, bridge: onNetwork ? Desktops.homeNetwork(bridges) : nil, autostart: autostart)
+                        model.createDesktop(effectiveName, iso: iso, memoryGiB: memoryGiB, diskGiB: diskGiB, in: folder, bridge: onNetwork ? Desktops.homeNetwork(bridges) : nil, autostart: autostart)
                     } else if hasDesktop {
                         model.createDesktop(effectiveName, system, password: password, memoryGiB: memoryGiB, diskGiB: diskGiB, x86: isX86, gpu: gpu)
                     } else {
@@ -253,6 +256,7 @@ struct NewMachineSheet: View {
             } else if !name.isEmpty, isTaken(name) {
                 Text("A container or machine is already named \(name).").foregroundStyle(.red)
             }
+            if ownISO, let warning = Desktops.tooLarge(gib: diskGiB, in: folder) { Label(warning, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor) }
             Group {
                 if ownISO {
                     Text("Memory and disk space are only taken as it uses them. The disk is for the system: add your hard drives in its Settings, once that's installed.")

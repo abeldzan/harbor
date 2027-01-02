@@ -355,8 +355,15 @@ struct DesktopSettings: View {
 
     private var ownSystem: some View {
         let d = desktop
-        return fold("System", Desktops.hasISO(d) ? "Installer, video" : "Video") {
-            if installed { command("Faster video", "Media servers and players use your Mac's video hardware. Once, and again after Harbor updates.", Desktops.installVideo) }
+        let screen = d.screen != false
+        return fold("System", !screen ? "No screen" : Desktops.hasISO(d) ? "Installer, screen, video" : "Screen, video") {
+            if installed {
+                Toggle(isOn: .init(get: { screen }, set: { on in change { $0.screen = on ? nil : false } })) {
+                    Text("Screen")
+                    Text("A server you only use over the network can do without, which saves a little memory. Faster video needs it.")
+                }
+            }
+            if installed, screen { command("Faster video", "Media servers and players use your Mac's video hardware. Once, and again after Harbor updates.", Desktops.installVideo) }
             if Desktops.hasISO(d) {
                 LabeledContent {
                     Button("Remove…") { removingISO = true }.disabled(!installed || model.isBusy(d))
@@ -370,7 +377,7 @@ struct DesktopSettings: View {
                     Text("From then on \(d.name) starts only from its own disk. If its installer hasn't finished, it won't start any more. Your ISO file stays where it is.")
                 }
             }
-            if installed { note("Harbor can't run commands in a system it didn't set up. Log in to its terminal on the Screen tab first. Harbor then types the command there, and you press Return.") }
+            if installed, screen { note("Harbor can't run commands in a system it didn't set up. Log in to its terminal on the Screen tab first. Harbor then types the command there, and you press Return.") }
         }
     }
 
@@ -379,7 +386,7 @@ struct DesktopSettings: View {
         LabeledContent {
             HStack {
                 CopyButton(text: line)
-                Button("Type on Its Screen") { model.type(line, on: desktop) }.disabled(state != .running)
+                Button("Type on Its Screen") { model.type(line, on: desktop) }.disabled(state != .running || desktop.screen == false)
             }
         } label: {
             Text(title)
@@ -526,12 +533,7 @@ private struct AddDiskSheet: View {
                 Picker("Size", selection: $gib) {
                     ForEach([32, 64, 128, 256, 512, 1024, 2048, 4096, 8192], id: \.self) { Text("Up to \($0 < 1024 ? "\($0) GB" : "\($0 / 1024) TB")").tag($0) }
                 }
-                LabeledContent {
-                    Button("Choose…", action: choose)
-                } label: {
-                    Text("Where")
-                    Text(folder?.path ?? "In Harbor's folder on this Mac").lineLimit(1).truncationMode(.middle)
-                }
+                DiskPlace(folder: $folder, name: desktop.name)
             } footer: {
                 if let warning = Desktops.tooLarge(gib: gib, in: folder) { Label(warning, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor) }
             }
@@ -548,13 +550,28 @@ private struct AddDiskSheet: View {
             }
         }
     }
+}
+
+/// Where a new disk's file goes. No folder: with the rest of the desktop.
+struct DiskPlace: View {
+    @Binding var folder: URL?
+    let name: String
+
+    var body: some View {
+        LabeledContent {
+            Button("Choose…", action: choose)
+        } label: {
+            Text("Where")
+            Text(folder?.path ?? "In Harbor's folder on this Mac").lineLimit(1).truncationMode(.middle)
+        }
+    }
 
     private func choose() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.message = "Where the disk's file goes, such as on an external SSD. \(desktop.name) then only starts while that drive is connected."
+        panel.message = "Where the disk's file goes, such as on an external SSD. \(name) then only starts while that drive is connected."
         if panel.runModal() == .OK { folder = panel.url }
     }
 }

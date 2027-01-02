@@ -41,7 +41,7 @@ extension Desktops {
         try await check(name)
         let d = Desktop(name: name, system: was.system, user: was.isISO ? "" : was.user, cpus: max(1, min(was.cpus, ProcessInfo.processInfo.activeProcessorCount)),
                         memoryMiB: max(1024, min(was.memoryMiB, (memorySizes.last ?? 4) * 1024)), net: try freeNetwork(), sharesFiles: false, x86: was.x86, gpu: was.gpu, iso: was.isISO ? was.iso ?? ownISO.name : nil,
-                        mac: was.isISO ? Desktop.newMAC() : nil, disks: was.disks)  // both may be on one network
+                        mac: was.isISO ? Desktop.newMAC() : nil, disks: was.disks, screen: was.isISO ? was.screen : nil)  // both may be on one network
         try JSONEncoder().encode(d).write(to: work.appendingPathComponent("desktop.json"), options: .atomic)
         if !d.usesFirmware {
             // Whoever has the file has the old one, which is root's. Its next start replaces it (vm/desktop/trust.sh).

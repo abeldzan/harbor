@@ -58,10 +58,12 @@ struct HarborApp: App {
 }
 
 /// The VMs outlive Harbor, but not the Mac's session: macOS would kill them, and what they hadn't written yet is lost.
+/// Nor if the app was moved or deleted meanwhile: macOS then can't tell whether it may leave anything running.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-        guard Desktops.macIsEnding(NSAppleEventManager.shared().currentAppleEvent) else { return .terminateNow }
-        trace("the Mac is shutting down, restarting or logging out: shutting containers and desktops down")
+        let macIsEnding = Desktops.macIsEnding(NSAppleEventManager.shared().currentAppleEvent)
+        guard macIsEnding || !FileManager.default.fileExists(atPath: Bundle.main.bundlePath) else { return .terminateNow }
+        trace("\(macIsEnding ? "the Mac is shutting down, restarting or logging out" : "the app was moved or deleted"): shutting containers and desktops down")
         // macOS waits 45 seconds for this, and then calls the restart off rather than killing anything.
         Task {
             async let containers: Void = VM.stop(forGood: true)
