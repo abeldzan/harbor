@@ -28,6 +28,7 @@ struct DesktopScreen: NSViewRepresentable {
         view.onPaste = onPaste
         view.onGone = onGone
         view.onWindow = onWindow
+        view.isHidden = !context.environment.isOpenPage
     }
     static func dismantleNSView(_ view: DesktopScreenView, coordinator: ()) { view.disconnect() }
 }
@@ -104,10 +105,21 @@ final class DesktopScreenView: NSView {
         onWindow(window)
     }
 
-    /// Nothing is copied for a window that can't be seen.
+    /// Nothing is copied for a window that can't be seen, or while another tab is open.
     @objc private func windowChanged() {
-        if window?.occlusionState.contains(.visible) == true { connect() } else { disconnect() }
+        if window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor { connect() } else { disconnect() }
         focus()
+    }
+
+    /// Its last picture stays until the next one comes.
+    override func viewDidHide() {
+        super.viewDidHide()
+        windowChanged()
+    }
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        window?.makeFirstResponder(self)
+        windowChanged()
     }
 
     private func connect() {

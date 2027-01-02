@@ -502,6 +502,36 @@ func matches(_ search: String, _ fields: String...) -> Bool {
     search.isEmpty || fields.contains { $0.localizedCaseInsensitiveContains(search) }
 }
 
+extension EnvironmentValues {
+    /// False for a page of `Pages` that isn't the open one.
+    @Entry var isOpenPage = true
+}
+
+/// What tabs switch between. A page is made when it's first opened and then kept, so going back to it shows it as it was: its
+/// shell, its place in the log, its chart. The others can't be seen, clicked or typed into, and do no work that only shows.
+/// A view of its own, not a Group: what's put on a Group, such as the toolbar with the tabs, is made again for each page.
+struct Pages<Tab: Hashable, Page: View>: View {
+    let open: Tab
+    let tabs: [Tab]
+    @ViewBuilder let page: (Tab) -> Page
+    @State private var opened: Set<Tab> = []
+
+    var body: some View {
+        let open = tabs.contains(open) ? open : tabs[0]
+        ZStack {
+            ForEach(tabs.filter { $0 == open || opened.contains($0) }, id: \.self) { t in
+                page(t)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.isOpenPage, t == open)
+                    .opacity(t == open ? 1 : 0)
+                    .disabled(t != open)
+                    .accessibilityHidden(t != open)
+            }
+        }
+        .onChange(of: open, initial: true) { opened.insert(open) }
+    }
+}
+
 /// The detail view switcher: AppKit's NSSegmentedControl with equal, fixed-width segments, so every label
 /// gets the same margins (SwiftUI's segmented Picker sizes segments to their labels).
 struct SegmentedTabs: NSViewRepresentable {
@@ -522,7 +552,8 @@ struct SegmentedTabs: NSViewRepresentable {
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.selection = $selection
-        control.selectedSegment = tabs.firstIndex(of: selection) ?? 0
+        let now = tabs.firstIndex(of: selection) ?? 0
+        if control.selectedSegment != now { control.selectedSegment = now }  // setting it again cuts its animation short
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(selection: $selection, tabs: tabs) }

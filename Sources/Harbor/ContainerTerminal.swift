@@ -58,23 +58,41 @@ struct ProcessTerminal: NSViewRepresentable {
         view.nativeBackgroundColor = .textBackgroundColor
         view.nativeForegroundColor = .labelColor
         view.caretColor = .controlAccentColor
+        start(view, context.coordinator)
+        return view
+    }
+
+    private func start(_ view: LocalProcessTerminalView, _ coordinator: Coordinator) {
+        coordinator.ended = false
         view.feed(text: "\u{1B}[2mConnecting to \(title)…\u{1B}[0m\r\n")
-        Task { @MainActor [command, weak view] in
-            guard let (exe, args) = await command() else { return view?.feed(text: "It is not running.\r\n") ?? () }
+        Task { @MainActor [command, weak view, weak coordinator] in
+            guard let (exe, args) = await command() else {
+                coordinator?.ended = true
+                view?.feed(text: "It is not running.\r\n")
+                return
+            }
             view?.startProcess(executable: exe, args: args)
         }
-        return view
     }
 
     func updateNSView(_ view: LocalProcessTerminalView, context: Context) {
         let font = FontPrefs.font(fontFamily, fontSize)
         if view.font != font { view.font = font }
+        let hide = !context.environment.isOpenPage
+        guard view.isHidden != hide else { return }
+        view.isHidden = hide  // it also gives up the keyboard
+        // Coming back to one that ended starts another.
+        if !hide, context.coordinator.ended { start(view, context.coordinator) }
     }
 
     static func dismantleNSView(_ view: LocalProcessTerminalView, coordinator: Coordinator) { view.terminate() }
 
     final class Coordinator: NSObject, LocalProcessTerminalViewDelegate {
-        func processTerminated(source: TerminalView, exitCode: Int32?) { source.feed(text: "\r\n[process exited]\r\n") }
+        var ended = false
+        func processTerminated(source: TerminalView, exitCode: Int32?) {
+            ended = true
+            source.feed(text: "\r\n[process exited]\r\n")
+        }
         func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
         func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}

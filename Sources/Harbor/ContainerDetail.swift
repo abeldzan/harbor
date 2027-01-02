@@ -9,12 +9,12 @@ struct ContainerDetail: View {
 
     var body: some View {
         @Bindable var model = model
-        Group {
-            switch model.tab {
+        Pages(open: model.tab, tabs: DetailTab.container) { tab in
+            switch tab {
             case .info: InfoView(c: container)
             case .files:
                 if container.isRunning {
-                    FilesView(root: .container(container.id), title: container.name).id(container.id)
+                    FilesView(root: .container(container.id), title: container.name)
                 } else {
                     stoppedState("Files", "Start \(container.name) to browse its files.")
                 }
@@ -23,7 +23,6 @@ struct ContainerDetail: View {
             case .terminal:
                 if container.isRunning, container.machine != nil {
                     MachineTerminal(machine: container)
-                        .id(container.id)
                         .padding(.leading, 8)
                         .padding(.top, 4)
                         .background(Color(nsColor: .textBackgroundColor))
@@ -39,16 +38,9 @@ struct ContainerDetail: View {
                         .help("Debug Shell: curl, vim, strace, tcpdump and more beside the container, even one without a shell")
                         .padding(8)
                         Divider()
-                        Group {
-                            if model.debugShell {
-                                DebugTerminal(containerID: container.id, name: container.name)
-                            } else {
-                                ContainerTerminal(containerID: container.id, name: container.name)
-                            }
-                        }
-                        .id("\(container.id)|\(model.debugShell)")
-                        .padding(.leading, 8)
-                        .padding(.top, 4)
+                        Shells(container: container, debug: model.debugShell)
+                            .padding(.leading, 8)
+                            .padding(.top, 4)
                     }
                     .background(Color(nsColor: .textBackgroundColor))
                 } else {
@@ -86,6 +78,26 @@ struct ContainerDetail: View {
             Text(hint)
         } actions: {
             Button("Start") { model.start(container) }
+        }
+    }
+}
+
+/// A container's two shells, each kept while the other is open.
+private struct Shells: View {
+    @Environment(\.isOpenPage) private var isOpen
+    let container: ContainerView
+    let debug: Bool
+
+    var body: some View {
+        Pages(open: debug, tabs: [false, true]) { debug in
+            Group {
+                if debug {
+                    DebugTerminal(containerID: container.id, name: container.name)
+                } else {
+                    ContainerTerminal(containerID: container.id, name: container.name)
+                }
+            }
+            .environment(\.isOpenPage, isOpen && debug == self.debug)
         }
     }
 }
@@ -181,6 +193,7 @@ struct StatPoint: Identifiable {
 }
 
 struct StatsView: View {
+    @Environment(\.isOpenPage) private var isOpen
     let c: ContainerView
     @State private var points: [StatPoint] = []
     @State private var last: StatsSample?
@@ -200,7 +213,7 @@ struct StatsView: View {
                 Section("Memory") { chart(\.memoryMiB, unit: "MiB", color: .teal, atLeast: 16) }
             }
             .formStyle(.grouped)
-            .task(id: c.id) { await poll() }
+            .task(id: isOpen) { if isOpen { await poll() } }
         }
     }
 
@@ -318,6 +331,11 @@ struct LogsView: View {
             .frame(height: 30)
         }
         .task(id: "\(sourceID) \(starts)") { await tail() }
+        // Not at once: it would show for an instant before the first lines.
+        .task {
+            try? await Task.sleep(for: .seconds(0.6))
+            loaded = true
+        }
         // The log starts again when the container does. When it stops, what's shown stays.
         .onChange(of: isRunning) { if isRunning { starts += 1 } }
     }
@@ -349,7 +367,6 @@ struct LogsView: View {
     /// Docker's log stream (stream + timestamp per line); it ends when the container stops.
     func tail() async {
         guard case .container(let c) = source else { return await tailPod() }
-        loaded = true
         var wait = 1.0
         // Again when it ends and the container runs: a restart too quick for `isRunning` to show.
         while !Task.isCancelled {
@@ -376,7 +393,6 @@ struct LogsView: View {
     /// kubectl's log stream; it ends when the pod's containers stop.
     func tailPod() async {
         guard case .pod(let p) = source else { return }
-        loaded = true
         for await batch in Kubernetes.logs(p) {
             append(batch.map { e in
                 next += 1

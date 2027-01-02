@@ -179,7 +179,7 @@ struct RootView: View {
         case .networks:
             if let n = model.networks.first(where: { $0.name == model.selectedNetwork }) { NetworkDetail(network: n) } else { NoSelection(noun: "network") }
         case .pods:
-            if let id = model.selectedPod, let p = model.pods.first(where: { $0.id == id }) { PodDetail(pod: p) } else { NoSelection(noun: "pod") }
+            if let id = model.selectedPod, let p = model.pods.first(where: { $0.id == id }) { PodDetail(pod: p).id(id) } else { NoSelection(noun: "pod") }
         case .services:
             if let id = model.selectedService, let s = model.services.first(where: { $0.id == id }) { ServiceDetail(service: s) } else { NoSelection(noun: "service") }
         case .machines:

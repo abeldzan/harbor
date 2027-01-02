@@ -5,6 +5,7 @@ import SwiftUI
 /// A desktop's settings: how to reach it, who else can, and the rest folded, each with what it's set to.
 struct DesktopSettings: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.isOpenPage) private var isOpen
     let desktop: Desktop
     let state: Desktops.State
     /// Its web page, if it has one.
@@ -42,13 +43,15 @@ struct DesktopSettings: View {
         }
         .formStyle(.grouped)
         .safeAreaInset(edge: .bottom, spacing: 0) { if needsRestart, state == .running { restartBar } }
-        .task {
+        .task(id: isOpen) {
+            guard isOpen else { return }
             bridges = await Task.detached { Desktops.bridges() }.value
             await readMac()
         }
         // Its own changes, those of hb and AI agents, and each time it starts.
         .task(id: "\(d.hashValue) \(state == .running) \(model.isBusy(d))") { needsRestart = await Task.detached { Desktops.needsRestart(d) }.value }
-        .task(id: d.drives) {
+        .task(id: "\(isOpen) \(d.drives.hashValue)") {
+            guard isOpen else { return }
             await readHelper()
             guard d.drives?.isEmpty == false else { return }
             while !Task.isCancelled {

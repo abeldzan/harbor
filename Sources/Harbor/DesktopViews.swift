@@ -70,10 +70,11 @@ struct DesktopDetail: View {
     var body: some View {
         @Bindable var model = model
         let d = desktop, state = model.desktopState(d)
-        Group {
-            switch model.desktopTab {
-            case .info, .settings: DesktopSettings(desktop: d, state: state, page: page)
-            case .terminal where d.takesCommands:
+        let tabs: [DetailTab] = d.takesCommands ? [.screen, .settings, .terminal] : [.screen, .settings]
+        Pages(open: model.desktopTab, tabs: tabs) { tab in
+            switch tab {
+            case .settings: DesktopSettings(desktop: d, state: state, page: page)
+            case .terminal:
                 if state == .running {
                     ProcessTerminal(title: d.name) { await Desktops.waitUntilUp(d) ? Desktops.shell(d) : nil }
                         .padding(.leading, 8)
@@ -96,7 +97,7 @@ struct DesktopDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.desktopTab, tabs: d.takesCommands ? [.screen, .settings, .terminal] : [.screen, .settings])
+                SegmentedTabs(selection: $model.desktopTab, tabs: tabs)
             }
             ToolbarItemGroup {
                 if model.isBusy(d) {

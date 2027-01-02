@@ -88,24 +88,25 @@ struct PodDetail: View {
 
     var body: some View {
         @Bindable var model = model
-        Group {
-            switch model.tab {
-            case .info, .stats, .files, .screen, .settings: PodInfo(pod: pod)
-            case .logs: LogsView(pod: pod).id(pod.id)
+        let tabs: [DetailTab] = [.info, .logs, .terminal]
+        Pages(open: model.tab, tabs: tabs) { tab in
+            switch tab {
+            case .logs: LogsView(pod: pod)
             case .terminal:
                 if pod.status == "Running" {
-                    PodTerminal(pod: pod).id(pod.id)
+                    PodTerminal(pod: pod)
                         .padding(.leading, 8)
                         .padding(.top, 4)
                         .background(Color(nsColor: .textBackgroundColor))
                 } else {
                     ContentUnavailableView("\(pod.name) is \(pod.status)", systemImage: "terminal", description: Text("A shell opens once the pod is running."))
                 }
+            default: PodInfo(pod: pod)
             }
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.tab, tabs: [.info, .logs, .terminal])
+                SegmentedTabs(selection: $model.tab, tabs: tabs)
             }
         }
     }

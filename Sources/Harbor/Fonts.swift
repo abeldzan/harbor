@@ -20,10 +20,10 @@ enum FontPrefs {
 
     /// Installed fixed-pitch families, system monospaced first.
     static let monospacedFamilies: [String] = {
-        let fm = NSFontManager.shared
-        let mono = fm.availableFontFamilies.filter { fam in
-            !fam.hasPrefix(".") && fm.font(withFamily: fam, traits: [], weight: 5, size: 12)?.isFixedPitch == true
-        }
+        // Asked of Core Text, which knows without loading every font: that took half a second.
+        let traits = [kCTFontTraitsAttribute: [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue]]
+        let found = CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorCreateWithAttributes(traits as CFDictionary), nil) as? [CTFontDescriptor] ?? []
+        let mono = Set(found.compactMap { CTFontDescriptorCopyAttribute($0, kCTFontFamilyNameAttribute) as? String }).filter { !$0.hasPrefix(".") }
         return [systemMono] + mono.filter { $0 != systemMono }.sorted()
     }()
 }
