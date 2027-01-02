@@ -34,6 +34,7 @@ public final class DesktopControl: @unchecked Sendable {
     public init(_ d: Desktop) throws {
         desktop = d
         guard Desktops.runningPID(d) != nil else { throw VM.Failure("\(d.name) isn't running: hb start \(d.name)") }
+        guard d.screen != false else { throw VM.Failure("\(d.name) has no screen. Turn it on in Harbor, under System in its Settings.") }
         fd = screen_connect(Desktops.screenSocket(d))
         guard fd >= 0 else { throw VM.Failure("\(d.name)'s screen doesn't answer: hb logs \(d.name) shows how it started.") }
         // It keeps telling about frames; reading them keeps it from cutting this off as an app that stopped reading.
@@ -247,6 +248,15 @@ public final class DesktopControl: @unchecked Sendable {
             try press(shift ? [42, code] : [code])
         }
     }
+
+    /// What somebody pastes where nothing takes the clipboard. It's typed at 30 to 60 characters a second.
+    public func paste(_ text: String) throws {
+        guard text.count <= Self.longestPaste else {
+            throw VM.Failure("That's \(text.count.formatted()) characters. Harbor types what you paste there, as nothing in the system takes your Mac's clipboard, and \(Self.longestPaste.formatted()) at most. Share a folder to give it more.")
+        }
+        try type(text, asAgent: false)
+    }
+    static let longestPaste = 2000
 
     /// Keys held together, as `ctrl+alt+t`.
     public func keys(_ combo: String) throws {

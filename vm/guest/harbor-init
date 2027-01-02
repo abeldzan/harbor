@@ -176,12 +176,12 @@ respawn socat UNIX-LISTEN:/run/host-services/ssh-auth.sock,fork,mode=0666,unlink
 # Discard freed disk blocks now and then, so the disk image on the Mac shrinks.
 respawn sh -c 'sleep 3600; fstrim /data >/dev/null 2>&1' &
 # Caches only duplicate macOS's own cache of the disk image, which serves re-reads at GB/s: every 5 seconds, reclaim
-# half of the page cache, buffers and inode cache above a floor, coldest first. The floor starts at 48 MiB. When
-# trimmed pages are read back, what is cached is in use (idle, about 120 MiB: the daemons' code and the files they
-# read at each of the app's requests, evicted and read back every few seconds otherwise): the floor rises to it, up
-# to 128 MiB, and sinks back by 1/32 every 5 seconds nothing is. While pages are being read back fast, a workload
-# uses the cache, and none is trimmed. Then compact, also whenever free memory is scattered again (a big process's
-# exit leaves a few pages in use in many 2 MiB blocks), so it forms whole blocks.
+# half of the page cache, buffers and inode cache above a floor, coldest first. The floor starts at 48 MiB. What is read
+# back after a trim is in use, so the floor rises by as much, up to all there is: a cluster that works with 1 GiB of
+# files keeps it (trimmed anyway, it read 200 MB back each time, and that cost more CPU than all else in the VM). The
+# floor sinks back by 1/32 every 5 seconds nothing is, which halves it in two minutes. While pages are being read back
+# fast, none is trimmed. Then compact, whenever 64 MiB more free memory is scattered than after the last time (a trim,
+# or a big process's exit, leaves a few pages in use in many 2 MiB blocks), so it forms whole blocks.
 stats() {
     # cache (KiB), file refaults (pages), free memory outside whole 2 MiB blocks (KiB)
     awk -v page=$PAGE_KB -v order=$ORDER_2M '/^(Cached|Buffers|SReclaimable):/ { cache += $2 } /^MemFree:/ { free = $2 }
@@ -193,17 +193,17 @@ trim() {
     set -- $(stats); seen=$2 scattered=0 floor=49152
     while sleep 5; do
         set -- $(stats)
-        refaults=$(($2 - seen)); seen=$2
-        if [ "$refaults" -ge 256 ]; then
-            [ "$1" -gt $floor ] && floor=$1; [ $floor -gt 131072 ] && floor=131072
+        back=$((($2 - seen) * PAGE_KB)); seen=$2
+        if [ $back -ge 1024 ]; then
+            floor=$((floor + back)); [ $floor -gt "$1" ] && floor=$1; [ $floor -lt 49152 ] && floor=49152
         elif [ $floor -gt 49152 ]; then
             floor=$((floor - floor / 32))
         fi
-        if [ "$refaults" -lt 2048 ] && [ "$1" -gt $((floor + 8192)) ]; then
+        if [ $back -lt 8192 ] && [ "$1" -gt $((floor + 8192)) ]; then
             echo "$((($1 - floor) / 2))K" > /sys/fs/cgroup/memory.reclaim
-        elif [ "$3" -lt $((scattered + 65536)) ]; then
-            continue
+            set -- $(stats)
         fi
+        [ "$3" -lt $((scattered + 65536)) ] && continue
         echo 1 > /proc/sys/vm/compact_memory
         set -- $(stats); scattered=$3
     done

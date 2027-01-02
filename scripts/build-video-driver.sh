@@ -17,5 +17,5 @@ for a in arm64:gcc x86_64:x86_64-linux-gnu-gcc; do
 done
 S
 cp vm/desktop/video/install.sh build/vm/video.sh
-cp vm/desktop/trust.sh build/vm/trust.sh
+cp vm/desktop/trust.sh vm/desktop/shares.sh build/vm/
 ls -l build/vm/video*

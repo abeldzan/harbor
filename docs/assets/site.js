@@ -15,7 +15,7 @@ const seen = new IntersectionObserver((all) => {
     if (!isIntersecting) v.pause();
     else if (!still.matches && !held.has(v)) v.play().catch(() => {});
   }
-}, { threshold: 0.4 });
+}, { threshold: 0.25 });
 
 for (const el of document.querySelectorAll('.film')) {
   const v = el.querySelector('video');
@@ -94,22 +94,30 @@ function tabs(list, chose) {
   return pick;
 }
 
-// The tour: each clip plays through, then the next tab takes over.
+// The tour: each clip plays through, then the next tab takes over. The boat sails along the quay as they play.
 for (const stage of document.querySelectorAll('[data-tour]')) {
-  const list = stage.querySelector('[role="tablist"]');
-  const meters = [...list.querySelectorAll('.meter i')];
+  const sail = stage.querySelector('.sail');
   const films = [...stage.querySelectorAll('[role="tabpanel"] .film')];
-  let on = 0; // a clip just left still draws a frame, so only the chosen tab's meter moves
-  const pick = tabs(list, (i) => {
+  let on = 0; // a clip just left still draws a frame, so only the chosen one moves the boat
+  const at = (p) => sail.style.setProperty('--at', (on + p) / films.length);
+  let turn;
+  const pick = tabs(stage.querySelector('[role="tablist"]'), (i) => {
+    // Going back to an earlier one, the boat turns round for the way there
+    sail.classList.toggle('back', i < on);
+    clearTimeout(turn);
+    turn = setTimeout(() => sail.classList.remove('back'), 2200);
+    stage.classList.remove('calm');
     on = i;
     films.forEach((f, j) => { if (j !== i) f.querySelector('video').pause(); });
-    meters.forEach((m) => m.style.setProperty('--p', 0));
+    at(0);
     const v = films[i].querySelector('video');
     v.currentTime = 0;
     if (!still.matches) { held.delete(v); v.play().catch(() => {}); }
   });
   films.forEach((f, i) => {
-    f.addEventListener('tick', (e) => { if (i === on) meters[i].style.setProperty('--p', e.detail.d ? e.detail.t / e.detail.d : 0); });
+    f.addEventListener('tick', (e) => { if (i === on) at(e.detail.d ? e.detail.t / e.detail.d : 0); });
+    // The clip's Pause stills the whole harbour
+    f.querySelector('.play').addEventListener('click', () => stage.classList.toggle('calm', f.querySelector('video').paused));
     f.querySelector('video').addEventListener('ended', () => { if (i === on) pick((i + 1) % films.length); });
   });
 }

@@ -46,6 +46,7 @@ struct LogTextView: NSViewRepresentable {
         let storage = text.textStorage!
         let c = context.coordinator
         c.follow = $follow
+        guard context.environment.isOpenPage else { return }  // it catches up once it's open again
         var reading: Int?
         let resumed = follow && !c.followed
         c.followed = follow

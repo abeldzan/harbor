@@ -70,10 +70,11 @@ struct DesktopDetail: View {
     var body: some View {
         @Bindable var model = model
         let d = desktop, state = model.desktopState(d)
-        Group {
-            switch model.desktopTab {
-            case .info, .settings: DesktopSettings(desktop: d, state: state, page: page)
-            case .terminal where d.takesCommands:
+        let tabs: [DetailTab] = d.takesCommands ? [.screen, .settings, .terminal] : [.screen, .settings]
+        Pages(open: model.desktopTab, tabs: tabs) { tab in
+            switch tab {
+            case .settings: DesktopSettings(desktop: d, state: state, page: page)
+            case .terminal:
                 if state == .running {
                     ProcessTerminal(title: d.name) { await Desktops.waitUntilUp(d) ? Desktops.shell(d) : nil }
                         .padding(.leading, 8)
@@ -96,7 +97,7 @@ struct DesktopDetail: View {
         }
         .toolbar {
             ToolbarItem(placement: .principal) {
-                SegmentedTabs(selection: $model.desktopTab, tabs: d.takesCommands ? [.screen, .settings, .terminal] : [.screen, .settings])
+                SegmentedTabs(selection: $model.desktopTab, tabs: tabs)
             }
             ToolbarItemGroup {
                 if model.isBusy(d) {
@@ -145,9 +146,17 @@ struct DesktopPane: View {
 
     var body: some View {
         let state = model.desktopState(desktop)
-        if state.isOn {
+        if state.isOn, desktop.screen == false, !model.isBusy(desktop) {
+            ContentUnavailableView {
+                Label("\(desktop.name) has no screen", systemImage: "display")
+            } description: {
+                Text("It's turned off in Settings, under System.")
+            } actions: {
+                Button("Turn On and Restart") { model.turnOnScreen(desktop) }
+            }
+        } else if state.isOn, desktop.screen != false {
             DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, controlling: !model.watching.contains(desktop.name),
-                          onAgent: { model.watching.insert(desktop.name) }, onGone: { model.scheduleRefresh() }) { window in
+                          onAgent: { model.watching.insert(desktop.name) }, onPaste: { model.paste($0, on: desktop) }, onGone: { model.scheduleRefresh() }) { window in
                 guard model.fullScreenDesktop == desktop.name else { return }
                 model.fullScreenDesktop = nil
                 if !window.styleMask.contains(.fullScreen) { DispatchQueue.main.async { window.toggleFullScreen(nil) } }

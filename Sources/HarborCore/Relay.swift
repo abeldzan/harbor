@@ -17,7 +17,7 @@ final class Relay: @unchecked Sendable {
     /// Published on 127.0.0.1 only, though bound on every address (see `binding`).
     private let loopbackOnly: Bool
 
-    /// Settings ▸ General: published ports answer other devices on the network (Docker Desktop's default), or only
+    /// Settings ▸ Network: published ports answer other devices on the network (Docker Desktop's default), or only
     /// this Mac. Checked per connection, so a change applies at once.
     public static var exposeToNetwork: Bool { UserDefaults.standard.object(forKey: "ports.exposeToNetwork") as? Bool ?? true }
 

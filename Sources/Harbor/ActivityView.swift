@@ -1,7 +1,7 @@
 import HarborCore
 import SwiftUI
 
-/// One row of the Activity window: a running container's use over the last interval.
+/// One row of the Activity window: what a running container or desktop used over the last interval.
 struct ActivityRow: Identifiable {
     let id: String
     let name: String
@@ -15,7 +15,7 @@ struct ActivityRow: Identifiable {
     var processes: Double = 0
 }
 
-/// Every running container and Kubernetes pod container in one sortable table, sampled every 2 seconds.
+/// Every running container, Kubernetes pod container and desktop in one sortable table, sampled every 2 seconds.
 struct ActivityView: View {
     @State private var rows: [ActivityRow] = []
     @State private var sort = [KeyPathComparator(\ActivityRow.cpu, order: .reverse)]
@@ -45,11 +45,11 @@ struct ActivityView: View {
                 .width(min: 70, ideal: 90).alignment(.trailing)
             TableColumn("Disk Written", value: \.writeRate) { r in Text(rate(r.writeRate)).monospacedDigit() }
                 .width(min: 70, ideal: 90).alignment(.trailing)
-            TableColumn("Processes", value: \.processes) { r in Text(Int(r.processes), format: .number).monospacedDigit() }
+            TableColumn("Processes", value: \.processes) { r in Text(r.processes > 0 ? Int(r.processes).formatted() : "—").monospacedDigit() }
                 .width(min: 60, ideal: 70).alignment(.trailing)
         }
         .overlay {
-            if rows.isEmpty { ContentUnavailableView("No Running Containers", systemImage: "gauge.with.dots.needle.33percent") }
+            if rows.isEmpty { ContentUnavailableView("Nothing Is Running", systemImage: "gauge.with.dots.needle.33percent") }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack(spacing: 16) {
@@ -69,6 +69,7 @@ struct ActivityView: View {
 
     private func poll() async {
         while !Task.isCancelled {
+            guard NSApp.occlusionState.contains(.visible) else { try? await Task.sleep(for: Self.interval); continue }
             let running = (try? await Engine.shared.containers())?.filter {
                 // Pods' pause containers hold the pod's network and do nothing else.
                 $0.state == "running" && !$0.name.hasPrefix("buildx_buildkit_") && $0.labels["io.kubernetes.container.name"] != "POD"
@@ -79,24 +80,24 @@ struct ActivityView: View {
                 for await (c, s) in group { if let s { out.append((c, s)) } }
                 return out
             }
+            // A desktop is a VM of its own: what is running in it, only its system knows.
+            let all = samples.map { (id: $0.0.id, name: Self.name($0.0), group: Self.group($0.0), sample: $0.1) }
+                + (await Task.detached { Desktops.samples() }.value).map { (id: "desktop:\($0.desktop.name)", name: $0.desktop.name, group: $0.desktop.systemName, sample: $0.sample) }
             var next: [ActivityRow] = []
-            for (c, s) in samples {
-                var r = ActivityRow(id: c.id, name: Self.name(c), group: Self.group(c))
+            for (id, name, group, s) in all {
+                var r = ActivityRow(id: id, name: name, group: group)
                 r.memory = Double(s.memory)
                 r.processes = Double(s.processes)
-                if let p = last[c.id] {
-                    let wall = s.time.timeIntervalSince(p.time)
-                    if wall > 0 {
-                        r.cpu = max(0, Double(s.cpuUsec &- p.cpuUsec) / (wall * 1_000_000) * 100)
-                        r.rxRate = Double(s.rx &- p.rx) / wall
-                        r.txRate = Double(s.tx &- p.tx) / wall
-                        r.readRate = Double(s.diskRead &- p.diskRead) / wall
-                        r.writeRate = Double(s.diskWritten &- p.diskWritten) / wall
-                    }
+                if let p = last[id] {
+                    r.cpu = s.rate(\.cpuUsec, since: p) / 10_000
+                    r.rxRate = s.rate(\.rx, since: p)
+                    r.txRate = s.rate(\.tx, since: p)
+                    r.readRate = s.rate(\.diskRead, since: p)
+                    r.writeRate = s.rate(\.diskWritten, since: p)
                 }
                 next.append(r)
             }
-            last = Dictionary(samples.map { ($0.0.id, $0.1) }) { a, _ in a }
+            last = Dictionary(all.map { ($0.id, $0.sample) }) { a, _ in a }
             rows = next
             try? await Task.sleep(for: Self.interval)
         }

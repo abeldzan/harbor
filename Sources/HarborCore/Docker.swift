@@ -46,7 +46,11 @@ public enum Docker {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, resp) = try await session.data(for: req)
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await session.data(for: req) } catch {
+            guard VM.isRunning else { throw Failure(description: "Docker is off. Turn it on in Harbor's Settings.") }
+            throw error
+        }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code < 400 else {
             let message = JSON.decode(data)?.string("message") ?? String(decoding: data, as: UTF8.self)
@@ -267,16 +271,20 @@ public final class Engine: Sendable {
         if let e = JSON.decode(pending)?.string("error") { throw Docker.Failure(description: e) }
     }
 
-    public func volumeRows() async throws -> [VolumeRow] {
-        let sizes = Dictionary(
-            ((try? await Docker.get("/system/df?type=volume") as? [String: Any])?["Volumes"] as? [[String: Any]] ?? []).map {
-                ($0.string("Name") ?? "", $0.dict("UsageData").int("Size") ?? 0)
+    /// What each volume takes on disk, by name. Docker goes through every file of every volume for it, which takes seconds.
+    public func volumeSizes() async throws -> [String: Int] {
+        Dictionary(
+            ((try await Docker.get("/system/df?type=volume") as? [String: Any])?["Volumes"] as? [[String: Any]] ?? []).map {
+                ($0.string("Name") ?? "", max(0, $0.dict("UsageData").int("Size") ?? 0))
             }, uniquingKeysWith: { a, _ in a })
+    }
+
+    public func volumeRows() async throws -> [VolumeRow] {
         let volumes = (try await Docker.get("/volumes") as? [String: Any])?["Volumes"] as? [[String: Any]] ?? []
         return volumes.map {
             let name = $0.string("Name") ?? ""
             return VolumeRow(
-                name: name, size: max(0, sizes[name] ?? 0), created: $0.string("CreatedAt").flatMap { try? Date($0, strategy: .iso8601) } ?? .distantPast,
+                name: name, created: $0.string("CreatedAt").flatMap { try? Date($0, strategy: .iso8601) } ?? .distantPast,
                 labels: $0["Labels"] as? [String: String] ?? [:], mountpoint: $0.string("Mountpoint") ?? "")
         }.sorted { $0.created > $1.created }
     }
@@ -297,7 +305,10 @@ public final class Engine: Sendable {
 
     /// nil when dockerd answers, else why not.
     public func serviceProblem() async -> String? {
-        await VM.isUp() ? nil : "The Linux VM is not running"
+        if await VM.isUp() { return nil }
+        guard VM.isRunning else { return "The Linux VM is not running" }
+        // A busy VM can miss one: asked again before the app takes its lists away.
+        return await VM.isUp() ? nil : "Docker isn't answering"
     }
 }
 

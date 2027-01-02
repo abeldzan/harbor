@@ -19,7 +19,7 @@ The second command opens a shell in it. Type a command after the name to run onl
 hb dev uname -a
 ```
 
-{% include clip.html name="machine" label="An Ubuntu machine's terminal in Harbor: checking the release, the user name, then installing a package" %}
+{% include clip.html name="machine" %}
 
 ## Distributions
 

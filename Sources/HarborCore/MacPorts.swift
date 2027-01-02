@@ -9,7 +9,7 @@ import Foundation
 public final class MacPorts: @unchecked Sendable {
     public static let port: UInt16 = 47321
 
-    /// Settings ▸ General. Checked per connection, so a change applies at once.
+    /// Settings ▸ Network. Checked per connection, so a change applies at once.
     public static var reachesLoopback: Bool { UserDefaults.standard.object(forKey: "ports.macLoopback") as? Bool ?? true }
 
     private let lock = NSLock()
@@ -153,9 +153,10 @@ public final class MacPorts: @unchecked Sendable {
         var pids = [pid_t](repeating: 0, count: 4096)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        // For each connection, over every process of the Mac: a URL of each path made this take 8 ms.
         for pid in pids.prefix(max(count, 0)) where pid > 0 {
             guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
-                  programs.contains(URL(fileURLWithPath: String(cString: path)).lastPathComponent) else { continue }
+                  programs.contains((String(cString: path) as NSString).lastPathComponent) else { continue }
             ports.formUnion(listening(pid))
         }
         return ports

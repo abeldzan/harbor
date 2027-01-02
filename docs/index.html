@@ -3,33 +3,62 @@ layout: base
 body: home
 ---
 <main id="main">
-<section class="hero">
-  <div class="wrap head">
-    <h1>Docker, Kubernetes, Linux and Windows, <span>in one Mac app.</span></h1>
-    <div>
-      <p class="lede">Harbor runs the real Docker Engine and Kubernetes in one small Linux VM that starts in about two seconds, and gives every container a name on your Mac. Linux machines, Linux desktops and Windows 11 are a click away, each in a window.</p>
-      <div class="actions">
-        {% include brew.html id="brew-top" %}
-        <a class="more" href="{{ '/guide/' | relative_url }}">Read the guide</a>
-      </div>
-      <p class="needs">Open source. For Macs with Apple silicon on macOS 26. New: <a href="#ai">agents can use a desktop through MCP</a>.</p>
-    </div>
+<section class="hero" data-tour>
+  <svg class="gulls" viewBox="0 0 150 70" aria-hidden="true"><path d="M8 40q9-11 17 0q8-11 17 0"/><path d="M66 18q12-14 22 0q10-14 22 0"/><path d="M118 52q7-8 13 0q6-8 13 0"/></svg>
+  <div class="wrap">
+    <h1>Linux, Windows and Docker on your Mac.</h1>
+    <p class="lede">Harbor is an open source app for Macs with Apple silicon and macOS 26. It installs the desktops for you, and runs the real Docker Engine and Kubernetes.</p>
+    {% include brew.html id="brew-top" %}
   </div>
 
   <div class="wrap">
-    <div class="stage" data-tour>
-      <div class="tabs" role="tablist" aria-label="What Harbor runs">
-        <button type="button" role="tab" id="tab-docker" aria-controls="tour-docker" aria-selected="true"><span class="meter"><i></i></span><b>Docker</b><small>The real Docker Engine</small></button>
-        <button type="button" role="tab" id="tab-kube" aria-controls="tour-kube" aria-selected="false" tabindex="-1"><span class="meter"><i></i></span><b>Kubernetes</b><small>A cluster in the same VM</small></button>
-        <button type="button" role="tab" id="tab-desktop" aria-controls="tour-desktop" aria-selected="false" tabindex="-1"><span class="meter"><i></i></span><b>Linux desktops</b><small>Drawn by your Mac's GPU</small></button>
-        <button type="button" role="tab" id="tab-machine" aria-controls="tour-machine" aria-selected="false" tabindex="-1"><span class="meter"><i></i></span><b>Linux machines</b><small>Your user and your files</small></button>
-        <button type="button" role="tab" id="tab-windows" aria-controls="tour-windows" aria-selected="false" tabindex="-1"><span class="meter"><i></i></span><b>Windows 11</b><small>Installed for you</small></button>
-      </div>
-      <div role="tabpanel" id="tour-docker" aria-labelledby="tab-docker">{% include film.html name="up" once=true eager=true %}</div>
-      <div role="tabpanel" id="tour-kube" aria-labelledby="tab-kube" hidden>{% include film.html name="kube" once=true %}</div>
-      <div role="tabpanel" id="tour-desktop" aria-labelledby="tab-desktop" hidden>{% include film.html name="desktop" once=true %}</div>
-      <div role="tabpanel" id="tour-machine" aria-labelledby="tab-machine" hidden>{% include film.html name="machine" once=true %}</div>
-      <div role="tabpanel" id="tour-windows" aria-labelledby="tab-windows" hidden>{% include film.html name="agent" once=true chapters=false %}</div>
+    <div class="quay" role="tablist" aria-label="What Harbor runs">
+        <button type="button" role="tab" id="tab-desktop" aria-controls="tour-desktop" aria-selected="true"><b>Linux desktops</b><small>Drawn by your Mac's GPU</small>{% include pic.html name="desktop" %}</button>
+        <button type="button" role="tab" id="tab-machine" aria-controls="tour-machine" aria-selected="false" tabindex="-1"><b>Linux machines</b><small>Your user and your files</small>{% include pic.html name="machine" %}</button>
+        <button type="button" role="tab" id="tab-windows" aria-controls="tour-windows" aria-selected="false" tabindex="-1"><b>Windows 11</b><small>Installed for you</small>{% include pic.html name="windows" %}</button>
+        <button type="button" role="tab" id="tab-docker" aria-controls="tour-docker" aria-selected="false" tabindex="-1"><b>Docker</b><small>The real Docker Engine</small>{% include pic.html name="docker" %}</button>
+        <button type="button" role="tab" id="tab-kube" aria-controls="tour-kube" aria-selected="false" tabindex="-1"><b>Kubernetes</b><small>A cluster in the same VM</small>{% include pic.html name="kube" %}</button>
+    </div>
+  </div>
+  <div class="sea">
+    <div class="water" aria-hidden="true"></div>
+    <div class="wrap">
+      <!-- The boat is as far along the quay as the clips have played -->
+      <div class="channel" aria-hidden="true"><div class="sail">{% include pic.html name="boat" %}</div></div>
+        <div role="tabpanel" id="tour-desktop" aria-labelledby="tab-desktop">{% include film.html name="desktop" once=true eager=true %}</div>
+        <div role="tabpanel" id="tour-machine" aria-labelledby="tab-machine" hidden>{% include film.html name="machine" once=true %}</div>
+        <div role="tabpanel" id="tour-windows" aria-labelledby="tab-windows" hidden>{% include film.html name="agent" once=true chapters=false %}</div>
+        <div role="tabpanel" id="tour-docker" aria-labelledby="tab-docker" hidden>{% include film.html name="up" once=true %}</div>
+        <div role="tabpanel" id="tour-kube" aria-labelledby="tab-kube" hidden>{% include film.html name="kube" once=true %}</div>
+    </div>
+  </div>
+</section>
+
+<section class="choose">
+  <div class="wrap split">
+    <div>
+      <h2>Show only what you use.</h2>
+      <p class="lede">Machines, Docker and Kubernetes each have a card in the sidebar, with a picture of what runs in it: a screen for each machine, a box for each container, a dot for each pod. Drag the cards into your order.</p>
+      <p class="lede">Don't need one? Switch it off. If you only use desktops, the Linux VM behind Docker stops too, and takes no memory or CPU.</p>
+      <a class="more" href="{{ '/guide/#choose-what-you-see' | relative_url }}">Choose what you see</a>
+    </div>
+    {% include shot.html name="overview" alt="Harbor's window: in the sidebar a boat on water, four little screens, five coloured boxes and four dots, and beside it everything that runs" %}
+  </div>
+</section>
+
+<section class="desktops band" id="linux">
+  <div class="wrap split flip">
+    {% include shot.html name="desktop-in-app" alt="An Ubuntu desktop with a text editor and a calculator, shown inside Harbor's main window next to the list of machines" %}
+    <div>
+      <h2>Linux desktops, drawn by your Mac's GPU.</h2>
+      <p class="lede">Pick a system, and Harbor downloads it, installs it and starts it. Each desktop is its own VM with sound, a shared clipboard and the folders you share with it.</p>
+      <ul class="systems">
+        <li><b>Ubuntu 26.04</b><span>GNOME · ARM or x86</span></li>
+        <li><b>Fedora 45</b><span>GNOME · ARM or x86</span></li>
+        <li><b>Omarchy 4.6</b><span>Hyprland · ARM or x86</span></li>
+        <li><b>CachyOS</b><span>KDE Plasma · x86</span></li>
+      </ul>
+      <div class="row-links"><a class="more" href="{{ '/guide/desktops/' | relative_url }}">Make a desktop</a><a class="more" href="{{ '/guide/machines/' | relative_url }}">Or a machine with just a shell</a></div>
     </div>
   </div>
 </section>
@@ -76,10 +105,10 @@ body: home
       <div class="names">
         <p>Now reachable from your Mac<span>port</span></p>
         <ul>
-          <li><code><b>web</b>.shop.harbor.local</code><em>80</em></li>
-          <li><code><b>api</b>.shop.harbor.local</code><em>3000</em></li>
-          <li><code><b>db</b>.shop.harbor.local</code><em>5432</em></li>
-          <li><code><b>cache</b>.shop.harbor.local</code><em>6379</em></li>
+          <li style="--c: #46a557"><code><b>web</b>.shop.harbor.local</code><em>80</em></li>
+          <li style="--c: #9a3fc4"><code><b>api</b>.shop.harbor.local</code><em>3000</em></li>
+          <li style="--c: #2f6fe0"><code><b>db</b>.shop.harbor.local</code><em>5432</em></li>
+          <li style="--c: #e0483e"><code><b>cache</b>.shop.harbor.local</code><em>6379</em></li>
         </ul>
       </div>
     </div>
@@ -87,8 +116,6 @@ body: home
   <ul class="wrap ledger">
     <li><h3>Names instead of ports</h3><p><code>web.shop.harbor.local</code> reaches the container from the browser, <code>curl</code> or any program on your Mac, without publishing a port. HTTPS if you want it.</p><a class="more" href="{{ '/guide/names/' | relative_url }}">Names and HTTPS</a></li>
     <li><h3>Kubernetes in the same VM</h3><p>Turn it on in Settings. The cluster uses the same Docker, so the image you just built runs without a push or a registry.</p><a class="more" href="{{ '/guide/kubernetes/' | relative_url }}">Run a cluster</a></li>
-    <li><h3>Logs, a shell and stats</h3><p>Read a container's logs, open its terminal or watch its CPU and memory in the app, beside the command line.</p><a class="more" href="{{ '/guide/containers/' | relative_url }}">Containers</a></li>
-    <li><h3>Bind mounts and ports</h3><p>Bind mounts and published ports work the way your compose files expect.</p><a class="more" href="{{ '/guide/files-and-ports/' | relative_url }}">Files and ports</a></li>
     <li><h3>x86 images</h3><p>Images built only for x86 run alongside your ARM ones, with nothing to switch on.</p><a class="more" href="{{ '/guide/intel/' | relative_url }}">x86 images</a></li>
     <li><h3>Coming from Docker Desktop</h3><p>Harbor copies your images and volumes across and removes nothing, so you can switch back with one command.</p><a class="more" href="{{ '/guide/docker-desktop/' | relative_url }}">Move over</a></li>
   </ul>
@@ -157,37 +184,21 @@ body: home
   </div>
 </section>
 
-<section class="desktops">
-  <div class="wrap split flip">
-    {% include shot.html name="desktop-in-app" alt="A Fedora desktop shown inside Harbor's main window, next to the list of machines" %}
-    <div>
-      <h2>Linux desktops, drawn by your Mac's GPU.</h2>
-      <p class="lede">Pick a system and Harbor downloads it, installs it and starts it, with no questions on the way. Each desktop is its own VM with sound, a shared clipboard and the folders you share with it. Resize the window and the screen follows.</p>
-      <ul class="systems">
-        <li><b>Ubuntu 26.04</b><span>GNOME · ARM or x86</span></li>
-        <li><b>Fedora 45</b><span>GNOME · ARM or x86</span></li>
-        <li><b>Omarchy 4.6</b><span>Hyprland · ARM or x86</span></li>
-        <li><b>CachyOS</b><span>KDE Plasma · x86</span></li>
-      </ul>
-      <div class="row-links"><a class="more" href="{{ '/guide/desktops/' | relative_url }}">Make a desktop</a><a class="more" href="{{ '/guide/machines/' | relative_url }}">Or a machine with just a shell</a></div>
-    </div>
-  </div>
-</section>
-
 <section class="memory">
+  <div class="tide" aria-hidden="true"></div>
   <div class="wrap split">
     <div>
       <h2>Memory comes back when containers stop.</h2>
-      <p class="lede">The VM takes memory as your containers use it and returns what they free within seconds. The limit you set is a ceiling, not a reservation: allowing 16 GB costs nothing while your containers use one.</p>
+      <p class="lede">The water in Harbor's sidebar stands as high as the memory it uses. The VM takes memory as your containers need it and returns what they free within seconds, so the limit you set is a ceiling, not a reservation.</p>
       <a class="more" href="{{ '/guide/memory-and-disk/' | relative_url }}">Memory and disk</a>
     </div>
-    {% include shot.html name="activity" height=784 alt="Harbor's Activity window: memory and CPU over time for the VM and each container" %}
+    {% include shot.html name="activity" height=1045 alt="Harbor's Activity window: CPU, memory, network and disk use of each container, pod, machine and desktop" %}
   </div>
 </section>
 
-<section class="end band">
+<section class="end sea">
   <div class="wrap">
-    <h2><img src="{{ '/assets/icon.png' | relative_url }}" width="72" height="72" alt="">Install Harbor.</h2>
+    <h2>Bring your Mac into harbor.</h2>
     <div>
       {% include brew.html id="brew-end" %}
       <p class="next">Then <a href="{{ '/guide/' | relative_url }}">start your first container</a>, or <a href="{{ '/guide/docker-desktop/' | relative_url }}">move from Docker Desktop</a>.</p>

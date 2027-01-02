@@ -37,8 +37,14 @@ public struct Desktop: Codable, Sendable, Hashable, Identifiable {
     public internal(set) var lan: String? = nil
     /// The Mac's external drives it has for itself.
     public var drives: [Drive]? = nil
+    /// Where it has some of `shares`, by their paths: only in a system from an ISO (vm/desktop/shares.sh).
+    public internal(set) var places: [String: String]? = nil
+    /// Its disks besides its own, by their ids (`Desktops.Disk`).
+    public internal(set) var disks: [String]? = nil
     /// Harbor starts it when it starts.
     public var autostart: Bool? = nil
+    /// False: it has no graphics card, which a server can do without once its system is installed.
+    public var screen: Bool? = nil
 
     static func newMAC() -> String {
         // x2: given out by nobody, so no other card has it.
@@ -89,7 +95,21 @@ extension Desktop {
             return share.path
         }
         shares = tags.map(\.path).filter { !paths.contains($0) }.nilIfEmpty
+        for path in paths { places?[path] = nil }
         return paths
+    }
+
+    /// Has one of `shares` at `place` in a system from an ISO, or without one in /mnt as the others.
+    public mutating func put(_ share: String, at place: String?) throws {
+        guard isISO else { throw VM.Failure("\(name) has its folders in one place. Only a system from an ISO can have them elsewhere.") }
+        guard let place, !place.isEmpty else { places?[share] = nil; return }
+        let parts = place.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        guard place.hasPrefix("/"), !parts.contains(""), !parts.contains("."), !parts.contains(".."), !place.contains(where: { $0 == "\t" || $0.isNewline }) else {
+            throw VM.Failure("“\(place)” isn't a folder in \(name): write its whole path, like /vol1/1000/Photos.")
+        }
+        guard parts.first != "mnt" else { throw VM.Failure("\(name) has all of your Mac's folders in /mnt. Choose a place outside of it.") }
+        if let other = places?.first(where: { $0.value == place && $0.key != share }) { throw VM.Failure("\(name) has \(other.key) at \(place).") }
+        places = (places ?? [:]).merging([share: place]) { $1 }
     }
 }
 
@@ -193,6 +213,11 @@ public enum Desktops {
         return pid
     }
 
+    /// What each one that runs costs the Mac.
+    public static func samples() -> [(desktop: Desktop, sample: StatsSample)] {
+        list().compactMap { d in runningPID(d).flatMap { VM.sample(owner: $0, memoryMiB: d.memoryMiB, traffic: file(d, "traffic")) }.map { (d, $0) } }
+    }
+
     /// Their names for Harbor's DNS.
     static func dnsRecords() -> [String: [String]] {
         Dictionary(uniqueKeysWithValues: list().filter { !$0.address.isEmpty && runningPID($0) != nil }.map { ($0.domain.lowercased(), [$0.address]) })
@@ -251,11 +276,15 @@ public enum Desktops {
     }
 
     /// Where the desktop has a shared folder.
-    public static func sharePlace(_ d: Desktop, _ tag: String) -> String { d.isWindows ? "Z:\\\(tag)" : d.isISO ? "/mnt/\(tag)" : "/media/\(d.user)/Mac/\(tag)" }
-    /// What puts the shared folders at `sharePlace` in a system that Harbor didn't set up.
-    public static let mountShares = "sudo mount -t virtiofs Mac /mnt"
+    public static func sharePlace(_ d: Desktop, _ tag: String) -> String {
+        if let path = shareTags(d).first(where: { $0.tag == tag })?.path, let place = d.places?[path] { return place }
+        return d.isWindows ? "Z:\\\(tag)" : d.isISO ? "/mnt/\(tag)" : "/media/\(d.user)/Mac/\(tag)"
+    }
+    /// What puts the shared folders at `sharePlace` in a system that Harbor didn't set up, from then on.
+    public static let mountShares = runInISO("shares.sh")
     /// What has its programs use the Mac's media engine for video, as the desktops Harbor sets up do by themselves.
-    public static let installVideo = "sudo sh -c 'mkdir -p /run/harbor && mount -t virtiofs harbor /run/harbor && sh /run/harbor/video.sh; umount /run/harbor'"
+    public static let installVideo = runInISO("video.sh")
+    private static func runInISO(_ script: String) -> String { "sudo sh -c 'mkdir -p /run/harbor && mount -t virtiofs harbor /run/harbor && sh /run/harbor/\(script); umount /run/harbor'" }
 
     /// Downloads the system (the first time), makes the disk, and installs it, which takes minutes. Returns once the
     /// desktop has started for the first time. `progress` gets a line about what is going on before the machine runs.
@@ -298,29 +327,31 @@ public enum Desktops {
     static let installerISO = "install.iso"
 
     /// Makes a desktop that starts from an ISO, whose installer then puts a system on its disk. Returns once it has
-    /// started. The ISO stays in it until `eject`: an installed disk goes first. `bridge` and `autostart` as in `Desktop`.
-    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, bridge: String? = nil, autostart: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws {
+    /// started. The ISO stays in it until `eject`: an installed disk goes first. Its disk is in `folder`, or without one with
+    /// the rest of it. `bridge` and `autostart` as in `Desktop`.
+    public static func create(name: String, iso: URL, memoryGiB: Int, diskGiB: Int, in folder: URL? = nil, bridge: String? = nil, autostart: Bool = false, progress: @escaping @Sendable (String) -> Void) async throws {
         guard isValidName(name) else { throw VM.Failure("A machine name is lowercase letters, digits and dashes, starting and ending with a letter or digit.") }
         let fm = FileManager.default
         try await checkFree(name)
         let d = Desktop(name: name, system: ownISO.id, user: "", cpus: defaultCPUs, memoryMiB: memoryGiB * 1024, net: try freeNetwork(), sharesFiles: false, iso: iso.lastPathComponent, bridge: bridge, mac: Desktop.newMAC(),
                         autostart: autostart ? true : nil)
+        let disk = try place(d, systemDisk, in: folder)
         do {
             try fm.createDirectory(at: file(d, "setup"), withIntermediateDirectories: true)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir(name).path)
             try save(d)
             progress("Copying the ISO")
             try await Task.detached {
-                let copy = file(d, installerISO), disk = file(d, "disk.img")
+                let copy = file(d, installerISO), own = file(d, diskPath(systemDisk))
                 try fm.copyItem(at: iso.resolvingSymlinksInPath(), to: copy)
                 try fm.setAttributes([.immutable: false], ofItemAtPath: copy.path)  // a locked one couldn't be ejected
                 try checkISO(copy, name: iso.lastPathComponent)
-                guard fm.createFile(atPath: disk.path, contents: nil, attributes: [.posixPermissions: 0o600]), truncate(disk.path, off_t(max(diskGiB, ownISO.minimumDiskGiB)) << 30) == 0 else {
-                    throw VM.Failure("Could not make a disk of \(diskGiB) GB")
-                }
                 try WindowsSetup.makeVariables(at: file(d, "firmware-vars.fd"))
                 // Its installer is a program in it like any other: there is no state of it here.
                 try Data().write(to: file(d, "setup/installed"))
+                // Last: if anything above fails, nothing is left in somebody's folder.
+                if disk != own { try fm.createSymbolicLink(at: own, withDestinationURL: disk) }
+                try makeDisk(disk, gib: max(diskGiB, ownISO.minimumDiskGiB))
             }.value
         } catch {
             try? fm.removeItem(at: dir(name))
@@ -405,6 +436,7 @@ public enum Desktops {
     public static func save(_ d: Desktop) throws {
         try JSONEncoder().encode(d).write(to: file(d, "desktop.json"), options: .atomic)
         try linkShares(d, in: file(d, "shares"))
+        try writePlaces(d)
     }
 
     static func freeNetwork(besides held: Set<Int> = []) throws -> Int {
@@ -544,7 +576,10 @@ public enum Desktops {
             guard tries < 50 else { throw VM.Failure("\(d.name) is being exported. Delete it once that's done.") }
             try await Task.sleep(for: .milliseconds(100))
         }
+        // Its own disk goes with it wherever it is; others that somebody put elsewhere stay.
+        let own = disk(d, systemDisk)
         try FileManager.default.removeItem(at: dir(d.name))
+        if own.isElsewhere, own.problem == nil { try FileManager.default.removeItem(at: own.file) }
         DriveHelper.forgetUnused()
     }
 
@@ -560,6 +595,7 @@ public enum Desktops {
         var d = list().first { $0.name == d.name } ?? d, held: Set<Int> = []
         if let b = d.bridge, !bridges().contains(where: { $0.id == b }) { throw VM.Failure("\(d.name) is to be on the network of \(b), which this Mac doesn't have now.") }
         // Once, as macOS asks for a password each time.
+        if let problem = diskProblem(d) { throw VM.Failure(problem) }
         let wanted = d.drives ?? [], drives = try await Task.detached { try Drives.open(wanted) }.value
         defer { drives.forEach { close($0) } }
         // And again while macOS waited for the password.
@@ -567,8 +603,10 @@ public enum Desktops {
             guard now.drives ?? [] == wanted else { throw Drives.Asked(description: "\(d.name)'s drives were changed while macOS asked for the password. Start it again.") }
             d = now
         }
+        let disks = try openDisks(d)
+        defer { disks.forEach { close($0) } }
         while true {
-            do { return try await launchOnce(d, installing: image, drives: drives) } catch {
+            do { return try await launchOnce(d, installing: image, drives: drives + disks) } catch {
                 guard VM.tail(of: file(d, "vm.log")).contains("vmnet network failed (1001)"), held.count < 5 else { throw drives.isEmpty ? error : Drives.Asked(description: "\(error)") }
                 held.insert(d.net)
                 d.net = try freeNetwork(besides: held)
@@ -596,8 +634,10 @@ public enum Desktops {
             else if d.isISO {
                 // The firmware starts the first it can: the disk, once there is a system on it, and drives only have files.
                 if hasISO(d) { args += ["--readonly-disk", file(d, installerISO).path] }
-                give(d, ["video.sh": "video.sh", "harbor_drv_video.so": "video-arm64.so"])  // for `installVideo`
+                give(d, ["shares.sh": "shares.sh", "video.sh": "video.sh", "harbor_drv_video.so": "video-arm64.so"])  // for `mountShares` and `installVideo`
+                try writePlaces(d)
                 args += ["--linux", "1", "--share", "harbor:\(file(d, "setup").path)", "--links", try linkShares(d, in: file(d, "shares")).path]
+                if d.screen == false { args += ["--screen", "0"] }
             } else { args += ["--links", try linkShares(d, in: file(d, "shares")).path, "--direct3d", d.gpu == true ? "1" : "0"] }
         } else {
             args += try linuxArguments(d, installing: image)
@@ -607,7 +647,7 @@ public enum Desktops {
             try? VM.copyIfChanged(file(d, "key.pub"), to: file(d, "setup/key.pub"))
             give(d, ["harbor-mac": "harbor-mac", "video.sh": "video.sh", "trust.sh": "trust.sh", "harbor_drv_video.so": d.isX86 ? "video-x86_64.so" : "video-arm64.so"])
         }
-        args += (d.drives ?? []).enumerated().flatMap { ["--drive", "\(3 + $0.offset):\(Drives.id($0.element))"] }  // where spawnDetached puts `drives`
+        args += handedOver(d).enumerated().flatMap { ["--drive", "\(3 + $0.offset):\($0.element)"] }  // where spawnDetached puts `drives`
         let pid = try VM.spawnDetached(bin.appendingPathComponent("harbor-desktop").path, args, log: file(d, "vm.log").path, inherit: drives, env: ["DYLD_LIBRARY_PATH=\(d.gpu == true ? "\(bin.path)/windows:" : "")\(bin.path)"])
         try "\(pid)\n".write(to: file(d, "vm.pid"), atomically: true, encoding: .utf8)
         trace("desktop \(d.name): started (pid \(pid), \(d.cpus) CPUs, up to \(d.memoryMiB) MiB)")
@@ -652,6 +692,15 @@ public enum Desktops {
         }
         for (name, path) in shares { try fm.createSymbolicLink(atPath: folder.appendingPathComponent(name).path, withDestinationPath: path) }
         return folder
+    }
+
+    /// Tells vm/desktop/shares.sh the place of each folder that has one. A system that runs has it follow at once.
+    static func writePlaces(_ d: Desktop) throws {
+        guard d.isISO, FileManager.default.fileExists(atPath: file(d, "setup").path) else { return }
+        // Not in `setup` until it's in place: the desktop can make a link there, which would be written through.
+        let part = file(d, "places.part")
+        try shareTags(d).compactMap { share in d.places?[share.path].map { "\($0)\t\(share.tag)\n" } }.joined().write(to: part, atomically: true, encoding: .utf8)
+        guard Darwin.rename(part.path, file(d, "setup/places").path) == 0 else { throw VM.Failure("Could not write \(file(d, "setup/places").path): \(String(cString: strerror(errno)))") }
     }
 
     /// Its main screen's pixels to a point.

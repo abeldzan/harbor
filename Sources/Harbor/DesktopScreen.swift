@@ -14,6 +14,8 @@ struct DesktopScreen: NSViewRepresentable {
     var controlling = true
     /// An AI agent is about to act on it.
     var onAgent: () -> Void = {}
+    /// Text is pasted, and nothing in the system takes the clipboard, as on a text console.
+    var onPaste: (String) -> Void = { _ in }
     var onGone: () -> Void = {}
     /// When the screen is put in a window.
     var onWindow: (NSWindow) -> Void = { _ in }
@@ -23,8 +25,10 @@ struct DesktopScreen: NSViewRepresentable {
         view.allShortcuts = allShortcuts
         view.controlling = controlling
         view.onAgent = onAgent
+        view.onPaste = onPaste
         view.onGone = onGone
         view.onWindow = onWindow
+        view.isHidden = !context.environment.isOpenPage
     }
     static func dismantleNSView(_ view: DesktopScreenView, coordinator: ()) { view.disconnect() }
 }
@@ -49,6 +53,7 @@ final class DesktopScreenView: NSView {
     var onGone: () -> Void = {}
     var onWindow: (NSWindow) -> Void = { _ in }
     var onAgent: () -> Void = {}
+    var onPaste: (String) -> Void = { _ in }
     var allShortcuts = false { didSet { takeShortcuts() } }
     /// Off, the Mac's mouse and keyboard pass over it, and what they held goes up.
     var controlling = true {
@@ -100,10 +105,21 @@ final class DesktopScreenView: NSView {
         onWindow(window)
     }
 
-    /// Nothing is copied for a window that can't be seen.
+    /// Nothing is copied for a window that can't be seen, or while another tab is open.
     @objc private func windowChanged() {
-        if window?.occlusionState.contains(.visible) == true { connect() } else { disconnect() }
+        if window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor { connect() } else { disconnect() }
         focus()
+    }
+
+    /// Its last picture stays until the next one comes.
+    override func viewDidHide() {
+        super.viewDidHide()
+        windowChanged()
+    }
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        window?.makeFirstResponder(self)
+        windowChanged()
     }
 
     private func connect() {
@@ -234,6 +250,12 @@ final class DesktopScreenView: NSView {
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard e.type == .keyDown, window?.firstResponder === self, controlling else { return false }
         if e.modifierFlags.contains([.command, .control]), e.keyCode == UInt16(kVK_ANSI_F) { return false }
+        if e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command, e.characters == "v", clipboard?.connected == false,
+           let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+            releaseKeys()  // it has ⌘ down, which would make shortcuts of what's typed
+            if !e.isARepeat { onPaste(text) }
+            return true
+        }
         keyDown(with: e)
         return true
     }

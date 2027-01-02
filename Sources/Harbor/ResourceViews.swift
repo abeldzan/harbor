@@ -276,7 +276,7 @@ struct VolumesList: View {
     }
 
     func subtitle(_ v: VolumeRow) -> String {
-        [bytes(v.size), v.labels["com.docker.compose.project"], v.created.formatted(.relative(presentation: .named))]
+        [model.volumeSizes[v.name].map { bytes($0) }, v.labels["com.docker.compose.project"], v.created.formatted(.relative(presentation: .named))]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }
@@ -354,7 +354,7 @@ struct VolumeDetail: View {
                 }
             }
             Section {
-                LabeledContent("Size on disk", value: bytes(volume.size))
+                LabeledContent("Size on disk", value: model.volumeSizes[volume.name].map { bytes($0) } ?? "Measuring…")
                 LabeledContent("Created", value: volume.created.formatted(date: .abbreviated, time: .shortened))
                 LabeledContent("Files") {
                     Button("Browse…") { browsing = true }.buttonStyle(.link)

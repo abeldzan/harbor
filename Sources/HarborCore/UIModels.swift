@@ -174,7 +174,6 @@ public struct ImageRow: Sendable, Identifiable, Hashable {
 public struct VolumeRow: Sendable, Identifiable, Hashable {
     public var id: String { name }
     public let name: String
-    public let size: Int
     public let created: Date
     public let labels: [String: String]
     public let mountpoint: String
@@ -212,6 +211,12 @@ public struct StatsSample: Sendable {
     /// Bytes read from and written to disk, over the container's life.
     public var diskRead: UInt64 = 0
     public var diskWritten: UInt64 = 0
+
+    /// What `count` grew by a second since `before`. One that started over since counts from zero again.
+    public func rate(_ count: KeyPath<StatsSample, UInt64>, since before: StatsSample) -> Double {
+        let wall = time.timeIntervalSince(before.time), now = self[keyPath: count], then = before[keyPath: count]
+        return wall > 0 && now > then ? Double(now - then) / wall : 0
+    }
 }
 
 public enum Platform {

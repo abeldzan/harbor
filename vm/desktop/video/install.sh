@@ -31,12 +31,16 @@ M
 fi
 
 # fnOS's media service only uses graphics cards of the makers it knows, and does with AMD's what this driver can do. So
-# that service, and nothing else, finds the Mac's GPU as a card of AMD's in the list of PCI devices. Its drivers look
-# elsewhere, and see what it is. This is done each time the service starts, and only if that GPU is there.
+# that service finds the Mac's GPU as a card of AMD's in the list of PCI devices. So does the one that tells fnOS's home
+# page and settings which cards there are, and nothing else. Their drivers look elsewhere, and see what it is. This is
+# done as the services start, and only if that GPU is there.
 if [ -x /usr/trim/bin/mediasrv ]; then
     cat > /usr/local/lib/harbor/fnos.sh <<'M'
 #!/bin/sh
 to=/run/harbor-fnos
+# Both services come here, and the first one's list is the other's too: it mustn't go while one has it.
+exec 9> $to.lock && flock 9
+[ -e $to/env ] && exit
 rm -rf $to
 for gpu in /sys/class/drm/renderD*/device; do
     [ "$(cat "$gpu/vendor" "$gpu/device" | tr -d '\n')" = 0x1af40x1050 ] || continue
@@ -50,14 +54,15 @@ for gpu in /sys/class/drm/renderD*/device; do
     break
 done
 M
-    mkdir -p /etc/systemd/system/mediasrv.service.d
+    mkdir -p /etc/systemd/system/mediasrv.service.d /etc/systemd/system/resmon_service.service.d
     cat > /etc/systemd/system/mediasrv.service.d/harbor.conf <<'M'
 [Service]
 ExecStartPre=-+/bin/sh /usr/local/lib/harbor/fnos.sh
 EnvironmentFile=-/run/harbor-fnos/env
 BindReadOnlyPaths=-/run/harbor-fnos/pci:/sys/bus/pci/devices
 M
-    systemctl daemon-reload && systemctl try-restart mediasrv
+    grep -v ^EnvironmentFile /etc/systemd/system/mediasrv.service.d/harbor.conf > /etc/systemd/system/resmon_service.service.d/harbor.conf
+    systemctl daemon-reload && systemctl try-restart mediasrv resmon_service
     echo "Done. Now turn on the GPU in fnOS's settings, where it's called AMD Device 1050."
 fi
 

@@ -2,7 +2,7 @@
 layout: base
 body: docs
 ---
-{% assign pages = "" | split: "" %}{% for s in site.data.nav %}{% for p in s.pages %}{% assign pages = pages | push: p %}{% endfor %}{% endfor %}
+{% assign pages = "" | split: "" %}{% for s in site.data.nav %}{% for p in s.pages %}{% assign pages = pages | push: p %}{% if p.url == page.url %}{% assign part = s %}{% endif %}{% endfor %}{% endfor %}
 <div class="book">
   <nav class="shelf" aria-label="Docs">
     <button type="button" class="shelf-open" popovertarget="shelf">All pages</button>
@@ -13,7 +13,7 @@ body: docs
     </div>
   </nav>
   <main id="main" class="page">
-    <h1>{{ page.title }}</h1>
+    <h1>{{ page.title }}{% if part %}{% include pic.html name=part.pic %}{% endif %}</h1>
     {{ content }}
     {% for p in pages %}{% if p.url == page.url %}{% assign at = forloop.index0 %}{% endif %}{% endfor %}
     <nav class="turn" aria-label="Next and previous page">

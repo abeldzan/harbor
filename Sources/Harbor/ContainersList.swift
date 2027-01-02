@@ -8,31 +8,21 @@ struct ContainersList: View {
     @AppStorage("showStopped") private var showStopped = true
     @AppStorage("sortByCreated") private var sortByCreated = false
     @State private var confirmGroup: ContainerGroup?
-    /// Collapsed compose projects (and the Kubernetes group), kept across launches.
+    /// Collapsed compose projects, kept across launches.
     @State private var collapsed = CollapsedGroups.load("collapsedGroups")
 
     var body: some View {
         @Bindable var model = model
         let groups = model.groups
         let running = filter(groups.running), stopped = showStopped ? filter(groups.stopped) : []
-        let kube = kubeRows
-        // The Kubernetes group sits with running groups while the cluster runs (or starts), with stopped ones otherwise.
-        let kubeUp = model.kube?.isRunning == true || model.busy.contains("kubernetes")
-        let kubeShown = model.kube != nil && (search.isEmpty || !kube.isEmpty || "kubernetes".localizedCaseInsensitiveContains(search))
         List(selection: model.selection(.containers)) {
             ForEach(running) { g in group(g) }
-            if kubeShown && kubeUp { kubernetesGroup(kube) }
-            if !stopped.isEmpty || (kubeShown && !kubeUp && showStopped) {
-                Section("Stopped") {
-                    ForEach(stopped) { g in group(g) }
-                    if kubeShown && !kubeUp { kubernetesGroup(kube) }
-                }
-            }
+            if !stopped.isEmpty { Section("Stopped") { ForEach(stopped) { g in group(g) } } }
         }
         .listSearch($search, prompt: "Search Containers")
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
         .onDeleteCommand { model.confirmDelete(model.containers.filter { model.selections[.containers]?.contains($0.id) == true }) }
-        .overlay { if !kubeShown { emptyState(nothingMatched: !model.containers.isEmpty && running.isEmpty && stopped.isEmpty) } }
+        .overlay { if running.isEmpty && stopped.isEmpty { emptyState } }
         .navigationTitle("Containers")
         .navigationSubtitle(model.listed ? "\(model.runningCount) running" : "")
         .toolbar {
@@ -60,29 +50,19 @@ struct ContainersList: View {
         }
     }
 
-    @ViewBuilder func emptyState(nothingMatched: Bool) -> some View {
-        if model.busy.contains("service") {
-            ContentUnavailableView {
-                Label("Starting Linux VM…", systemImage: "shippingbox")
-            } description: {
-                VStack(spacing: 10) {
-                    Text("The first start installs Docker in Harbor's Linux VM, which takes about a minute.")
-                    ProgressView().controlSize(.small)
-                }
-            }
-        } else if model.serviceProblem != nil {
-            ContentUnavailableView {
-                Label("The Linux VM is off", systemImage: "power")
-            } description: {
-                Text("Harbor runs containers in its Linux VM. Start it to see your containers.")
-            } actions: {
-                Button("Start Linux VM") { model.startService() }.buttonStyle(.borderedProminent)
-            }
-        } else if nothingMatched {
+    @ViewBuilder var emptyState: some View {
+        let hidden = model.groups.stopped.count
+        if !search.isEmpty {
             ContentUnavailableView.search(text: search)
-        } else if !model.listed && model.containers.isEmpty {
+        } else if !model.listed {
             ProgressView()
-        } else if model.containers.isEmpty {
+        } else if hidden > 0 {
+            ContentUnavailableView {
+                Label("Nothing is running", systemImage: "shippingbox")
+            } actions: {
+                Button("Show Stopped Containers") { showStopped = true }
+            }
+        } else {
             ContentUnavailableView {
                 Label("No containers yet", systemImage: "shippingbox")
             } description: {
@@ -98,19 +78,6 @@ struct ContainersList: View {
             if g.title.localizedCaseInsensitiveContains(search) { return g }
             let hits = g.containers.filter { $0.name.localizedCaseInsensitiveContains(search) || $0.image.localizedCaseInsensitiveContains(search) }
             return hits.isEmpty ? nil : ContainerGroup(project: g.project, containers: hits)
-        }
-    }
-
-    /// One row per container Kubernetes itself runs (system pods), matching the search; workloads are under Pods.
-    var kubeRows: [(tag: String, pod: PodRow, container: PodRow.Container)] {
-        model.pods.filter(\.isSystem).flatMap { p in p.containers.map { (tag: "k8s:\(p.id)/\($0.name)", pod: p, container: $0) } }
-            .filter { search.isEmpty || $0.pod.name.localizedCaseInsensitiveContains(search) || $0.container.image.localizedCaseInsensitiveContains(search) }
-    }
-
-    @ViewBuilder func kubernetesGroup(_ rows: [(tag: String, pod: PodRow, container: PodRow.Container)]) -> some View {
-        let open = isOpen("kubernetes")
-        GroupHeader(expanded: open, toggle: { toggle("kubernetes") }) { KubernetesGroupRow(count: rows.count) } content: {
-            ForEach(rows, id: \.tag) { r in PodContainerRow(pod: r.pod, container: r.container).groupChild(last: r.tag == rows.last?.tag).tag(r.tag) }
         }
     }
 

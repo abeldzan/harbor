@@ -5,8 +5,8 @@
 
 // screen.m: what Linux draws, for the app to show, and the app's input. vm.m: the VM itself.
 bool screen_start(const char *name, const char *socket_path);
-/// `devices` is either kind of device manager. `direct3d`: Windows has Harbor's GPU driver.
-void screen_add_devices(void *devices, bool windows, bool firmware, bool direct3d, int width, int height, int dpi, int refresh);
+/// `devices` is either kind of device manager. `on`: it has a graphics card. `direct3d`: Windows has Harbor's GPU driver.
+void screen_add_devices(void *devices, bool on, bool windows, bool firmware, bool direct3d, int width, int height, int dpi, int refresh);
 void video_start(void);  // video.m: decodes and encodes Linux's video
 /// The console port of Linux's SPICE agent: ends of pipes for libkrun.
 bool agent_start(int *guest_reads, int *guest_writes);

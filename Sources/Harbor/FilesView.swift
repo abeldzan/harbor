@@ -6,12 +6,13 @@ import SwiftUI
 /// anything from its menu; add files with + or by dropping them from Finder.
 struct FilesView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.isOpenPage) private var isOpen
     let root: FileBrowser.Root
     let title: String
     @State private var path = "/"
     @State private var entries: [FileBrowser.Entry] = []
     @State private var problem: String?
-    @State private var loading = false
+    @State private var loading = true
     @State private var selection: Set<String> = []
 
     var body: some View {
@@ -73,7 +74,7 @@ struct FilesView: View {
             upload(urls.filter(\.isFileURL))
             return true
         }
-        .task(id: path) { await load() }
+        .task(id: "\(isOpen) \(path)") { if isOpen { await load() } }
     }
 
     var parent: String { path == "/" ? "/" : (path as NSString).deletingLastPathComponent }

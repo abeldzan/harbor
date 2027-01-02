@@ -7,7 +7,7 @@ Harbor and Docker Desktop can be open at the same time, so you can move without 
 ## Copy images and volumes
 
 1. Start Docker Desktop and Harbor.
-2. In Harbor, open **Settings → General** and press **Import Images and Volumes**.
+2. In Harbor, open **Settings → Docker** and press **Import**.
 
 Harbor copies every image, and each volume it doesn't already have. Nothing is removed from Docker Desktop.
 
