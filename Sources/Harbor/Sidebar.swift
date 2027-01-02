@@ -58,6 +58,7 @@ private struct CardGround: ViewModifier {
 /// A boat on water that stands as high as the Mac's memory is used by Harbor.
 private struct OverviewCard: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var still
     private static let height: CGFloat = 76
 
     var body: some View {
@@ -66,13 +67,7 @@ private struct OverviewCard: View {
         let used = (Double(model.memoryUsed) / 1_073_741_824).formatted(.number.precision(.fractionLength(0...1)))
         Button { model.section = .overview } label: {
             ZStack(alignment: .bottom) {
-                Water(level: level).fill(.cyan.gradient.opacity(0.35))
-                HStack {
-                    Spacer()
-                    Image(systemName: "sailboat.fill").font(.system(size: 24)).foregroundStyle(.primary.opacity(0.85))
-                        .padding(.trailing, 22).padding(.bottom, level - 5)
-                }
-                Water(level: level - 5, phase: 0.45).fill(.blue.gradient.opacity(0.45))
+                Sea(level: level, still: still)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Overview").font(.headline)
                     Text(model.memoryUsed == 0 ? " " : "\(used) GB in use").font(.caption).foregroundStyle(.secondary).monospacedDigit()
@@ -85,27 +80,123 @@ private struct OverviewCard: View {
             .modifier(CardGround(color: .cyan, open: model.section == .overview))
         }
         .buttonStyle(.plain)
-        .animation(Motion.move, value: model.memoryUsed)
         .help("The water shows how much of this Mac's memory Harbor uses")
         .accessibilityLabel("Overview, \(used) gigabytes of memory in use")
         .accessibilityAddTraits(model.section == .overview ? .isSelected : [])
     }
 }
 
-private struct Water: Shape {
-    var level: CGFloat
-    var phase = 0.0
-    var animatableData: CGFloat { get { level } set { level = newValue } }
+/// The water and the boat. Core Animation moves them in the window server: SwiftUI would draw the sidebar again for every frame.
+private struct Sea: NSViewRepresentable {
+    let level: CGFloat
+    let still: Bool
 
-    func path(in r: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: r.minX, y: r.maxY))
-        for x in stride(from: r.minX, through: r.maxX + 2, by: 2) {
-            p.addLine(to: CGPoint(x: x, y: r.maxY - level + sin((x / 78 + phase) * 2 * .pi) * 2.5))
+    func makeNSView(context: Context) -> SeaView { SeaView() }
+    func updateNSView(_ view: SeaView, context: Context) { view.set(level: level, still: still) }
+}
+
+private final class SeaView: NSView {
+    private struct Wave {
+        let layer = CAShapeLayer(), color: NSColor, length: CGFloat, height: CGFloat, below: CGFloat, seconds: Double
+    }
+    // Back to front. Lengths and times that don't divide each other, so the water never looks the same twice.
+    private let waves = [
+        Wave(color: .systemCyan.withAlphaComponent(0.28), length: 118, height: 4.5, below: 0, seconds: 9),
+        Wave(color: .systemTeal.withAlphaComponent(0.35), length: 92, height: 4, below: 3, seconds: -6.5),
+        Wave(color: .systemBlue.withAlphaComponent(0.55), length: 74, height: 3.2, below: 7, seconds: 4.5),
+    ]
+    private let boat = CALayer(), boatShape = CALayer()
+    private var level: CGFloat = 0
+    private var still: Bool?
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        for (k, w) in waves.enumerated() {
+            // Wider than any sidebar by a wavelength to drift by, and deeper than the card. Its surface is at y = 0.
+            let path = CGMutablePath(), width = 900 + w.length
+            path.move(to: CGPoint(x: 0, y: -200))
+            for x in stride(from: 0, through: width, by: 2) { path.addLine(to: CGPoint(x: x, y: sin(x / w.length * 2 * .pi) * w.height)) }
+            path.addLine(to: CGPoint(x: width, y: -200))
+            w.layer.path = path
+            w.layer.zPosition = CGFloat(k * 2)
+            layer?.addSublayer(w.layer)
         }
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
-        p.closeSubpath()
-        return p
+        let symbol = NSImage(systemSymbolName: "sailboat.fill", accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 24, weight: .regular))
+        boat.bounds.size = symbol?.size ?? .zero
+        boat.anchorPoint = CGPoint(x: 0.5, y: 0.15)  // it rocks about its hull
+        boat.zPosition = 3  // in front of two waves, behind the last
+        boatShape.frame = boat.bounds
+        boatShape.contents = symbol?.layerContents(forContentsScale: 2)
+        boatShape.contentsScale = 2
+        boat.mask = boatShape
+        layer?.addSublayer(boat)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    /// The card is a button, and this only its picture.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func set(level: CGFloat, still: Bool) {
+        if level != self.level {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(still || self.level == 0 ? 0 : 0.8)
+            self.level = level
+            place()
+            CATransaction.commit()
+        }
+        if still != self.still { self.still = still; move() }
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        place()
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        for w in waves { w.layer.contentsScale = window?.backingScaleFactor ?? 2 }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {  // also when the Mac turns light or dark
+        for w in waves { w.layer.fillColor = w.color.cgColor }
+        boat.backgroundColor = NSColor.labelColor.withAlphaComponent(0.85).cgColor
+    }
+
+    private func place() {
+        for w in waves { w.layer.position = CGPoint(x: 0, y: level - w.below) }
+        boat.position = CGPoint(x: bounds.width - 36, y: level - 7)  // its wake is under the last wave
+    }
+
+    private func move() {
+        for l in waves.map(\.layer) + [boat] { l.removeAllAnimations() }
+        guard still == false else { return }
+        for (k, w) in waves.enumerated() {
+            loop(w.layer, "transform.translation.x", w.seconds > 0 ? -w.length : 0, w.seconds > 0 ? 0 : -w.length, abs(w.seconds), back: false)
+            loop(w.layer, "transform.scale.y", 0.6, 1.35, 2.3 + Double(k) * 0.7)
+        }
+        loop(boat, "transform.rotation.z", -0.09, 0.09, 2.1)
+        loop(boat, "transform.translation.y", -1.5, 2, 1.7)
+    }
+
+    /// Goes from `a` to `b` for ever, and the same way back unless it starts over.
+    private func loop(_ layer: CALayer, _ key: String, _ a: CGFloat, _ b: CGFloat, _ seconds: Double, back: Bool = true) {
+        let m = CABasicAnimation(keyPath: key)
+        m.fromValue = a
+        m.toValue = b
+        m.duration = seconds
+        m.autoreverses = back
+        m.timingFunction = CAMediaTimingFunction(name: back ? .easeInEaseOut : .linear)
+        m.repeatCount = .infinity
+        m.isRemovedOnCompletion = false
+        m.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)  // enough for water, and easy on the battery
+        layer.add(m, forKey: key)
     }
 }
 
@@ -123,9 +214,9 @@ private struct FeatureCard: View {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack(spacing: 7) {
                         Image(systemName: f.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(f.color).frame(width: 18)
-                        Text(f.title).font(.headline)
+                        Text(f.title).font(.headline).lineLimit(1).layoutPriority(1)
                         Spacer(minLength: 4)
-                        Text(state).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        Text(state).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                     }
                     if f != .machines { picture }
                 }
@@ -162,10 +253,9 @@ private struct FeatureCard: View {
         } isTargeted: { dropping = $0 }
     }
 
-    private var containers: [ContainerView] {
-        model.containers.filter { $0.machine == nil }.sorted { ($0.isRunning ? 0 : 1, $0.name) < ($1.isRunning ? 0 : 1, $1.name) }
-    }
-    private var pods: [PodRow] { model.pods.filter { !$0.isSystem }.sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) } }
+    private var containers: [ContainerView] { model.containers.filter { $0.machine == nil } }
+    private var pods: [PodRow] { model.pods.filter { !$0.isSystem } }
+    private var readyPods: Int { pods.count(where: \.isHealthy) }
     private var hasPicture: Bool {
         switch feature {
         case .machines: !linux.isEmpty || !model.desktops.isEmpty
@@ -179,20 +269,17 @@ private struct FeatureCard: View {
         if feature == .machines { return hasPicture ? "\(model.runningMachines) running" : "None yet" }
         if model.busy.contains("service") || feature == .kubernetes && model.busy.contains("kubernetes") || !model.loaded && model.vmUp { return "Starting…" }
         guard model.vmUp, feature == .docker || model.kube != nil else { return "Stopped" }
-        return feature == .docker ? "\(model.runningCount) running" : count(pods.count, "pod")
+        return feature == .docker ? "\(model.runningCount) running" : readyPods == pods.count ? "\(readyPods) ready" : "\(readyPods)/\(pods.count) ready"
     }
 
     @ViewBuilder private var picture: some View {
         if hasPicture, feature == .docker {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 24, maximum: 24), spacing: 3)], alignment: .leading, spacing: 3) {
-                ForEach(containers.prefix(40)) { Cargo(container: $0) }
-            }
+            let running = containers.filter(\.isRunning), bad = running.count { $0.dot == .orange }
+            HealthBar(good: running.count - bad, bad: bad, off: containers.count - running.count, color: feature.color)
+                .help(bad == 0 ? "\(running.count) running, \(containers.count - running.count) stopped" : "\(bad) of \(running.count) running need attention")
         } else if hasPicture {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 9, maximum: 9), spacing: 5)], alignment: .leading, spacing: 5) {
-                ForEach(pods.prefix(90)) { p in
-                    Circle().fill(p.isHealthy ? feature.color : .orange).frame(width: 9, height: 9).help(p.name)
-                }
-            }
+            HealthBar(good: readyPods, bad: pods.count - readyPods, color: feature.color)
+                .help(readyPods == pods.count ? "All pods are ready" : "\(pods.count - readyPods) not ready")
         }
     }
 
@@ -210,23 +297,28 @@ private struct FeatureCard: View {
     }
 }
 
-/// A container as one on a ship: in its image's colour while it runs, and an outline while it doesn't.
-private struct Cargo: View {
-    let container: ContainerView
+/// How much of what there is runs well. One bar, so a thousand take no more room than three.
+private struct HealthBar: View {
+    let good: Int
+    let bad: Int
+    var off = 0
+    let color: Color
 
     var body: some View {
-        let c = container, shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-        let color = c.dot == .orange ? .orange : ImageStyle.of(c.image).color
-        ZStack {
-            if c.isRunning {
-                shape.fill(color.gradient)
-                HStack(spacing: 3) { ForEach(0..<4, id: \.self) { _ in Rectangle().fill(.black.opacity(0.18)).frame(width: 1) } }.padding(.vertical, 2.5)
-            } else {
-                shape.strokeBorder(.secondary.opacity(0.55))
+        let parts: [(n: Int, fill: AnyShapeStyle)] = [(good, .init(color.gradient)), (bad, .init(.orange.gradient)), (off, .init(.primary.opacity(0.12)))]
+        let shown = parts.filter { $0.n > 0 }
+        GeometryReader { g in
+            // Each part is at least a round dot: one that fails among hundreds has to be seen.
+            let least = 5.0, total = Double(good + bad + off), taken = Double(shown.count) * (least + 2) - 2
+            let room = max(0, g.size.width - taken)
+            HStack(spacing: 2) {
+                ForEach(shown.indices, id: \.self) { k in
+                    Capsule().fill(shown[k].fill).frame(width: least + room * Double(shown[k].n) / total)
+                }
             }
         }
-        .frame(width: 24, height: 13)
-        .help("\(c.name): \(c.isRunning ? "running" : "stopped")")
+        .frame(height: 5)
+        .eased([good, bad, off])
     }
 }
 

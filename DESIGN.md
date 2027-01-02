@@ -52,7 +52,7 @@ rounded:
 
 # Harbor website
 
-A harbour by daylight, drawn with the same pictures as the app's sidebar: a boat on water, little screens, cargo boxes, a ship's wheel of pods. What Harbor runs stands on a quay, its footage floats on the sea below, and the page ends at sea. Everything else is cool paper with the icon's deep blue as ink. The site is light only. Terminals, code and the sea are the dark things on it.
+A harbour by daylight, drawn with the boat on water and the little screens of the app's sidebar, and with cargo boxes and a ship's wheel for containers and pods. What Harbor runs stands on a quay, its footage floats on the sea below, and the page ends at sea. Everything else is cool paper with the icon's deep blue as ink. The site is light only. Terminals, code and the sea are the dark things on it.
 
 ## Colour
 
@@ -60,7 +60,7 @@ A harbour by daylight, drawn with the same pictures as the app's sidebar: a boat
 - `.band` is a white section between paper ones, with a hairline above and below: the AI agents section and the closing install.
 - `paper` is the ground, `raise` what sits on it (the install command, screenshots), `sunk` the address bar. Text is `ink`, then `soft`, then `faint` for small print.
 - The sea (`.sea`) runs from `sea-top` to `sea-deep`, with a `foam` wave behind its own; it sets `color-scheme: dark` and brighter small text. It is for the hero's footage, the closing install and the footer, never behind a page's reading text.
-- One accent, the icon's blue: `blue` for links and what is current, `fill` for the selection, focus rings and dots. No other gradient, no glow. Colour beyond that means something: a cargo box has its service's colour, as in the app, and footage keeps its own.
+- One accent, the icon's blue: `blue` for links and what is current, `fill` for the selection, focus rings and dots. No other gradient, no glow. Colour beyond that means something: a cargo box has its service's colour, and footage keeps its own.
 - Structure comes from hairlines (`rule`, `rule-2`), not boxes: sections of a page are ruled lists and columns, never cards.
 
 ## Type

@@ -16,7 +16,7 @@ Open Harbor from Applications. It starts a small Linux VM in about two seconds, 
 
 {% include shot.html name="overview" alt="Harbor's Overview: a card each for Machines, Docker and Kubernetes in the sidebar, and everything that runs beside them" %}
 
-The sidebar has a card each for **Machines**, **Docker** and **Kubernetes**, which shows what runs: a screen for each machine, a box for each container, a dot for each pod. Drag a card to move it. The water under the boat shows how much of your Mac's memory Harbor uses.
+The sidebar has a card each for **Machines**, **Docker** and **Kubernetes**, which shows what runs: a screen for each machine, and a bar for your containers and pods. Orange in a bar is what needs attention, and gray is what's stopped. Drag a card to move it. The water under the boat shows how much of your Mac's memory Harbor uses.
 
 Turn off what you don't use with **Customize** at the sidebar's foot, or in **Settings → General**:
 
