@@ -1,5 +1,5 @@
 title: Harbor
-description: Docker, Kubernetes, Linux desktops and Windows 11 on your Mac, from one native app.
+description: Linux desktops, Windows 11, Docker and Kubernetes on your Mac, from one native app.
 url: https://harbor.abeldzan.dev
 baseurl: ""
 repo: https://github.com/abeldzan/harbor

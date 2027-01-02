@@ -18,7 +18,7 @@ Edits, new files and deletions on the Mac reach file watchers in the container. 
 
 `-p 8080:80` answers on `localhost:8080`, for TCP and UDP.
 
-Other devices on your network can reach published ports too, as they can with Docker Desktop. To keep them on this Mac, turn off **Ports reachable from other devices** in **Settings → General**.
+Other devices on your network can reach published ports too, as they can with Docker Desktop. To keep them on this Mac, turn off **Other devices can reach published ports** in **Settings → Network**.
 
 A port you didn't publish is still reachable from your Mac, by [the container's name]({{ '/guide/names/' | relative_url }}) or its IP address.
 

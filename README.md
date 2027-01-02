@@ -2,12 +2,12 @@
 
 # Harbor
 
-Docker, Kubernetes, Linux and Windows on your Mac, in one native app. One small Linux VM runs the real Docker Engine
+Linux, Windows, Docker and Kubernetes on your Mac, in one native app. One small Linux VM runs the real Docker Engine
 and, when you turn it on, Kubernetes. Linux machines, Linux desktops and Windows 11 each open in a window.
 
 **[Website](https://harbor.abeldzan.dev/)** · **[Guide](https://harbor.abeldzan.dev/guide/)** · **[Releases](https://github.com/abeldzan/harbor/releases)**
 
-![Harbor's window: a compose project's containers, with one container's CPU and memory](docs/assets/media/up.webp)
+![Harbor's window: the sidebar pictures the machines, containers and pods that run, and the overview lists them](docs/assets/media/overview.webp)
 
 ## Install
 
@@ -16,7 +16,7 @@ brew install --cask abeldzan/tap/harbor
 ```
 
 Harbor needs a Mac with Apple silicon and macOS 26. Open it from Applications, then press **Use Harbor** in
-**Settings → General** so `docker` talks to it. [The guide](https://harbor.abeldzan.dev/guide/) takes it from there.
+**Settings → Docker** so `docker` talks to it. [The guide](https://harbor.abeldzan.dev/guide/) takes it from there.
 
 The app is ad-hoc signed and not notarized, so install it with Homebrew. macOS blocks a dmg you download by hand until
 you run `xattr -dr com.apple.quarantine /Applications/Harbor.app`.
@@ -68,7 +68,7 @@ just desktop                # what runs Linux desktops, into build/desktop and b
 just direct3d               # what gives Windows desktops the GPU, into build/desktop (needs Xcode's Metal toolchain; builds LLVM the first time)
 just windows                # what installs Windows: firmware and drivers, into build/vm (downloads 880 MB; `gh`, logged in, gets the GPU driver)
 just                       # stop, rebuild and open the app (it hosts the daemon); `just stop` to quit
-swift run harbord context   # or Settings → Use Harbor: creates and selects the `harbor` docker context
+swift run harbord context   # or Settings → Docker → Use Harbor: creates and selects the `harbor` docker context
 sudo sh -c "mkdir -p /etc/resolver && printf 'nameserver 127.0.0.1\nport 53\n' > /etc/resolver/harbor.local"
 ```
 
@@ -78,7 +78,7 @@ image and keeps everything it writes (images, containers, volumes, k3s) on a spa
 `~/.harbor/vm/disk.img`; an app update replaces the root image and keeps the disk.
 
 The VM keeps running when the app quits, with the kernel and root image it started from. After rebuilding either, or
-`harbor-vm`, run `just`, then choose **Restart Linux VM…** from the menu bar icon. Running containers stop.
+`harbor-vm`, run `just`, then choose **Restart…** next to **Linux VM** in Settings → Resources. Running containers stop.
 
 Headless alternative to the app: `just daemon` (it quits the app: run one or the other). `harbord stop` powers the VM
 off, `harbord kubernetes on|off|reset` manages the cluster, `harbord sh CMD` runs a command in the VM.

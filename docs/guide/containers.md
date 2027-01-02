@@ -4,7 +4,7 @@ description: See, start, stop and look inside your containers in Harbor.
 ---
 Harbor runs the real Docker Engine, so `docker`, `docker compose` and `docker buildx` do what they always did. The app shows the result, grouped by Compose project.
 
-{% include clip.html name="up" label="A compose project starting in Harbor, then the web container's details, the api's logs and its CPU graph" caption="docker compose up, seen from the app." %}
+{% include clip.html name="up" %}
 
 ## Look inside one
 
@@ -38,15 +38,17 @@ Point at a project's heading to start, stop or delete all its containers. Right-
 
 ## See what is busy
 
-Press <kbd>⌥⌘A</kbd> for the Activity window: everything running, and what it uses.
+Press <kbd>⌥⌘A</kbd> for the Activity window: every container, pod, Linux machine and [desktop]({{ '/guide/desktops/' | relative_url }}) that runs, with the CPU, memory, network and disk it uses. A desktop's row is what it takes from your Mac, not what its own system says.
 
-{% include shot.html name="activity" height="784" alt="The Activity window listing running containers with their CPU and memory" %}
+The meters in **Overview** add it all up: what the Linux VM and the desktops use of your Mac together.
+
+{% include shot.html name="activity" height=1045 alt="The Activity window listing running containers with their CPU and memory" %}
 
 ## From the keyboard
 
 | Keys | What they do |
 | --- | --- |
-| <kbd>⌘1</kbd> to <kbd>⌘9</kbd> | Go to a section, in the sidebar's order |
+| <kbd>⌘1</kbd> to <kbd>⌘9</kbd> | Go to a page, in the sidebar's order |
 | <kbd>⌥⌘F</kbd> | Search the list |
 | <kbd>⌥⌘1</kbd> to <kbd>⌥⌘5</kbd> | Info, Stats, Logs, Terminal and Files of the container shown |
 | <kbd>⌥⌘R</kbd> | Restart it |

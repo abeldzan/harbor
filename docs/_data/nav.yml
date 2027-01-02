@@ -1,26 +1,32 @@
 - title: Start
+  pic: boat
   pages:
     - {title: Install Harbor, url: /guide/}
     - {title: Move from Docker Desktop, url: /guide/docker-desktop/}
-- title: AI agents
+- title: Machines
+  pic: desktop
   pages:
-    - {title: Connect an agent, url: /guide/agents/}
-    - {title: MCP tools, url: /guide/mcp/}
-    - {title: Agents on a desktop, url: /guide/agent-desktops/}
+    - {title: Linux machines, url: /guide/machines/}
+    - {title: Desktops, url: /guide/desktops/}
 - title: Docker
+  pic: docker
   pages:
     - {title: Containers, url: /guide/containers/}
     - {title: Names and HTTPS, url: /guide/names/}
     - {title: Files and ports, url: /guide/files-and-ports/}
     - {title: x86 images, url: /guide/intel/}
 - title: Kubernetes
+  pic: kube
   pages:
     - {title: Run a cluster, url: /guide/kubernetes/}
-- title: Linux
+- title: AI agents
+  pic: agent
   pages:
-    - {title: Machines, url: /guide/machines/}
-    - {title: Desktops, url: /guide/desktops/}
+    - {title: Connect an agent, url: /guide/agents/}
+    - {title: MCP tools, url: /guide/mcp/}
+    - {title: Agents on a desktop, url: /guide/agent-desktops/}
 - title: Reference
+  pic: light
   pages:
     - {title: The hb command, url: /guide/hb/}
     - {title: Memory and disk, url: /guide/memory-and-disk/}

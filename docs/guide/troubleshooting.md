@@ -16,7 +16,7 @@ If it still fails, look for a `DOCKER_HOST` variable in your shell. It wins over
 
 ## A name doesn't open
 
-1. Check that names are enabled in **Settings → Domains**.
+1. Check that **Names** is on in **Settings → Network**.
 2. Ask macOS what it knows:
 
    ```sh
@@ -29,7 +29,7 @@ Use `http://` the first time. Some browsers search for a bare name instead of op
 
 ## The browser warns about a certificate
 
-Press **Trust…** in **Settings → Domains**, then restart the browser.
+Press **Trust…** in **Settings → Network**, then restart the browser.
 
 ## A port is already in use
 
@@ -45,7 +45,7 @@ You can also use [the container's name]({{ '/guide/names/' | relative_url }}), w
 
 ## A container is killed with code 137
 
-It ran out of memory. Raise the limit in **Settings → Linux VM**, or the container's own.
+It ran out of memory. Raise the limit in **Settings → Resources**, or the container's own.
 
 ## A desktop's installation was interrupted
 
@@ -53,9 +53,9 @@ It can't be resumed. Delete it and make it again. What was downloaded is kept.
 
 ## Everything is stuck
 
-Choose **Restart Linux VM…** from the menu bar icon. Running containers stop, and those with a restart policy start again.
+Open **Settings → Resources** and choose **Restart…** from the menu next to **Linux VM**. Running containers stop, and those with a restart policy start again. If Harbor says that Docker isn't answering, this is what helps, and its lists and the menu bar menu have a button for it. One cause is a Mac without free space, so make some first.
 
-**Settings → Linux VM** also has the VM's log. Include it if you [open an issue]({{ site.repo }}/issues), after checking that it holds nothing private.
+The same menu has the VM's log. Include it if you [open an issue]({{ site.repo }}/issues), after checking that it holds nothing private.
 
 ## Known limits
 

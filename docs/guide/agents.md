@@ -6,7 +6,7 @@ Harbor has an MCP server, `hb mcp`. Through it an AI agent can list what runs, r
 
 ## Before you start
 
-Harbor has to be open, and the `hb` command installed: in **Settings → General**, press **Install**. It lands in `/usr/local/bin/hb`.
+Harbor has to be open, and the `hb` command installed: in **Settings → General**, press **Install…**. It lands in `/usr/local/bin/hb`.
 
 ## Claude Code
 

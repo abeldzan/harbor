@@ -1,8 +1,8 @@
 ---
 title: Install Harbor
-description: Install Harbor with Homebrew and start your first container.
+description: Install Harbor with Homebrew, choose what you use, and start your first desktop or container.
 ---
-Harbor is a Mac app with its own Docker Engine inside. You need a Mac with Apple silicon and macOS 26.
+Harbor runs Linux and Windows desktops, Linux machines, Docker and Kubernetes in one Mac app. You need a Mac with Apple silicon and macOS 26.
 
 ## Install the app
 
@@ -12,25 +12,37 @@ brew install --cask abeldzan/tap/harbor
 
 Open Harbor from Applications. It starts a small Linux VM in about two seconds, and the first start downloads nothing.
 
+## Choose what you see
+
+{% include shot.html name="overview" alt="Harbor's Overview: a card each for Machines, Docker and Kubernetes in the sidebar, and everything that runs beside them" %}
+
+The sidebar has a card each for **Machines**, **Docker** and **Kubernetes**, which shows what runs: a screen for each machine, a box for each container, a dot for each pod. Drag a card to move it. The water under the boat shows how much of your Mac's memory Harbor uses.
+
+Turn off what you don't use with **Customize** at the sidebar's foot, or in **Settings → General**:
+
+{% include shot.html name="set-general" width=1120 height=980 alt="The General settings: a switch each for Machines, Docker and Kubernetes, then opening at login and the menu bar" %}
+
+For a desktop or a machine, press **+** in **Machines**: [Desktops]({{ '/guide/desktops/' | relative_url }}) and [Machines]({{ '/guide/machines/' | relative_url }}) go on from there. For Docker, read on.
+
 ## Point Docker at it
 
-In **Settings → General**, press **Use Harbor**. This makes a `harbor` Docker context and selects it, so `docker` in your terminal now talks to Harbor.
+In **Settings → Docker**, press **Use Harbor**. This makes a `harbor` Docker context and selects it, so `docker` in your terminal now talks to Harbor.
 
-No `docker` command on this Mac yet? Press **Install** in the same place. Harbor carries `docker`, `docker compose` and `docker buildx`, and links them into `/usr/local/bin`. macOS asks for your password.
+No `docker` command on this Mac yet? Press **Install…** in **Settings → General**. Harbor carries `docker`, `docker compose` and `docker buildx`, and links them into `/usr/local/bin`. macOS asks for your password.
 
-## Start something
+## Start a container
 
 ```sh
 docker run -d --name hello nginx
 ```
 
-`hello` appears in the list. Press the compass button beside it to open its web page.
+`hello` appears under **Docker**. Press the compass button beside it to open its web page.
 
 {% include shot.html name="info" alt="Harbor's main window: a list of running containers on the left, and the details of the selected one on the right" %}
 
 ## Turn on names
 
-In **Settings → Domains**, press **Enable…** and give your password once. From then on every container has a name your whole Mac understands:
+In **Settings → Network**, press **Turn On…** next to **Names** and give your password once. From then on every container has a name your whole Mac understands:
 
 ```sh
 curl http://hello.harbor.local
@@ -51,7 +63,7 @@ Harbor looks for a new version every hour. When there is one, it shows at the bo
 
 `brew upgrade --cask abeldzan/tap/harbor` in Terminal does the first step too.
 
-The Linux VM keeps running through an update, so what's new in it comes when it next starts. **Restart Linux VM…** in the menu bar menu does that now, and stops running containers.
+The Linux VM keeps running through an update, so what's new in it comes when it next starts. **Restart…** next to **Linux VM** in **Settings → Resources** does that now, and stops running containers.
 
 If you didn't install Harbor with Homebrew, the button is **View**, and opens the new version's page.
 

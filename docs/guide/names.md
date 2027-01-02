@@ -4,7 +4,7 @@ description: Reach containers by name from your Mac, with or without HTTPS.
 ---
 Every container gets a name under `harbor.local`. It works in the browser, in `curl` and in any other program on your Mac, without publishing a port.
 
-Turn it on once, in **Settings → Domains**. Harbor adds one file, `/etc/resolver/harbor.local`, which tells macOS to ask Harbor about these names and nothing else.
+Press **Turn On…** once, next to **Names** in **Settings → Network**. Harbor adds one file, `/etc/resolver/harbor.local`, which tells macOS to ask Harbor about these names and nothing else.
 
 {% include shot.html name="browser" height="1014" address="web.shop.harbor.local" alt="A web page opened as web.shop.harbor.local" %}
 
@@ -45,9 +45,9 @@ A name is letters, digits, dots, dashes and underscores. Harbor passes over any 
 
 Names that serve web pages also answer on `https://`, those of Kubernetes services included. The certificate comes from an authority Harbor makes on your Mac, so browsers warn until you trust it.
 
-Press **Trust…** in **Settings → Domains** to do that once. The authority can only vouch for `harbor.local` names, and its key never leaves Harbor's VM.
+Press **Trust…** in **Settings → Network** to do that once. The authority can only vouch for `harbor.local` names, and its key never leaves Harbor's VM.
 
-{% include shot.html name="set-domains" height="1272" alt="The Domains settings, with names enabled and the HTTPS certificate" %}
+{% include shot.html name="set-network" width=1120 height=812 alt="The Network settings: names, the HTTPS certificate and addresses" %}
 
 ## From inside a desktop
 

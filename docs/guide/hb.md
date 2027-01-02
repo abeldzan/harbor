@@ -2,7 +2,7 @@
 title: The hb command
 description: Harbor from the terminal, from opening a shell to making a machine.
 ---
-`hb` does the everyday things with short words. Install it in **Settings → General**. Harbor has to be open for it to work.
+`hb` does the everyday things with short words. Install it in **Settings → General**, next to **Commands for Terminal**. Harbor has to be open for it to work.
 
 ```sh
 hb dev
@@ -31,11 +31,13 @@ This opens a shell in the machine `dev`.
 | `hb rollback NAME` | Make it again as it was at its newest snapshot, or the one named after it |
 | `hb new NAME SYSTEM --desktop` | Make a [desktop]({{ '/guide/desktops/' | relative_url }}) |
 | `hb new NAME --iso FILE` | Make one that starts from [your own ISO]({{ '/guide/desktops/#your-own-iso' | relative_url }}) |
-| `hb export DESKTOP FILE` | Write a desktop that is shut down to one file, with its disk |
+| `hb export DESKTOP FILE` | Write a desktop that is shut down to one file, with its disks |
 | `hb import FILE` | Make a desktop from one. Add a name to call it something else |
 | `hb share DESKTOP FOLDER` | Share a folder of your Mac with a [desktop]({{ '/guide/desktops/' | relative_url }}), at once, and print where the desktop has it |
+| `hb share DESKTOP FOLDER --at PLACE` | Have it at a place you choose, in a system from [your own ISO]({{ '/guide/desktops/#your-own-iso' | relative_url }}) |
 | `hb shares` | List shared folders, or one desktop's with its name |
 | `hb unshare DESKTOP FOLDER` | Stop sharing it. Nothing in it is deleted |
+| `hb disk DESKTOP` | List its [disks]({{ '/guide/desktops/#virtual-disks' | relative_url }}). `add GB [FOLDER]` adds one, `use FILE` gives it one that's a file already, `move ID [FOLDER]` and `remove ID` do that |
 | `hb screen DESKTOP ACTION` | See and use a desktop's screen ([below](#a-desktops-screen)) |
 | `hb mcp` | Serve Harbor to AI agents ([below](#ai-agents)) |
 | `hb skill` | Print the guide `hb mcp` gives AI agents |
