@@ -267,74 +267,6 @@ struct ServiceDetail: View {
     }
 }
 
-// MARK: In the Containers list
-
-/// The Kubernetes group's header: Kubernetes' wheel on its blue, start/stop for the cluster, and shortcuts.
-struct KubernetesGroupRow: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.openSettings) private var openSettings
-    let count: Int
-    static let blue = Color(red: 0.196, green: 0.424, blue: 0.898)
-
-    var body: some View {
-        let up = model.kube?.isRunning == true
-        ItemRow(title: "Kubernetes", subtitle: up ? "\(count) system containers" : "Stopped", dimmed: !up, busy: model.busy.contains("kubernetes")) {
-            SymbolTile(symbol: "helm", color: up ? Self.blue : .gray)
-        } actions: {
-            if up {
-                RowAction("stop.fill", "Stop Kubernetes") { model.setKubernetes(false) }
-            } else {
-                RowAction("play.fill", "Start Kubernetes") { model.setKubernetes(true) }
-            }
-        }
-        .contextMenu {
-            Button(up ? "Stop Kubernetes" : "Start Kubernetes") { model.setKubernetes(!up) }
-            Divider()
-            Button("Show Pods") { model.section = .pods }
-            Button("Show Services") { model.section = .services }
-            Divider()
-            Button("Kubernetes Settings…") {
-                UserDefaults.standard.set(SettingsPane.kubernetes.rawValue, forKey: "settings.tab")
-                openSettings()
-            }
-        }
-    }
-}
-
-/// A container of a pod, as a row in the Containers list.
-struct PodContainerRow: View {
-    @Environment(AppModel.self) private var model
-    let pod: PodRow
-    let container: PodRow.Container
-
-    var body: some View {
-        let c = container
-        ItemRow(
-            title: pod.containerCount > 1 ? "\(pod.name) (\(c.name))" : pod.name, subtitle: c.isRunning ? c.image : "\(c.image) · \(c.state)",
-            dimmed: !c.isRunning, busy: model.busy.contains(pod.id)
-        ) {
-            ImageBadge(image: c.image, dim: !c.isRunning, dot: dot)
-        } actions: {
-            RowAction("trash", "Delete Pod \(pod.name)") { model.confirmDelete([pod]) }
-        }
-        .contextMenu {
-            Button("Show in Pods") {
-                model.section = .pods
-                model.selectedPod = pod.id
-            }
-            Button("Copy Pod Name") { copy(pod.name) }
-            if let ip = pod.ip { Button("Copy IP Address") { copy(ip) } }
-            Divider()
-            Button("Delete Pod…", role: .destructive) { model.confirmDelete([pod]) }
-        }
-    }
-
-    var dot: Color? {
-        if container.isRunning { return container.ready ? .green : .orange }
-        return container.state == "Completed" ? nil : .red
-    }
-}
-
 // MARK: Shared
 
 /// Stands in for a Kubernetes list while the cluster is off, starting or stopped; otherwise shows `content`.
@@ -355,11 +287,11 @@ private struct KubernetesState<Content: View>: View {
         } else if model.kube?.isRunning != true {
             if model.loaded {
                 ContentUnavailableView {
-                    Label("Kubernetes is off", systemImage: "cube.transparent")
+                    Label("Kubernetes is stopped", systemImage: "cube.transparent")
                 } description: {
                     Text("Run a local cluster in Harbor's Linux VM. Its kubectl context is `\(Kubernetes.cluster)`.")
                 } actions: {
-                    Button("Turn On Kubernetes") { model.setKubernetes(true) }.buttonStyle(.borderedProminent)
+                    Button("Start Kubernetes") { model.setKubernetes(true) }.buttonStyle(.borderedProminent)
                 }
             }
         } else {

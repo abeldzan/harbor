@@ -41,12 +41,13 @@ extension Desktops {
         let words = command.split(whereSeparator: \.isWhitespace).map(String.init)
         func given(_ flag: String) -> [String] { zip(words, words.dropFirst()).filter { $0.0 == flag }.map(\.1) }
         return given("--cpus") == ["\(d.cpus)"] && given("--memory") == ["\(d.memoryMiB)"] && given("--bridge") == (d.bridge.map { [$0] } ?? [])
-            && given("--drive").map { $0.split(separator: ":", maxSplits: 1).last.map(String.init) } == (d.drives ?? []).map { Drives.id($0) }
+            && given("--drive").map { $0.split(separator: ":", maxSplits: 1).last.map(String.init) } == handedOver(d)
     }
 
     /// Whether anything has been put on its disk: an installer makes partitions first.
     public static func hasSystem(_ d: Desktop) -> Bool {
-        guard let disk = try? FileHandle(forReadingFrom: file(d, "disk.img")) else { return false }
+        // On a drive that isn't connected, there's nothing to install either.
+        guard let disk = try? FileHandle(forReadingFrom: file(d, "disk.img")) else { return Self.disk(d, systemDisk).isElsewhere }
         defer { try? disk.close() }
         return (try? disk.read(upToCount: 512))?.suffix(2) == Data([0x55, 0xAA])
     }

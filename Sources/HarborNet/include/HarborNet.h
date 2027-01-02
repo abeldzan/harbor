@@ -15,6 +15,7 @@ struct vm_network {
     uint64_t keep;  // the descriptors `restart` keeps, a bit each: the drives it was given
     const char *bridge;  // if set, the Mac's interface (en0) to join the network of, instead of all the above but `mac` and `restart`
     const char *address;  // with `bridge`: the file that gets the guest's address there, once it's seen
+    const char *traffic;  // if set, the file that counts the bytes the guest received and sent: two uint64_t, kept across starts
 };
 
 /// Forks, so call it while the process has one thread. In the child, which becomes the VM, returns a datagram socket

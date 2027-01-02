@@ -147,7 +147,7 @@ struct DesktopPane: View {
         let state = model.desktopState(desktop)
         if state.isOn {
             DesktopScreen(desktop: desktop, allShortcuts: allShortcuts, controlling: !model.watching.contains(desktop.name),
-                          onAgent: { model.watching.insert(desktop.name) }, onGone: { model.scheduleRefresh() }) { window in
+                          onAgent: { model.watching.insert(desktop.name) }, onPaste: { model.paste($0, on: desktop) }, onGone: { model.scheduleRefresh() }) { window in
                 guard model.fullScreenDesktop == desktop.name else { return }
                 model.fullScreenDesktop = nil
                 if !window.styleMask.contains(.fullScreen) { DispatchQueue.main.async { window.toggleFullScreen(nil) } }

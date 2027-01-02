@@ -41,8 +41,15 @@ let usage = """
       hb export DESKTOP FILE           write a desktop that is shut down to one file, with its disk
       hb import FILE [NAME]            make a desktop from one, on this Mac or another
 
+      hb disk DESKTOP                  list a desktop's disks
+      hb disk DESKTOP add GB [FOLDER]  add one, an empty file in FOLDER that takes space only as it fills
+      hb disk DESKTOP use FILE         give it a disk that's a file already (raw, .img)
+      hb disk DESKTOP move ID [FOLDER] move one to FOLDER, as on another drive, or back (system: its own disk)
+      hb disk DESKTOP remove ID        take one away; a file in Harbor's folder goes to the Trash
+
       hb share DESKTOP FOLDER...       share folders of the Mac with a desktop, which can change what's in them;
                                        it has them at once, also while it runs
+      hb share DESKTOP FOLDER --at PLACE   have it at PLACE in a system from an ISO, as in a NAS's storage
       hb shares [DESKTOP]              list them, and where the desktop has each
       hb unshare DESKTOP FOLDER...     stop sharing them; nothing in them is deleted
 
@@ -102,7 +109,12 @@ func dockerResult(_ args: [String]) -> (status: Int32, problem: String) {
     return (p.terminationStatus, problem.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
-func everything() async -> [ContainerView] {
+/// `orNone`: for what is about desktops too, which run without Docker.
+func everything(orNone: Bool = false) async -> [ContainerView] {
+    if orNone, !VM.isRunning {
+        if isatty(1) == 1 { FileHandle.standardError.write(Data("Docker is off: only desktops are shown.\n".utf8)) }
+        return []
+    }
     guard Daemon.isSocketLive() else { fail("Harbor isn't running. Open Harbor, then try again.") }
     do { return try await Engine.shared.containers() } catch { fail("\(error)") }
 }
@@ -191,7 +203,7 @@ let takes: [String: (flags: Set<String>, names: Int)] = [
     "start": ([], 1), "stop": ([], 1), "restart": ([], 1), "rm": (["-f", "--force"], 1), "rename": ([], 2),
     "snapshot": ([], 2), "snapshots": ([], 1), "rollback": ([], 2), "new": (["--intel", "--temp", "--no-files", "--offline"], 2),
     "new --desktop": (["--desktop", "--intel", "--no-gpu"], 2), "share": ([], .max), "unshare": ([], .max), "shares": ([], 1),
-    "new --iso": ([], 1), "export": ([], 2), "import": ([], 2), "skill": ([], 0), "version": ([], 0),
+    "new --iso": ([], 1), "disk": ([], 4), "export": ([], 2), "import": ([], 2), "skill": ([], 0), "version": ([], 0),
 ]
 
 /// A machine's options in words: temporary, no files, offline.
@@ -275,7 +287,7 @@ func desktop(_ d: Desktop, _ command: String, _ args: [String]) async {
     exit(0)
 }
 
-/// The desktop `hb share`, `shares` and `unshare` name.
+/// The desktop `hb disk`, `share`, `shares` and `unshare` name.
 func sharing(_ name: String) async -> Desktop {
     if let d = desktops.first(where: { $0.name == name }) { return d }
     if Daemon.isSocketLive(), (try? await Engine.shared.containers())?.contains(where: { $0.name == name }) == true {
@@ -323,6 +335,8 @@ let tail: Int? = (verb == "logs" ? take("-n", from: &args) : nil).map {
 let snapshot = verb == "rm" ? take("--snapshot", from: &args) : nil
 /// `hb new NAME --iso FILE`
 let iso = verb == "new" ? take("--iso", from: &args) : nil
+/// `hb share DESKTOP FOLDER --at PLACE`
+let place = verb == "share" ? take("--at", from: &args) : nil
 if let ok = takes[iso != nil ? "new --iso" : verb == "new" && args.contains("--desktop") ? "new --desktop" : verb] {
     if let flag = args.first(where: { $0.hasPrefix("-") && !ok.flags.contains($0) }) { fail("hb \(command) has no \(flag) here: hb help shows what it takes.") }
     let names = args.filter { !$0.hasPrefix("-") }
@@ -345,7 +359,7 @@ case "version", "--version":
     print("hb \(Harbor.version)")
 
 case "ls", "list", "ps":
-    let all = await everything()
+    let all = await everything(orNone: true)
     let machines = all.filter { $0.machine != nil }.sorted { $0.name < $1.name }
     let containers = all.filter { $0.machine == nil && !$0.isKubernetes }.sorted { $0.name < $1.name }
     var pods: [String: [ContainerView]] = [:], hidden = Set<String>()
@@ -510,11 +524,11 @@ case "open":
 
 case "urls":
     let name = args.first { !$0.hasPrefix("-") }
-    var all = await everything()
+    var all = await everything(orNone: true)
     let web = Harbor.readWebPorts()
     for k in all.indices { all[k].webPort = web[all[k].id] }
     let closed: Set<String>
-    do { closed = Set(try await Engine.shared.networkRows().filter(\.internal).map(\.name)) } catch { fail("\(error)") }
+    do { closed = !VM.isRunning ? [] : Set(try await Engine.shared.networkRows().filter(\.internal).map(\.name)) } catch { fail("\(error)") }
     var services: [ServiceRow] = []
     if await Kubernetes.status()?.isRunning == true {
         if let s = await Kubernetes.services() { services = s } else { FileHandle.standardError.write(Data("hb: Kubernetes doesn't answer, so its services are left out.\n".utf8)) }
@@ -546,16 +560,48 @@ case "urls":
 
 case "share", "unshare":
     guard args.count >= 2 else { fail("hb \(command) DESKTOP FOLDER...") }
+    guard place == nil || args.count == 2 else { fail("hb share DESKTOP FOLDER --at PLACE: one folder at a time.") }
     var d = await sharing(args[0])
     do {
         let folders = Array(args.dropFirst())
         let paths = try command == "share" ? d.share(folders) : d.unshare(folders)
+        if let place { try d.put(paths[0], at: place) }
         try Desktops.save(d)
         for path in paths {
             if command == "unshare" { print("\(path): no longer shared with \(d.name)") }
             else if let tag = Desktops.shareTags(d).first(where: { $0.path == path })?.tag { print("\(path): \(Desktops.sharePlace(d, tag)) in \(d.name)") }
         }
-        if command == "share", d.isISO { print("They're there once this has run in \(d.name), again after each restart: \(Desktops.mountShares)") }
+        if command == "share", d.isISO { print("They're there once this has run in \(d.name), which it needs only once: \(Desktops.mountShares)") }
+    } catch { fail("\(error)") }
+
+case "disk":
+    guard let name = args.first else { fail("hb disk DESKTOP: hb help shows what it does.") }
+    let d = await sharing(name), what = args.dropFirst().first, rest = Array(args.dropFirst(2))
+    func folder(_ k: Int) -> URL? { rest.count > k ? URL(fileURLWithPath: rest[k]) : nil }
+    func size(_ n: Int64, _ style: ByteCountFormatter.CountStyle) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: style) }
+    let later = Desktops.runningPID(d) == nil ? "" : ", once you restart it: hb restart \(name)"
+    do {
+        switch (what, rest.count) {
+        case (nil, _):
+            let all = [Desktops.disk(d, Desktops.systemDisk)] + Desktops.disks(d)
+            table("DISKS", all.map { [$0.id, $0.problem == nil ? "\(size($0.used, .file)) of \(size($0.size, .binary))" : "missing", $0.file.path] })
+        case ("add", 1...2):
+            guard let gib = Int(rest[0]) else { fail("hb disk \(name) add GB: a number, like 500.") }
+            let disk = try Desktops.addDisk(name, gib: gib, in: folder(1))
+            print("\(name): has the disk \(disk.id), \(disk.file.path)\(later)")
+            if let warning = Desktops.tooLarge(gib: gib, in: folder(1)) { print(warning) }
+        case ("use", 1):
+            let disk = try Desktops.useDisk(name, URL(fileURLWithPath: rest[0]))
+            print("\(name): has the disk \(disk.id), \(disk.file.path)\(later)")
+        case ("move", 1...2):
+            print("Moving…")
+            try Desktops.moveDisk(name, rest[0], to: folder(1))
+            print("\(name): its disk \(rest[0]) is at \(Desktops.disk(d, rest[0]).file.path)")
+        case ("remove", 1):
+            let file = try Desktops.removeDisk(name, rest[0])
+            print("\(name): no longer has the disk \(rest[0])\(file.map { ". It's at \($0.path)" } ?? "")")
+        default: fail("hb disk DESKTOP [add GB [FOLDER] | use FILE | move ID [FOLDER] | remove ID]")
+        }
     } catch { fail("\(error)") }
 
 case "shares":

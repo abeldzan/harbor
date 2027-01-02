@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
             char **restart = calloc(argc + 1, sizeof *restart);
             memcpy(restart, argv, argc * sizeof *restart);
             restart[0] = path;
-            struct vm_network net = {.restart = restart, .keep = drives, .bridge = bridge, .address = address, .peers = peers, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
+            struct vm_network net = {.restart = restart, .keep = drives, .bridge = bridge, .address = address, .traffic = [@(dir) stringByAppendingPathComponent:@"traffic"].fileSystemRepresentation, .peers = peers, .mask = {htonl(prefix > 0 && prefix < 31 ? ~0u << (32 - prefix) : 0)}, .mac = &mac};
             if (!net.mask.s_addr || inet_pton(AF_INET, host, &net.host) != 1) return fail("--network", -1);
             if ((net_fd = vm_network_fork(net)) < 0) return fail("network", errno);
             // The VM starts over as a program of its own: Apple's frameworks don't work in a forked child.

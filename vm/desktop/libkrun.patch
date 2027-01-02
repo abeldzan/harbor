@@ -5374,21 +5374,34 @@ index 8505ef4..04ff96f 100644
  pub use self::vhost_user::VhostUserDevice;
  pub use self::vsock::*;
 diff --git a/src/devices/src/virtio/net/device.rs b/src/devices/src/virtio/net/device.rs
-index ec43a65..06e6926 100644
+index ec43a65..202b4d5 100644
 --- a/src/devices/src/virtio/net/device.rs
 +++ b/src/devices/src/virtio/net/device.rs
-@@ -26,6 +26,10 @@ use std::os::fd::OwnedFd;
+@@ -26,7 +26,11 @@ use std::os::fd::OwnedFd;
  #[cfg(windows)]
  use std::os::windows::io::{AsSocket, OwnedSocket};
  use std::path::PathBuf;
+-use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 +#[cfg(unix)]
 +use std::thread::JoinHandle;
 +#[cfg(unix)]
 +use utils::eventfd::{EFD_NONBLOCK, EventFd};
- use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
++use virtio_bindings::virtio_net::{VIRTIO_NET_F_MAC, VIRTIO_NET_F_SPEED_DUPLEX};
  use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
  use vm_memory::{ByteValued, GuestMemoryError, GuestMemoryMmap};
-@@ -97,6 +101,9 @@ pub struct Net {
+ 
+@@ -60,6 +64,10 @@ struct VirtioNetConfig {
+     mac: [u8; 6],
+     status: u16,
+     max_virtqueue_pairs: u16,
++    mtu: u16,
++    /// In Mbit/s, little endian as all of it, and whether it's full duplex.
++    speed: u32,
++    duplex: u8,
+ }
+ 
+ // Safe because it only has data and has no implicit padding.
+@@ -97,6 +105,9 @@ pub struct Net {
      worker_socket: Option<OwnedSocket>,
      #[cfg(windows)]
      worker: Option<NetWorker>,
@@ -5398,7 +5411,26 @@ index ec43a65..06e6926 100644
  }
  
  impl Net {
-@@ -129,7 +136,6 @@ impl Net {
+@@ -109,6 +120,7 @@ impl Net {
+     ) -> Result<Self> {
+         let avail_features = features as u64
+             | (1 << VIRTIO_NET_F_MAC)
++            | (1 << VIRTIO_NET_F_SPEED_DUPLEX)
+             | (1 << VIRTIO_RING_F_EVENT_IDX)
+             | (1 << VIRTIO_F_VERSION_1);
+ 
+@@ -116,6 +128,10 @@ impl Net {
+             mac,
+             status: 0,
+             max_virtqueue_pairs: 0,
++            mtu: 0,
++            // Nothing limits it. Systems show it, and take a card that doesn't say for a slow one.
++            speed: 10_000,
++            duplex: 1,
+         };
+ 
+         Ok(Net {
+@@ -129,7 +145,6 @@ impl Net {
              config,
              #[cfg(windows)]
              worker_socket: None,
@@ -5406,7 +5438,7 @@ index ec43a65..06e6926 100644
              worker: None,
          })
      }
-@@ -253,7 +259,12 @@ impl VirtioDevice for Net {
+@@ -253,7 +268,12 @@ impl VirtioDevice for Net {
                  &self.cfg_backend,
              ) {
                  Ok(worker) => {
@@ -5420,7 +5452,7 @@ index ec43a65..06e6926 100644
                      self.device_state = DeviceState::Activated(mem, interrupt);
                      Ok(())
                  }
-@@ -278,11 +289,63 @@ impl VirtioDevice for Net {
+@@ -278,11 +298,75 @@ impl VirtioDevice for Net {
              if let Some(worker) = self.worker.take() {
                  worker.stop();
              }
@@ -5452,6 +5484,18 @@ index ec43a65..06e6926 100644
 +    use std::sync::Arc;
 +    use std::time::Duration;
 +    use vm_memory::{Bytes, GuestAddress};
++
++    #[test]
++    fn says_its_speed() {
++        let (ours, _peer) = UnixDatagram::pair().unwrap();
++        let backend = VirtioNetBackend::UnixgramFd(ours.into(), false);
++        let net = Net::new("net".into(), backend, [1, 2, 3, 4, 5, 6], 0).unwrap();
++        assert_ne!(net.avail_features() & 1 << 63, 0);
++        let mut config = [0xff; 17];
++        net.read_config(0, &mut config);
++        assert_eq!(net.config_len(), Some(17));
++        assert_eq!(config, [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0x10, 0x27, 0, 0, 1]);
++    }
 +
 +    // Windows resets its devices when it restarts, and waits until they say they are.
 +    #[test]

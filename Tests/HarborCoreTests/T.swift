@@ -996,11 +996,18 @@ func fileBrowserUploads() async throws {
         }
         try fm.createDirectory(at: root.appending(path: "sys/class/drm/renderD128"), withIntermediateDirectories: true)
         try fm.createSymbolicLink(at: root.appending(path: "sys/class/drm/renderD128/device"), withDestinationURL: root.appending(path: "sys/devices/pci0000:00/0000:00:01.0"))
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", script.replacingOccurrences(of: "/sys/", with: root.path + "/sys/").replacingOccurrences(of: "/run/", with: root.path + "/run/")]
-        try p.run()
-        p.waitUntilExit()
+        try fm.createDirectory(at: root.appending(path: "run"), withIntermediateDirectories: true)
+        for again in [false, true] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            // The Mac has no flock.
+            p.arguments = ["-c", script.replacingOccurrences(of: "/sys/", with: root.path + "/sys/").replacingOccurrences(of: "/run/", with: root.path + "/run/").replacingOccurrences(of: "&& flock 9", with: "")]
+            try p.run()
+            p.waitUntilExit()
+            // The second service leaves the list as the first one has it.
+            if found, !again { try "kept".write(to: root.appending(path: "run/harbor-fnos/pci/mark"), atomically: true, encoding: .utf8) }
+        }
+        #expect(read("run/harbor-fnos/pci/mark") == (found ? "kept" : nil))
         #expect(read("run/harbor-fnos/env")?.contains("LIBVA_DRIVER_NAME=harbor") == (found ? true : nil))
         #expect(read("run/harbor-fnos/pci/0000:00:01.0/vendor") == (found ? "0x1002" : nil))
         #expect(read("run/harbor-fnos/pci/0000:00:01.0/device") == (found ? "0x1050" : nil))
@@ -1182,14 +1189,25 @@ func fileBrowserUploads() async throws {
     #expect(try fm.destinationOfSymbolicLink(atPath: here.path + "/Music") == "/Volumes/Music")
 }
 
-@Test func vmLoadIsReadFromProc() throws {
-    let mem = "MemTotal:       10201000 kB\nMemFree:         1000000 kB\nMemAvailable:    4201000 kB\n"
-    let a = try #require(VM.Load("cpu  100 0 100 700 100 0 0 0 9 9\n" + mem)), b = try #require(VM.Load("cpu  150 0 100 1000 100 0 50 0 9 9\n" + mem))
-    #expect(a.memoryUsed == 6_000_000 << 10 && a.memoryTotal == 10_201_000 << 10)
-    #expect(b.cpu(since: a) == 0.25)
-    // A VM that restarted counts from zero again.
-    #expect(a.cpu(since: b) == 0 && a.cpu(since: a) == 0)
-    #expect(VM.Load("") == nil && VM.Load("sh: /proc/stat: not found") == nil)
+@Test func aVMsCostIsItsChildProcessesNotItsOwn() async throws {
+    let owner = Process()
+    owner.executableURL = URL(fileURLWithPath: "/bin/sh")
+    owner.arguments = ["-c", "/usr/bin/yes >/dev/null & echo $! >&2; wait"]
+    let said = Pipe()
+    owner.standardError = said
+    try owner.run()
+    let child = try #require(pid_t(String(decoding: said.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+    defer { kill(child, SIGKILL) }
+    let traffic = FileManager.default.temporaryDirectory.appendingPathComponent("traffic-\(child)")
+    defer { try? FileManager.default.removeItem(at: traffic) }
+    try [UInt64(700), 300].withUnsafeBytes { try Data($0).write(to: traffic) }
+    let a = try #require(VM.sample(owner: owner.processIdentifier, memoryMiB: 2048, traffic: traffic))
+    try await Task.sleep(for: .milliseconds(400))
+    let b = try #require(VM.sample(owner: owner.processIdentifier, memoryMiB: 2048, traffic: traffic))
+    #expect(b.rate(\.cpuUsec, since: a) > 50_000 && b.rate(\.cpuUsec, since: a) < 1_200_000)  // up to one CPU
+    #expect(a.rx == 700 && a.tx == 300 && a.memory > 0 && a.memoryLimit == 2 << 30)
+    #expect(a.rate(\.cpuUsec, since: b) == 0)  // one that started over
+    #expect(VM.sample(owner: child, memoryMiB: 1) == nil)  // it has no child
 }
 
 @Test func updatesAreFoundInTheCaskAndOnTheDisk() throws {
@@ -1301,8 +1319,95 @@ func fileBrowserUploads() async throws {
     #expect(!Desktops.wasStarted(plain, as: d) && !Desktops.wasStarted(full, as: d))
     d.drives = [red]
     #expect(Desktops.wasStarted(full, as: d))
+    d.disks = ["0123abcd"]
+    #expect(!Desktops.wasStarted(full, as: d) && Desktops.wasStarted("\(full) --drive 4:harbor-0123abcd", as: d))
+    d.disks = nil
     d.cpus = 4
     #expect(!Desktops.wasStarted(full, as: d))
+}
+
+@Test func aSystemFromAnISOHasFoldersWhereSomebodyPutThem() throws {
+    let fm = FileManager.default, name = "zz-places-\(UInt32.random(in: 0...UInt32.max))"
+    var d = Desktop(name: name, system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
+    try fm.createDirectory(at: Desktops.file(d, "setup"), withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: Desktops.dir(name)) }
+    let places = Desktops.file(d, "setup/places"), folder = try #require(d.share([fm.temporaryDirectory.path]).first), tag = try #require(Desktops.shareTags(d).first?.tag)
+    #expect(Desktops.sharePlace(d, tag) == "/mnt/\(tag)")
+    for bad in ["vol1/a", "/", "/vol1/", "/vol1/../etc", "/vol1//a", "/a\tb", "/a\nb", "/mnt/a"] { #expect(throws: VM.Failure.self, "\(bad)") { try d.put(folder, at: bad) } }
+    try d.put(folder, at: "/vol1/1000/My Photos")
+    #expect(Desktops.sharePlace(d, tag) == "/vol1/1000/My Photos")
+    // The system can put a link there, which isn't written through.
+    let other = Desktops.file(d, "other")
+    try Data("mine".utf8).write(to: other)
+    try fm.createSymbolicLink(at: places, withDestinationURL: other)
+    try Desktops.save(d)
+    #expect(try String(contentsOf: places, encoding: .utf8) == "/vol1/1000/My Photos\t\(tag)\n" && String(contentsOf: other, encoding: .utf8) == "mine")
+    #expect(try Desktops.list().first { $0.name == name }?.places == d.places)
+    _ = try d.unshare([folder])
+    try Desktops.save(d)
+    #expect(try String(contentsOf: places, encoding: .utf8).isEmpty)
+}
+
+@Test func disksStayWhereTheyWerePut() async throws {
+    let fm = FileManager.default, name = "zz-disks-\(UInt32.random(in: 0...UInt32.max))", away = fm.temporaryDirectory.appendingPathComponent(name)
+    let one = Desktop(name: name, system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false), own = Desktops.file(one, "disk.img")
+    try fm.createDirectory(at: Desktops.dir(name), withIntermediateDirectories: true)
+    try fm.createDirectory(at: away, withIntermediateDirectories: true)
+    defer { for f in [Desktops.dir(name), away] { try? fm.removeItem(at: f) } }
+    try Desktops.save(one)
+    try Data(repeating: 7, count: 1 << 20).write(to: own)
+    func now() throws -> Desktop { try #require(Desktops.list().first { $0.name == name }) }
+
+    let near = try Desktops.addDisk(name, gib: 2), far = try Desktops.addDisk(name, gib: 3, in: away)
+    #expect(try now().disks == [near.id, far.id] && Desktops.disks(now()) == [near, far])
+    #expect(near.size == 2 << 30 && near.used == 0 && !near.isElsewhere && far.size == 3 << 30 && far.isElsewhere && far.file.path.hasPrefix(away.standardizedFileURL.path))
+    #expect(throws: VM.Failure.self) { try Desktops.useDisk(name, far.file) }  // it has it
+    #expect(throws: VM.Failure.self) { try Desktops.useDisk(name, own) }
+    for (mark, at) in [("QFI\u{FB}", 0), ("koly", (1 << 20) - 512)] {  // not a plain disk
+        var data = Data(repeating: 0, count: 1 << 20)
+        data.replaceSubrange(at..<at + 4, with: mark.unicodeScalars.map { UInt8($0.value) })
+        try data.write(to: away.appendingPathComponent("other.img"))
+        #expect { try Desktops.useDisk(name, away.appendingPathComponent("other.img")) } throws: { "\($0)".contains("raw disk") }
+    }
+
+    // One machine at a time has a disk.
+    let opened = try Desktops.openDisks(now())
+    #expect(opened.count == 2 && opened.allSatisfy { $0 >= 64 })
+    #expect { try Desktops.openDisks(now()) } throws: { "\($0)".contains("Another machine") }
+    opened.forEach { close($0) }
+
+    // Moved, each is found, and the old file is gone.
+    try Desktops.moveDisk(name, Desktops.systemDisk, to: away)
+    try Desktops.moveDisk(name, near.id, to: away)
+    let moved = try now(), system = Desktops.disk(moved, Desktops.systemDisk)
+    #expect(system.isElsewhere && system.file.lastPathComponent == "\(name).img" && Desktops.diskUse(moved)?.size == 1 << 20)
+    #expect(try Data(contentsOf: own) == Data(repeating: 7, count: 1 << 20) && Desktops.disks(moved).allSatisfy(\.isElsewhere))
+    try Desktops.moveDisk(name, near.id, to: nil)
+    func left() throws -> Set<String> { Set(try fm.contentsOfDirectory(atPath: away.path)) }
+    #expect(try !Desktops.disk(now(), near.id).isElsewhere)
+    #expect(try left() == ["\(name)-\(far.id).img", "\(name).img", "other.img"])
+
+    // Without one it doesn't start, and says which.
+    let hidden = away.appendingPathComponent("hidden")
+    try fm.moveItem(at: far.file, to: hidden)
+    #expect(try Desktops.diskProblem(now())?.contains(far.file.path) == true)
+    await #expect(throws: VM.Failure.self) { try await Desktops.launch(now(), installing: nil) }
+    try fm.moveItem(at: hidden, to: far.file)
+    #expect(try Desktops.diskProblem(now()) == nil)
+
+    // While it runs or is exported, they stay as they are.
+    let lock = open(Desktops.file(one, "lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    #expect(flock(lock, LOCK_EX) == 0)
+    #expect { try Desktops.removeDisk(name, far.id) } throws: { "\($0)".contains("Shut") }
+    #expect { try Desktops.moveDisk(name, far.id, to: nil) } throws: { "\($0)".contains("Shut") }
+    close(lock)
+
+    #expect(try Desktops.removeDisk(name, far.id) == far.file && fm.fileExists(atPath: far.file.path) && now().disks == [near.id])
+    #expect(try Desktops.useDisk(name, far.file).size == 3 << 30)
+    // Its own disk goes with it, and what somebody put elsewhere stays.
+    try await Desktops.delete(now())
+    #expect(!fm.fileExists(atPath: Desktops.dir(name).path))
+    #expect(try left() == ["\(name)-\(far.id).img", "other.img"])
 }
 
 @Test func theMacComesBackAloneOnlyWithoutFileVault() {
@@ -1443,6 +1548,23 @@ func fileBrowserUploads() async throws {
     #expect((try PropertyListSerialization.propertyList(from: Data(DriveHelper.jobPlist().utf8), format: nil) as? [String: Any])?["Label"] as? String == "dev.harbor.drives")
 }
 
+@Test func aDiskIsCopiedWithItsHoles() throws {
+    let files = ["from", "to"].map { FileManager.default.temporaryDirectory.appendingPathComponent("zz-\($0)-\(UUID())") }
+    defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+    let fds = files.map { open($0.path, O_RDWR | O_CREAT | O_EXCL, 0o600) }, size: Int64 = 64 << 20
+    defer { fds.forEach { close($0) } }
+    try #require(ftruncate(fds[0], size) == 0)
+    // At odd places, longer than what's copied at once, and none at the end.
+    for (at, count) in [(5, 3), (1 << 20, 9 << 20), ((30 << 20) + 777, 70_000)] {
+        #expect(pwrite(fds[0], [UInt8](repeating: UInt8(count % 251), count: count), count, off_t(at)) == count)
+    }
+    #expect(Desktops.copyData(fds[0], fds[1], size: size))
+    let (from, to) = (try Data(contentsOf: files[0]), try Data(contentsOf: files[1]))
+    #expect(from == to && to.count == size)
+    var s = stat()
+    #expect(fstat(fds[1], &s) == 0 && s.st_blocks * 512 < 12 << 20)
+}
+
 @Test func aCopyHasTheWholeDiskAndTakesNoMore() async throws {
     let fm = FileManager.default, to = fm.temporaryDirectory.appendingPathComponent("harbor-\(UUID().uuidString)"), copy = to.appendingPathExtension("harbor")
     let d = Desktop(name: "zz-export-\(UInt32.random(in: 0...UInt32.max))", system: "iso", user: "", cpus: 1, memoryMiB: 1024, net: 250, sharesFiles: false)
@@ -1458,9 +1580,26 @@ func fileBrowserUploads() async throws {
     for k in 0..<20 { #expect(pwrite(disk, piece, piece.count, off_t(k << 23)) == piece.count) }
     ftruncate(disk, 1 << 30)
 
-    try await Desktops.export(d, to: copy)
+    // One in its folder, and one that was put elsewhere.
+    let away = to.appendingPathExtension("away")
+    try fm.createDirectory(at: away, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: away) }
+    let more = [try Desktops.addDisk(d.name, gib: 1), try Desktops.addDisk(d.name, gib: 1, in: away)]
+    for (k, m) in more.enumerated() {
+        let f = try FileHandle(forWritingTo: m.file)
+        try f.seek(toOffset: 900 << 20)
+        try f.write(contentsOf: Data(repeating: UInt8(k + 1), count: 65536))
+        try f.close()
+    }
+
+    try await Desktops.export(#require(Desktops.list().first { $0.name == d.name }), to: copy)
     #expect(try fm.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int == 0o600)
-    #expect(try await Desktops.unpack(copy, in: to).name == d.name)
+    #expect(try await Desktops.unpack(copy, in: to).disks == more.map(\.id))
+    for m in more {
+        let made = to.appendingPathComponent("disks/\(m.id).img")
+        var s = stat()
+        #expect(lstat(made.path, &s) == 0 && s.st_mode & S_IFMT == S_IFREG && s.st_size == 1 << 30 && s.st_blocks < 16 << 11 && fm.contentsEqual(atPath: made.path, andPath: m.file.path))
+    }
     let made = to.appendingPathComponent("disk.img")
     #expect(fm.contentsEqual(atPath: made.path, andPath: Desktops.file(d, "disk.img").path))
     var s = stat()
@@ -1496,5 +1635,39 @@ func fileBrowserUploads() async throws {
     await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try Data("x".utf8).write(to: $0.appendingPathComponent("ssh")) } }
     await #expect(throws: VM.Failure.self) { try await unpack(nas()) { try fm.removeItem(at: $0.appendingPathComponent("disk.img")) } }
     await #expect(throws: VM.Failure.self) { try await unpack(nas("beos", user: "ada")) }
+    // Disks only where Harbor has them, and all that it says it has.
+    func with(_ disks: [String]) -> Desktop { var d = nas(); d.disks = disks; return d }
+    func put(_ id: String) -> (URL) throws -> Void {
+        { from in
+            try fm.createDirectory(at: from.appendingPathComponent("disks"), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: from.appendingPathComponent("disks/\(id).img"))
+        }
+    }
+    #expect(try await unpack(with(["0123abcd"]), put("0123abcd")).disks == ["0123abcd"])
+    for (id, there) in [("../disk", "0123abcd"), ("0123abcd", "4567abcd")] { await #expect(throws: VM.Failure.self) { try await unpack(with([id]), put(there)) } }
+    await #expect(throws: VM.Failure.self) { try await unpack(with(["0123abcd", "0123abcd"]), put("0123abcd")) }
+    await #expect(throws: VM.Failure.self) { try await unpack(with(["0123abcd"])) { try fm.createSymbolicLink(at: $0.appendingPathComponent("disks"), withDestinationURL: folder) } }
     await #expect(throws: VM.Failure.self) { try await unpack(nas("ubuntu", user: "a; reboot")) }
+}
+
+@Test func tabsKeepTheirOrderAndKnowWhoNeedsTheVM() {
+    var f = Features()
+    #expect(f.shown == [.machines, .docker])
+    f.move(.docker, by: -1)
+    #expect(f.shown == [.docker, .machines])
+    f.move(.docker, by: -1)  // already first
+    #expect(f.order == [.docker, .machines, .kubernetes])
+    f.put(.kubernetes, at: .docker)
+    #expect(f.order == [.kubernetes, .docker, .machines])
+    f.put(.kubernetes, at: .machines)
+    #expect(f.order == [.docker, .machines, .kubernetes])
+    // One that's off is skipped over, not swapped with.
+    f = Features(order: ["docker", "kubernetes", "machines"], on: ["docker", "machines"])
+    f.move(.machines, by: -1)
+    #expect(f.shown == [.machines, .docker])
+    // Another version's names, repeats, and ones that are missing.
+    f = Features(order: ["podman", "docker", "docker"], on: ["podman"])
+    #expect(f.order == [.docker, .machines, .kubernetes] && f.shown.isEmpty)
+    #expect(!f.needsVM(linuxMachines: false) && f.needsVM(linuxMachines: true))
+    #expect(!Features(on: ["machines"]).needsVM(linuxMachines: false) && Features(on: ["kubernetes"]).needsVM(linuxMachines: false))
 }

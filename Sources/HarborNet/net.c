@@ -2,12 +2,15 @@
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -21,6 +24,14 @@
 static interface_ref vmnet_iface;
 static int vmnet_fd = -1;
 static pid_t vm_pid;
+static _Atomic uint64_t uncounted[2], *traffic = uncounted;  // received and sent; in net.traffic once that is open
+
+static void count_traffic(const char *path) {
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    void *at = fd < 0 || ftruncate(fd, sizeof uncounted) ? MAP_FAILED : mmap(NULL, sizeof uncounted, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (at != MAP_FAILED) traffic = at;
+    if (fd >= 0) close(fd);
+}
 
 // macOS passes nothing between two vmnet networks, so frames between a desktop (10.88.N.2) and the container VM's network
 // (10.87.0.0/16: containers, pods and services) go straight from one's process to the other's. Each has a datagram
@@ -68,6 +79,7 @@ static void *peers_to_vm(void *arg) {
         ssize_t n = recv(peer_fd, buf, sizeof buf, 0);
         if (n < ETHER_HDR_LEN) continue;
         memcpy(buf, guest_mac, sizeof guest_mac);
+        traffic[0] += (uint64_t)n;
         send(vmnet_fd, buf, (size_t)n, 0);
     }
     return NULL;
@@ -136,6 +148,7 @@ static void *vmnet_from_vm(void *arg) {
     for (;;) {
         ssize_t n = recv(vmnet_fd, buf, sizeof buf, 0);
         if (n <= 0) continue;
+        traffic[1] += (uint64_t)n;
         ask_by_mac((uint8_t *)buf, (size_t)n);
         if (own.bridge && own.address) learn_address((uint8_t *)buf, (size_t)n);
         if (!known && n >= ETHER_HDR_LEN) {  // its first frame has the address that peers' frames are for
@@ -164,7 +177,10 @@ static void vmnet_to_vm(void) {
         }
         int count = batch;
         if (vmnet_read(vmnet_iface, pkts, &count) != VMNET_SUCCESS || count == 0) return;
-        for (int k = 0; k < count; k++) send(vmnet_fd, bufs[k], pkts[k].vm_pkt_size, 0);
+        for (int k = 0; k < count; k++) {
+            traffic[0] += pkts[k].vm_pkt_size;
+            send(vmnet_fd, bufs[k], pkts[k].vm_pkt_size, 0);
+        }
     }
 }
 
@@ -228,6 +244,7 @@ static vmnet_return_t start_bridged(const char *name, dispatch_queue_t queue) {
 static int vmnet_serve(struct vm_network net, int fd) {
     vmnet_fd = fd;
     own = net;
+    if (net.traffic) count_traffic(net.traffic);
     if (net.bridge) own.peers = NULL;  // nor does it have the address that peers know it by
     signal(SIGTERM, forward_signal);
     signal(SIGINT, forward_signal);

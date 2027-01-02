@@ -2,51 +2,26 @@ import AppKit
 import HarborCore
 import SwiftUI
 
-/// The menu bar menu: the VM's state, every container by Compose project with its everyday actions, Kubernetes,
-/// and the way back to the window. It keeps working with the window closed.
+/// The menu bar menu: what each tab has, with its everyday actions, and the way back to the window. It keeps working
+/// with the window closed.
 struct HarborMenu: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Text(status)
-        Divider()
-        let groups = model.groups
-        if model.containers.isEmpty {
-            Text("No Containers")
+        if let problem {
+            Text(problem)
+            if !model.busy.contains("service") { Button(model.vmHangs ? "Restart Linux VM…" : "Start Linux VM") { model.startService() } }
+            Divider()
         }
-        ForEach(groups.running + groups.stopped) { g in
-            if let project = g.project {
-                Menu(project) {
-                    ForEach(g.containers) { c in Menu(label(c)) { ContainerMenu(c: c, show: show) } }
-                    Divider()
-                    if g.containers.contains(where: { !$0.isRunning }) { Button("Start All") { model.startAll(g) } }
-                    if g.anyRunning {
-                        Button("Show Logs") { openWindow(id: "project-logs", value: project); NSApp.activate() }
-                        Button("Stop All") { model.stopAll(g) }
-                    }
-                }
-            } else if let c = g.containers.first {
-                Menu(label(c)) { ContainerMenu(c: c, show: show) }
-            }
-        }
-        Divider()
-        Toggle("Kubernetes", isOn: .init(get: { model.kube != nil }, set: { model.setKubernetes($0) }))
-            .disabled(model.busy.contains("kubernetes") || model.serviceProblem != nil)
-        let kube = Kubernetes.contexts()
-        if kube.names.count > 1 {
-            Menu("Kubernetes Context") {
-                ForEach(kube.names, id: \.self) { name in
-                    Toggle(name, isOn: .init(get: { kube.current == name }, set: { _ in
-                        model.act("kube-context") { try Kubernetes.useContext(name) }
-                    }))
+        ForEach(model.features.shown) { f in
+            Section(f.title) {
+                switch f {
+                case .machines: machines
+                case .docker: containers
+                case .kubernetes: kubernetes
                 }
             }
-        }
-        if model.serviceProblem != nil {
-            Button("Start Linux VM") { model.startService() }
-        } else {
-            Button("Restart Linux VM…") { confirmRestart() }.disabled(model.busy.contains("service"))
         }
         Divider()
         if let update = model.update {
@@ -59,33 +34,97 @@ struct HarborMenu: View {
         Button("Quit Harbor") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 
-    /// Return cancels: a stray keystroke must not stop every container.
-    private func confirmRestart() {
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.messageText = "Restart the Linux VM?"
-        alert.informativeText = "Running containers stop, and those with a restart policy start again. Builds in progress are canceled."
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
-        let restart = alert.addButton(withTitle: "Restart")
-        restart.keyEquivalent = ""
-        restart.hasDestructiveAction = true
-        if alert.runModal() == .alertSecondButtonReturn { model.restartVM() }
+    @ViewBuilder private var machines: some View {
+        let linux = model.vmUp ? model.machines : []
+        if linux.isEmpty, model.desktops.isEmpty { Text("No Machines") }
+        ForEach(linux) { m in
+            Menu(label(m.name, m.isRunning)) {
+                if m.isRunning {
+                    Button("Terminal") { show((m, .terminal)) }
+                    Button("Copy Domain") { copy(m.domain) }
+                    Divider()
+                    Button("Restart") { model.restart(m) }
+                    Button("Stop") { model.stop(m) }
+                } else {
+                    Button("Start") { model.start(m) }
+                }
+            }
+            .disabled(model.busy.contains(m.id))
+        }
+        ForEach(model.desktops) { d in
+            let state = model.desktopState(d)
+            Menu(label(d.name, state.isOn)) {
+                if state == .running {
+                    Button("Open in Window") { openWindow(id: "desktop", value: d.name); NSApp.activate() }
+                    Button("Copy Domain") { copy(d.domain) }
+                    Divider()
+                    Button("Restart") { model.restart(d) }
+                    Button("Shut Down") { model.stop(d) }
+                } else if state == .stopped {
+                    Button("Start") { model.start(d) }
+                }
+                Button("Show in Harbor") {
+                    model.section = .machines
+                    model.selections[.machines] = ["desktop:\(d.name)"]
+                    show(nil)
+                }
+            }
+            .disabled(model.isBusy(d))
+        }
     }
 
-    private var status: String {
-        if model.busy.contains("service") { return "Linux VM Starting…" }
-        if model.serviceProblem != nil { return "Linux VM Stopped" }
-        let running = model.containers.filter(\.isRunning).count
-        return "Running · \(running) container\(running == 1 ? "" : "s")"
+    @ViewBuilder private var containers: some View {
+        let groups = model.groups
+        if !model.vmUp || groups.running.isEmpty && groups.stopped.isEmpty {
+            Text("No Containers")
+        } else {
+            ForEach(groups.running + groups.stopped) { g in
+                if let project = g.project {
+                    Menu(project) {
+                        ForEach(g.containers) { c in Menu(label(c.service ?? c.name, c.isRunning)) { ContainerMenu(c: c, show: show) } }
+                        Divider()
+                        if g.containers.contains(where: { !$0.isRunning }) { Button("Start All") { model.startAll(g) } }
+                        if g.anyRunning {
+                            Button("Show Logs") { openWindow(id: "project-logs", value: project); NSApp.activate() }
+                            Button("Stop All") { model.stopAll(g) }
+                        }
+                    }
+                } else if let c = g.containers.first {
+                    Menu(label(c.name, c.isRunning)) { ContainerMenu(c: c, show: show) }
+                }
+            }
+        }
     }
 
-    private func label(_ c: ContainerView) -> String { "\(c.isRunning ? "●" : "○")  \(c.service ?? c.name)" }
+    @ViewBuilder private var kubernetes: some View {
+        Button("Show Pods") { model.section = .pods; show(nil) }
+        let kube = Kubernetes.contexts()
+        if kube.names.count > 1 {
+            Menu("Kubernetes Context") {
+                ForEach(kube.names, id: \.self) { name in
+                    Toggle(name, isOn: .init(get: { kube.current == name }, set: { _ in
+                        model.act("kube-context") { try Kubernetes.useContext(name) }
+                    }))
+                }
+            }
+        }
+    }
 
-    /// Brings the window forward, on a container's tab when given one.
+    /// Nothing while all is well.
+    private var problem: String? {
+        if model.busy.contains("service") { return model.vmDoing }
+        guard model.serviceProblem != nil, model.vmEnabled || model.vmHangs else { return nil }
+        return model.vmHangs ? "The Linux VM Isn't Answering" : "The Linux VM Is Stopped"
+    }
+
+    private func label(_ name: String, _ on: Bool) -> String { "\(on ? "●" : "○")  \(name)" }
+
+    /// Brings the window forward, on a container's or machine's tab when given one.
     private func show(_ target: (ContainerView, DetailTab)?) {
         if let (c, tab) = target {
-            model.section = .containers
-            model.selectedID = c.id
+            let list: SidebarItem = c.machine == nil ? .containers : .machines
+            model.section = list
+            model.selections[list] = [c.id]
             model.tab = tab
         }
         openWindow(id: "main")

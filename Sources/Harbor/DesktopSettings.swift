@@ -2,7 +2,7 @@ import HarborCore
 import ServiceManagement
 import SwiftUI
 
-/// A desktop's settings, in the order somebody setting up a server goes through them, and how to reach it.
+/// A desktop's settings: how to reach it, who else can, and the rest folded, each with what it's set to.
 struct DesktopSettings: View {
     @Environment(AppModel.self) private var model
     let desktop: Desktop
@@ -20,29 +20,25 @@ struct DesktopSettings: View {
     @State private var helper: DriveHelper.Answer?
     @State private var asksAdmin = false
     @State private var addingDrive = false
+    @State private var addingDisk = false
+    @State private var removingDisk: Desktops.Disk?
     @State private var removingISO = false
     @State private var showsPowerCut = false
+    /// The folds that are open, in every desktop's settings and across launches.
+    @State private var unfolded = CollapsedGroups.load("desktopSettings")
 
     var body: some View {
         let d = desktop
         Form {
             overview
             access
-            drives
-            folders
-            Section("Resources") {
-                Picker("Processors", selection: setting(\.cpus)) {
-                    ForEach(1...ProcessInfo.processInfo.activeProcessorCount, id: \.self) { Text("\($0)").tag($0) }
-                }
-                Picker(selection: setting(\.memoryMiB)) {
-                    ForEach(Set(Desktops.memorySizes + [d.memoryMiB / 1024]).sorted(), id: \.self) { Text("Up to \($0) GB").tag($0 * 1024) }
-                } label: {
-                    Text("Memory")
-                    Text("What it doesn't use stays with your Mac.")
-                }
+            Section {
+                storage
+                folders
+                resources
+                if d.isISO, installed || Desktops.hasISO(d) { ownSystem }
+                about
             }
-            if d.isISO, installed || Desktops.hasISO(d) { ownSystem }
-            about
         }
         .formStyle(.grouped)
         .safeAreaInset(edge: .bottom, spacing: 0) { if needsRestart, state == .running { restartBar } }
@@ -65,10 +61,38 @@ struct DesktopSettings: View {
         // Back from System Settings.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await readMac(); await readHelper() } }
         .sheet(isPresented: $addingDrive) { AddDriveSheet(desktop: d) { drive in change { $0.drives = ($0.drives ?? []) + [drive] } } }
+        .sheet(isPresented: $addingDisk) { AddDiskSheet(desktop: d) }
     }
 
     /// An ISO's system can also be on a drive it was given.
     private var installed: Bool { !desktop.isISO || Desktops.hasSystem(desktop) || desktop.drives?.isEmpty == false }
+
+    /// A part of the settings behind one row, which says what it's set to, or what's wrong. Not a DisclosureGroup, which
+    /// would squeeze what's in it into a single row.
+    @ViewBuilder private func fold(_ title: String, _ value: String, problem: String? = nil, @ViewBuilder _ content: () -> some View) -> some View {
+        let open = unfolded.contains(title)
+        Button {
+            withAnimation(Motion.move) { unfolded.formSymmetricDifference([title]) }
+            CollapsedGroups.save(unfolded, "desktopSettings")
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 12)
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
+                } else {
+                    Text(value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary).rotationEffect(.degrees(open ? 90 : 0))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowLinkStyle())
+        .accessibilityValue("\(problem ?? value), \(open ? "expanded" : "collapsed")")
+        if open { content() }
+    }
+
+    private func note(_ text: String) -> some View { Text(text).font(.caption).foregroundStyle(.secondary) }
 
     // MARK: What it is, and how to reach it
 
@@ -81,7 +105,7 @@ struct DesktopSettings: View {
                     Button("Show Screen") { model.desktopTab = .screen }
                 } label: {
                     Text("Next, install the system")
-                    Text(state == .running ? "Its installer is on the Screen tab. Choose the only disk there, which is \(d.name)'s own." : "Start \(d.name), and its installer comes up on the Screen tab.")
+                    Text(state == .running ? "Its installer is on the Screen tab. Choose the \(d.disks == nil ? "only" : "first") disk there, which is \(d.name)'s own." : "Start \(d.name), and its installer comes up on the Screen tab.")
                 }
             }
             if let page {
@@ -112,7 +136,7 @@ struct DesktopSettings: View {
                 Text(d.bridge != nil ? "Phones, TVs and computers at home reach it, so give it good passwords.\(wifi ? " By Wi-Fi, that's whichever network this Mac is on." : "") This Mac doesn't go to sleep by itself while it runs."
                      : bridges?.isEmpty == true ? "This Mac isn't on a network that \(d.name) can join."
                      : d.homeAddress != nil ? "Others at home still reach it, until you restart it."
-                     : "Only this Mac reaches it now. Turn this on for phones, TVs and computers at home.")
+                     : "Lets phones, TVs and computers at home reach it.")
             }
             .disabled(d.bridge == nil && bridges?.isEmpty != false)
             if let bridges, d.bridge != nil, bridges.count > 1 || missing {
@@ -157,7 +181,7 @@ struct DesktopSettings: View {
                      mac.logsIn ? nil : mac.fileVault ? "macOS only does that with FileVault off, and then whoever takes this Mac can read its disk. Otherwise, log in after a power cut."
                      : "In Users & Groups, choose yourself under “Automatically log in as”.", open: mac.fileVault ? nil : "Users-Groups-Settings")
                 step("Harbor opens and starts \(d.name)", done: login == .enabled)
-                if hasDrives { step("Its drives open without a password", done: !locked, !locked ? nil : helper == nil ? "Turn that on under Drives." : "See what's missing under Drives.") }
+                if hasDrives { step("Its drives open without a password", done: !locked, !locked ? nil : helper == nil ? "Turn that on under Storage." : "See what's missing under Storage.") }
             }
             .padding(.vertical, 6)
         } label: {
@@ -183,24 +207,83 @@ struct DesktopSettings: View {
         }
     }
 
-    // MARK: What it has of the Mac's
+    // MARK: Its disks, and the Mac's drives it has
 
-    private var drives: some View {
-        let d = desktop, own = d.drives ?? []
-        return Section {
+    private var storage: some View {
+        let d = desktop, off = state != .running && !model.isBusy(d), own = d.drives ?? []
+        let all = [Desktops.disk(d, Desktops.systemDisk)] + Desktops.disks(d)
+        let used = all.reduce(0) { $0 + $1.used }.formatted(.byteCount(style: .file))
+        let missing = all.contains { $0.problem != nil } || own.contains { connected?.contains($0) == false }
+        let locked = !own.isEmpty && helper != nil && helper != .works
+        return fold("Storage", "\(used) used\(own.isEmpty ? "" : ", \(count(own.count, "drive"))")", problem: missing ? "Not connected" : locked ? "A step is left" : nil) {
+            ForEach(all) { disk in
+                let own = disk.id == Desktops.systemDisk
+                HStack {
+                    Image(systemName: disk.problem == nil ? "internaldrive" : "externaldrive.badge.xmark").foregroundStyle(.secondary)
+                    VStack(alignment: .leading) {
+                        Text(own ? "System" : "Disk \(disk.id)")
+                        if let problem = disk.problem {
+                            Label("\(problem) \(d.name) can't start without it.", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).font(.callout)
+                        } else {
+                            Text("\(disk.used.formatted(.byteCount(style: .file, spellsOutZero: false))) used of \(ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .binary))\(disk.isElsewhere ? ", in \(disk.file.deletingLastPathComponent().path)" : "")")
+                                .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    Spacer()
+                    Menu {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([disk.file]) }.disabled(disk.problem != nil)
+                        Section(off ? "" : "Shut \(d.name) down first") {
+                            Button("Move…") { move(disk) }.disabled(!off || disk.problem != nil)
+                            if disk.isElsewhere { Button("Move to Harbor's Folder") { model.move(disk, of: d, to: nil) }.disabled(!off || disk.problem != nil) }
+                            if !own { Button("Remove…") { removingDisk = disk }.disabled(!off) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(own ? "Actions for the system disk" : "Actions for disk \(disk.id)")
+                }
+            }
             ForEach(own, id: \.self) { drive in
                 let gone = connected?.contains(drive) == false
                 HaveRow(symbol: gone ? "externaldrive.badge.xmark" : "externaldrive", title: drive.name, detail: "\(drive.size), serial number \(drive.serial)",
                         problem: gone ? "Not connected. \(d.name) can't start without it." : nil, remove: "Take \(drive.name) away from \(d.name)") { change { $0.drives?.removeAll { $0 == drive } } }
             }
             if !own.isEmpty { withoutPassword }
-            Button("Add a Drive…") { addingDrive = true }
-        } header: {
-            Text("Drives")
-        } footer: {
-            Text(!installed ? "Add them once the system is installed. An installer can erase every drive it sees." : own.isEmpty ? "External hard drives and SSDs for \(d.name) alone, such as a NAS's."
+            Menu("Add Storage") {
+                Button("New Virtual Disk…") { addingDisk = true }
+                Button("Existing Disk File…") { useDisk() }
+                Divider()
+                Button("External Drive…") { addingDrive = true }
+            }
+            .fixedSize()
+            .confirmationDialog("Take disk \(removingDisk?.id ?? "") away from \(d.name)?", isPresented: .init(get: { removingDisk != nil }, set: { if !$0 { removingDisk = nil } }), presenting: removingDisk) { disk in
+                Button("Remove Disk") { model.act("desktop:\(d.name)") { try Desktops.removeDisk(d.name, disk.id) } }
+            } message: { disk in
+                Text(disk.isElsewhere ? "Its file stays, with everything on it: \(disk.file.path)." : "Its file goes to the Trash, with everything on it.")
+            }
+            note(!installed ? "Add drives once the system is installed. An installer can erase every drive it sees."
+                 : own.isEmpty ? "A virtual disk is a file that takes space only as \(d.name) fills it. An external drive is for \(d.name) alone."
                  : "While \(d.name) runs, your Mac can't use its drives.")
         }
+    }
+
+    private func move(_ disk: Desktops.Disk) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Move"
+        panel.message = "Where \(desktop.name)'s disk goes. \(desktop.name) then only starts while that drive is connected."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        model.move(disk, of: desktop, to: folder)
+    }
+
+    private func useDisk() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose a raw disk (.img), such as one that another machine had. \(desktop.name) can change everything on it."
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        model.act("desktop:\(desktop.name)") { [name = desktop.name] in try Desktops.useDisk(name, file) }
     }
 
     @ViewBuilder private var withoutPassword: some View {
@@ -238,17 +321,30 @@ struct DesktopSettings: View {
 
     private var folders: some View {
         let d = desktop, shares = Desktops.shareTags(d)
-        return Section {
+        return fold("Shared Folders", shares.isEmpty ? "None" : shares.map { URL(fileURLWithPath: $0.path).lastPathComponent }.formatted()) {
             ForEach(shares, id: \.path) { share in
-                HaveRow(symbol: "folder", title: share.path, detail: Desktops.sharePlace(d, share.tag), remove: "Stop sharing \(share.path)") { change { $0.shares?.removeAll { $0 == share.path } } }
+                HaveRow(symbol: "folder", title: share.path, detail: d.isISO ? "/mnt/\(share.tag)" : Desktops.sharePlace(d, share.tag), remove: "Stop sharing \(share.path)") { change { _ = try $0.unshare([share.path]) } }
+                if d.isISO { PlaceField(desktop: d, path: share.path) { place in change { try $0.put(share.path, at: place) } } }
             }
-            if d.isISO, !shares.isEmpty { command("See them in \(d.name)", "Again after each restart of \(d.name).", Desktops.mountShares) }
+            if d.isISO, !shares.isEmpty { command("See them in \(d.name)", "Once. From then on it has them each time it starts.", Desktops.mountShares) }
             Button("Share a Folder…") { addFolders() }
-        } header: {
-            Text("Shared Folders")
-        } footer: {
-            Text(shares.isEmpty ? "\(d.name) sees none of your Mac's files until you share a folder."
+            note(shares.isEmpty ? "\(d.name) sees none of your Mac's files until you share a folder."
                  : d.isWindows ? "File Explorer shows them in the drive Mac (Z:), in This PC." : d.isISO ? "\(d.name) can change what's in them." : "Files in Linux shows them in the drive Mac.")
+        }
+    }
+
+    private var resources: some View {
+        let d = desktop
+        return fold("Performance", "\(d.cpus) processors, \(d.memoryMiB / 1024) GB") {
+            Picker("Processors", selection: setting(\.cpus)) {
+                ForEach(1...ProcessInfo.processInfo.activeProcessorCount, id: \.self) { Text("\($0)").tag($0) }
+            }
+            Picker(selection: setting(\.memoryMiB)) {
+                ForEach(Set(Desktops.memorySizes + [d.memoryMiB / 1024]).sorted(), id: \.self) { Text("Up to \($0) GB").tag($0 * 1024) }
+            } label: {
+                Text("Memory")
+                Text("What it doesn't use stays with your Mac.")
+            }
         }
     }
 
@@ -256,7 +352,7 @@ struct DesktopSettings: View {
 
     private var ownSystem: some View {
         let d = desktop
-        return Section {
+        return fold("System", Desktops.hasISO(d) ? "Installer, video" : "Video") {
             if installed { command("Faster video", "Media servers and players use your Mac's video hardware. Once, and again after Harbor updates.", Desktops.installVideo) }
             if Desktops.hasISO(d) {
                 LabeledContent {
@@ -271,10 +367,7 @@ struct DesktopSettings: View {
                     Text("From then on \(d.name) starts only from its own disk. If its installer hasn't finished, it won't start any more. Your ISO file stays where it is.")
                 }
             }
-        } header: {
-            Text("System")
-        } footer: {
-            if installed { Text("Harbor didn't set this system up, so it can't run commands in it. Log in to its terminal on the Screen tab first. Harbor then types the command there, and you press Return.") }
+            if installed { note("Harbor can't run commands in a system it didn't set up. Log in to its terminal on the Screen tab first. Harbor then types the command there, and you press Return.") }
         }
     }
 
@@ -295,14 +388,11 @@ struct DesktopSettings: View {
 
     private var about: some View {
         let d = desktop
-        return Section("About") {
+        return fold("Details", d.isX86 ? "Intel" : "ARM") {
             if d.bridge == nil, d.homeAddress == nil { LabeledContent("IP address") { Text(d.address).monospacedDigit().textSelection(.enabled) } }
             if !d.user.isEmpty { LabeledContent("User") { Text(d.user).textSelection(.enabled) } }
             LabeledContent("Processor type", value: d.isX86 ? "Intel (x86-64), translated and slower" : "ARM (arm64)")
             if d.isWindows { LabeledContent("Graphics", value: d.gpu == true ? "The Mac's GPU (Windows runs in test mode)" : "No GPU") }
-            if let disk = Desktops.diskUse(d) {
-                LabeledContent("Disk", value: "\(disk.used.formatted(.byteCount(style: .file, spellsOutZero: false))) used of \(ByteCountFormatter.string(fromByteCount: disk.size, countStyle: .binary))")
-            }
             if d.sharesFiles { LabeledContent("Mac's files", value: "/Users and /Volumes") }
         }
     }
@@ -332,10 +422,10 @@ struct DesktopSettings: View {
         Binding(get: { desktop[keyPath: key] }, set: { new in change { $0[keyPath: key] = new } })
     }
 
-    private func change(_ edit: (inout Desktop) -> Void) {
+    private func change(_ edit: (inout Desktop) throws -> Void) {
         // hb and AI agents change it too.
         var d = Desktops.list().first { $0.name == desktop.name } ?? desktop
-        edit(&d)
+        do { try edit(&d) } catch { model.error = "\(error)"; return }
         model.save(d)
     }
 
@@ -373,7 +463,7 @@ struct DesktopSettings: View {
         panel.prompt = "Share"
         panel.message = "Folders to share with \(desktop.name)"
         guard panel.runModal() == .OK else { return }
-        change { _ = try? $0.share(panel.urls.map(\.path)) }
+        change { _ = try $0.share(panel.urls.map(\.path)) }
     }
 }
 
@@ -397,6 +487,72 @@ private struct HaveRow: View {
             Spacer()
             Button(action: onRemove) { Image(systemName: "minus.circle") }.buttonStyle(.borderless).help(remove).accessibilityLabel(remove)
         }
+    }
+}
+
+/// Where a system from an ISO has a shared folder, such as in a NAS's storage. Return saves it.
+private struct PlaceField: View {
+    let desktop: Desktop
+    let path: String
+    let onSet: (String) -> Void
+    @State private var place = ""
+
+    var body: some View {
+        let now = desktop.places?[path] ?? ""
+        TextField(text: $place, prompt: Text("/vol1/1000/Photos")) {
+            Text("Also at").foregroundStyle(.secondary)
+            Text(place == now ? "An empty or new folder in \(desktop.name). What's in it is hidden meanwhile." : "Press Return to save.")
+        }
+        .onSubmit { onSet(place.trimmingCharacters(in: .whitespaces)) }
+        .onChange(of: now, initial: true) { place = now }
+    }
+}
+
+/// How large a new virtual disk can get, and where it goes.
+private struct AddDiskSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let desktop: Desktop
+    @State private var gib = 256
+    /// Missing: with the rest of the desktop.
+    @State private var folder: URL?
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Size", selection: $gib) {
+                    ForEach([32, 64, 128, 256, 512, 1024, 2048, 4096, 8192], id: \.self) { Text("Up to \($0 < 1024 ? "\($0) GB" : "\($0 / 1024) TB")").tag($0) }
+                }
+                LabeledContent {
+                    Button("Choose…", action: choose)
+                } label: {
+                    Text("Where")
+                    Text(folder?.path ?? "In Harbor's folder on this Mac").lineLimit(1).truncationMode(.middle)
+                }
+            } footer: {
+                if let warning = Desktops.tooLarge(gib: gib, in: folder) { Label(warning, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor) }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 440)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Add") {
+                    model.act("desktop:\(desktop.name)") { [name = desktop.name, gib, folder] in try Desktops.addDisk(name, gib: gib, in: folder) }
+                    dismiss()
+                }
+            }
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = "Where the disk's file goes, such as on an external SSD. \(desktop.name) then only starts while that drive is connected."
+        if panel.runModal() == .OK { folder = panel.url }
     }
 }
 
@@ -443,7 +599,7 @@ private struct AddDriveSheet: View {
                         if !pick.volumes.isEmpty {
                             Label("There are files on this drive. A NAS usually erases a drive to set up its storage, so copy what you need somewhere else first.", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
                         }
-                        Text("\(desktop.name) gets the whole drive, and while it runs your Mac can't use it. macOS asks for an administrator's password each time it starts, unless you change that under Drives. If the drive is in a dock or enclosure, don't swap it for another of the same size: Harbor may take that for this one.")
+                        Text("\(desktop.name) gets the whole drive, and while it runs your Mac can't use it. macOS asks for an administrator's password each time it starts, unless you change that under Storage. If the drive is in a dock or enclosure, don't swap it for another of the same size: Harbor may take that for this one.")
                     }
                 }
             }

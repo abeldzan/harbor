@@ -11,7 +11,7 @@ struct MachinesList: View {
     @State private var newName = ""
 
     var body: some View {
-        let machines = model.machines
+        let machines = model.vmUp ? model.machines : []
         let pending = model.busy.filter { $0.hasPrefix("new-machine:") }.map { String($0.dropFirst(12)) }.sorted()
         List(selection: model.selection(.machines)) {
             ForEach(machines) { m in MachineRow(machine: m, onRename: { rename(m.name) }) { deleting = m }.tag(m.id) }
@@ -27,7 +27,10 @@ struct MachinesList: View {
         }
         .environment(\.defaultMinListRowHeight, Metrics.listRow)
         .overlay {
-            if model.listed, machines.isEmpty, pending.isEmpty, model.desktops.isEmpty, model.desktopProgress.isEmpty, model.serviceProblem == nil {
+            let empty = machines.isEmpty && pending.isEmpty && model.desktops.isEmpty && model.desktopProgress.isEmpty
+            if empty, !model.vmUp {
+                LinuxVMDown(section: .machines)
+            } else if empty, model.listed {
                 ContentUnavailableView {
                     Label("No machines yet", systemImage: SidebarItem.machines.symbol)
                 } description: {
@@ -38,7 +41,7 @@ struct MachinesList: View {
             }
         }
         .navigationTitle("Machines")
-        .navigationSubtitle(model.listed ? "\(model.runningMachines) running" : "")
+        .navigationSubtitle(model.listed || !model.vmUp ? "\(model.runningMachines) running" : "")
         .toolbar {
             ToolbarItemGroup {
                 if model.busy.contains(where: { $0.hasPrefix("import:") }) { ProgressView().controlSize(.small) }
@@ -61,8 +64,10 @@ struct MachinesList: View {
         }
         .confirmationDialog("Delete \(deletingDesktop?.name ?? "")?", isPresented: .init(get: { deletingDesktop != nil }, set: { if !$0 { deletingDesktop = nil } }), presenting: deletingDesktop) { d in
             Button("Delete Machine", role: .destructive) { model.remove(d) }
-        } message: { _ in
-            Text("Its disk, with everything on it, is deleted. Your Mac's files in /Users and /Volumes stay. This can't be undone.")
+        } message: { d in
+            let kept = Desktops.disks(d).filter(\.isElsewhere)
+            Text(kept.isEmpty ? "\(d.disks == nil ? "Its disk, with everything on it, is" : "Its disks, with everything on them, are") deleted. Your Mac's files in /Users and /Volumes stay. This can't be undone."
+                 : "Its own disk, with everything on it, is deleted, and so are others in Harbor's folder. This can't be undone. These stay: \(kept.map(\.file.path).formatted()).")
         }
     }
 

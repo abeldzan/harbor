@@ -14,6 +14,8 @@ struct DesktopScreen: NSViewRepresentable {
     var controlling = true
     /// An AI agent is about to act on it.
     var onAgent: () -> Void = {}
+    /// Text is pasted, and nothing in the system takes the clipboard, as on a text console.
+    var onPaste: (String) -> Void = { _ in }
     var onGone: () -> Void = {}
     /// When the screen is put in a window.
     var onWindow: (NSWindow) -> Void = { _ in }
@@ -23,6 +25,7 @@ struct DesktopScreen: NSViewRepresentable {
         view.allShortcuts = allShortcuts
         view.controlling = controlling
         view.onAgent = onAgent
+        view.onPaste = onPaste
         view.onGone = onGone
         view.onWindow = onWindow
     }
@@ -49,6 +52,7 @@ final class DesktopScreenView: NSView {
     var onGone: () -> Void = {}
     var onWindow: (NSWindow) -> Void = { _ in }
     var onAgent: () -> Void = {}
+    var onPaste: (String) -> Void = { _ in }
     var allShortcuts = false { didSet { takeShortcuts() } }
     /// Off, the Mac's mouse and keyboard pass over it, and what they held goes up.
     var controlling = true {
@@ -234,6 +238,12 @@ final class DesktopScreenView: NSView {
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         guard e.type == .keyDown, window?.firstResponder === self, controlling else { return false }
         if e.modifierFlags.contains([.command, .control]), e.keyCode == UInt16(kVK_ANSI_F) { return false }
+        if e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command, e.characters == "v", clipboard?.connected == false,
+           let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+            releaseKeys()  // it has ⌘ down, which would make shortcuts of what's typed
+            if !e.isARepeat { onPaste(text) }
+            return true
+        }
         keyDown(with: e)
         return true
     }

@@ -14,7 +14,7 @@ final class DesktopClipboard {
 
     private let board: NSPasteboard
     private let send: (Data) -> Void
-    private var connected = false
+    private(set) var connected = false
     /// Something in Windows scrolls by less than a wheel's notch.
     private(set) var scrolls = false
     /// The pasteboard's change count Linux knows about.

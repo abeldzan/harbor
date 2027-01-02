@@ -84,6 +84,15 @@ public enum VM {
     }()
 
     /// harbor-vm's pid while it runs. Its pid file outlives a crash or a restart of the Mac, so the process has to be ours too.
+    /// Whether Harbor runs it. Off, there's no Docker, Kubernetes or Linux machine, and what's left are desktops.
+    public static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: "vm.enabled") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "vm.enabled") }
+    }
+
+    /// Its process runs, whether or not Docker in it answers.
+    public static var isRunning: Bool { runningPID() != nil }
+
     static func runningPID() -> pid_t? {
         guard let s = try? String(contentsOf: pidFile, encoding: .utf8), let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)),
             isAlive(pid)
@@ -423,34 +432,24 @@ public enum VM {
         return String(decoding: out, as: UTF8.self)
     }
 
-    /// What the VM uses of its CPUs (counted since it started: compare two readings) and of its memory.
-    public struct Load: Sendable, Equatable {
-        public let busy, total: Int
-        public let memoryUsed, memoryTotal: Int
+    /// What the Linux VM costs the Mac. nil while it's off.
+    public static func sample() -> StatsSample? { runningPID().flatMap { sample(owner: $0, memoryMiB: memoryMiB) } }
 
-        /// From `/proc/stat`'s first line and `/proc/meminfo`.
-        init?(_ text: String) {
-            var memory: [Substring: Int] = [:], cpu: [Int] = []
-            for line in text.split(separator: "\n") {
-                let words = line.split(separator: " ")
-                if words.first == "cpu" { cpu = words.dropFirst().prefix(8).compactMap { Int($0) } }
-                if words.count > 1, words[0].hasSuffix(":") { memory[words[0].dropLast()] = Int(words[1]) }
-            }
-            guard cpu.count == 8, let all = memory["MemTotal"], let free = memory["MemAvailable"] else { return nil }
-            total = cpu.reduce(0, +)
-            busy = total - cpu[3] - cpu[4]  // idle, and waiting for the disk
-            memoryTotal = all << 10
-            memoryUsed = (all - free) << 10
-        }
-
-        /// The share of the CPUs used since `before`, 0 to 1.
-        public func cpu(since before: Load) -> Double {
-            total > before.total ? min(1, max(0, Double(busy - before.busy) / Double(total - before.total))) : 0
-        }
-    }
-
-    public static func load() async -> Load? {
-        (try? await run("head -1 /proc/stat; grep ^Mem /proc/meminfo", timeout: 5)).flatMap(Load.init)
+    /// What a VM costs the Mac, as Activity Monitor counts it. `owner` is the process in its pid file, which has its
+    /// network: the VM is that one's child.
+    static func sample(owner: pid_t, memoryMiB: Int, traffic: URL? = nil) -> StatsSample? {
+        var vm: pid_t = 0, use = rusage_info_v4(), clock = mach_timebase_info()
+        proc_listchildpids(owner, &vm, Int32(MemoryLayout<pid_t>.size))
+        let read = withUnsafeMutablePointer(to: &use) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(vm, RUSAGE_INFO_V4, $0) } }
+        guard vm > 0, read == 0, mach_timebase_info(&clock) == 0 else { return nil }
+        let network = traffic.flatMap { try? Data(contentsOf: $0) }.map { $0.withUnsafeBytes { Array($0.bindMemory(to: UInt64.self)) } } ?? []
+        var sample = StatsSample(
+            time: Date(), cpuUsec: (use.ri_user_time + use.ri_system_time) / 1000 * UInt64(clock.numer) / UInt64(clock.denom),
+            memory: use.ri_phys_footprint, memoryLimit: UInt64(memoryMiB) << 20,
+            rx: network.first ?? 0, tx: network.count > 1 ? network[1] : 0, processes: 0)
+        sample.diskRead = use.ri_diskio_bytesread
+        sample.diskWritten = use.ri_diskio_byteswritten
+        return sample
     }
 
     /// A command's output as it's written; cancelling the stream ends the command.

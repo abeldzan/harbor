@@ -6,18 +6,20 @@ extension Desktops {
     /// What makes a desktop; the rest of its folder is made at each start.
     private static let parts = ["desktop.json", "disk.img", "firmware-vars.fd", installerISO, "key", "key.pub", "setup/installed"]
 
-    /// Writes a shut-down desktop to `file`. Its disk takes there what's written on it, compressed.
+    /// Writes a shut-down desktop to `file`. Its disks take there what's written on them, compressed.
     public static func export(_ d: Desktop, to file: URL) async throws {
         // The one harbor-desktop takes: it can't start meanwhile.
         let lock = open(Self.file(d, "lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw VM.Failure("Could not read \(d.name): \(String(cString: strerror(errno)))") }
         defer { close(lock) }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0, state(d) == .stopped else { throw VM.Failure("Shut \(d.name) down to export it.") }
-        let part = file.appendingPathExtension("part"), there = parts.filter { FileManager.default.fileExists(atPath: Self.file(d, $0).path) }
+        if let problem = diskProblem(d) { throw VM.Failure(problem) }
+        let part = file.appendingPathExtension("part"), there = parts.filter { FileManager.default.fileExists(atPath: Self.file(d, $0).path) } + (d.disks ?? []).map(diskPath)
         defer { try? FileManager.default.removeItem(at: part) }
         // Before there is anything in it: the disk is readable in it.
         guard FileManager.default.createFile(atPath: part.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw VM.Failure("Could not write \(part.path)") }
-        try await tar(["-c", "--gzip", "--options", "gzip:compression-level=1", "-f", part.path, "-C", dir(d.name).path] + there, "write \(file.lastPathComponent)")
+        // -H: a disk that was put elsewhere is a link.
+        try await tar(["-c", "-H", "--gzip", "--options", "gzip:compression-level=1", "-f", part.path, "-C", dir(d.name).path] + there, "write \(file.lastPathComponent)")
         guard Darwin.rename(part.path, file.path) == 0 else { throw VM.Failure("Could not write \(file.path): \(String(cString: strerror(errno)))") }
     }
 
@@ -39,7 +41,7 @@ extension Desktops {
         try await check(name)
         let d = Desktop(name: name, system: was.system, user: was.isISO ? "" : was.user, cpus: max(1, min(was.cpus, ProcessInfo.processInfo.activeProcessorCount)),
                         memoryMiB: max(1024, min(was.memoryMiB, (memorySizes.last ?? 4) * 1024)), net: try freeNetwork(), sharesFiles: false, x86: was.x86, gpu: was.gpu, iso: was.isISO ? was.iso ?? ownISO.name : nil,
-                        mac: was.isISO ? Desktop.newMAC() : nil)  // both may be on one network
+                        mac: was.isISO ? Desktop.newMAC() : nil, disks: was.disks)  // both may be on one network
         try JSONEncoder().encode(d).write(to: work.appendingPathComponent("desktop.json"), options: .atomic)
         if !d.usesFirmware {
             // Whoever has the file has the old one, which is root's. Its next start replaces it (vm/desktop/trust.sh).
@@ -54,18 +56,21 @@ extension Desktops {
     static func unpack(_ file: URL, in work: URL) async throws -> Desktop {
         let fm = FileManager.default
         func bad(_ why: String) -> VM.Failure { VM.Failure("\(file.lastPathComponent) isn't a machine Harbor exported: \(why).") }
-        try await tar(["-x", "--exclude", "disk.img", "-f", file.path, "-C", work.path], "read \(file.lastPathComponent)")
-        // macOS fills the holes of up to 16 MB that a file gets as it's written, and a disk has thousands: it could take ten
-        // times its size. It fills none if the file is one hole to begin with and what's written skips its cache.
-        let disk = open(work.appendingPathComponent("disk.img").path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard disk >= 0 else { throw VM.Failure("Could not write the disk: \(String(cString: strerror(errno)))") }
-        defer { close(disk) }
-        _ = pwrite(disk, [0], 1, 1 << 43)
-        _ = fcntl(disk, F_NOCACHE, 1)
-        try await tar(["-x", "-O", "-q", "-f", file.path, "disk.img"], "read \(file.lastPathComponent)", to: disk)
-        let size = lseek(disk, 0, SEEK_CUR)
-        guard size > 0 else { throw bad("it has no disk.img") }
-        guard ftruncate(disk, size) == 0 else { throw VM.Failure("Could not write the disk: \(String(cString: strerror(errno)))") }
+        try await tar(["-x", "--exclude", "disk.img", "--exclude", "disks/*", "-f", file.path, "-C", work.path], "read \(file.lastPathComponent)")
+        func disk(_ path: String) async throws {
+            // macOS fills the holes of up to 16 MB that a file gets as it's written, and a disk has thousands: it could take ten
+            // times its size. It fills none if the file is one hole to begin with and what's written skips its cache.
+            let disk = open(work.appendingPathComponent(path).path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard disk >= 0 else { throw VM.Failure("Could not write the disk: \(String(cString: strerror(errno)))") }
+            defer { close(disk) }
+            _ = pwrite(disk, [0], 1, 1 << 43)
+            _ = fcntl(disk, F_NOCACHE, 1)
+            try await tar(["-x", "-O", "-q", "-f", file.path, path], "read \(file.lastPathComponent)", to: disk)
+            let size = lseek(disk, 0, SEEK_CUR)
+            guard size > 0 else { throw bad("it has no \(path)") }
+            guard ftruncate(disk, size) == 0 else { throw VM.Failure("Could not write the disk: \(String(cString: strerror(errno)))") }
+        }
+        try await disk("disk.img")
         // A link in place of the disk would have the machine write to that file of the Mac's, and one in place of `setup`,
         // which it shares, would give it that folder.
         for path in try fm.subpathsOfDirectory(atPath: work.path) {
@@ -78,6 +83,11 @@ extension Desktops {
         for needed in ["desktop.json", "disk.img", "setup/installed"] where !fm.fileExists(atPath: work.appendingPathComponent(needed).path) { throw bad("it has no \(needed)") }
         guard let was = try? JSONDecoder().decode(Desktop.self, from: Data(contentsOf: work.appendingPathComponent("desktop.json"))) else { throw bad("its desktop.json can't be read") }
         guard was.isISO || systems.contains(where: { $0.id == was.system }), was.isISO || isValidUser(was.user) else { throw bad("Harbor doesn't know its system") }
+        let disks = was.disks ?? []
+        guard disks.count <= mostDisks, Set(disks).count == disks.count, disks.allSatisfy(isDiskID) else { throw bad("its list of disks can't be read") }
+        // Not before: the folder is Harbor's own now, and no link of the file's.
+        if !disks.isEmpty { try fm.createDirectory(at: work.appendingPathComponent("disks"), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+        for id in disks { try await disk(diskPath(id)) }
         return was
     }
 

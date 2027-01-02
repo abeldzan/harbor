@@ -27,7 +27,7 @@ struct HarborApp: App {
             CommandGroup(before: .windowList) { OpenActivity() }
             CommandGroup(after: .pasteboard) { SearchCommand(model: model) }
             CommandGroup(after: .sidebar) { SectionCommands(model: model) }
-            CommandMenu("Container") { ContainerCommands(model: model) }
+            CommandMenu("Actions") { ContainerCommands(model: model) }
         }
 
         WindowGroup("Logs", id: "project-logs", for: String.self) { $project in
@@ -51,7 +51,7 @@ struct HarborApp: App {
             SettingsView().environment(model)
         }
 
-        MenuBarExtra("Harbor", systemImage: "shippingbox.fill", isInserted: $showMenuBarExtra) {
+        MenuBarExtra("Harbor", systemImage: "sailboat.fill", isInserted: $showMenuBarExtra) {
             HarborMenu().environment(model)
         }
     }
@@ -107,44 +107,30 @@ struct RootView: View {
         } message: { Text($0.detail) }
     }
 
-    var sidebar: some View {
-        @Bindable var model = model
-        return List(selection: $model.section) {
-            sidebarRow(.overview)
-            Section("Docker") { ForEach([SidebarItem.containers, .volumes, .images, .builds, .networks], content: sidebarRow) }
-            Section("Kubernetes") { ForEach([SidebarItem.pods, .services], content: sidebarRow) }
-            Section("Linux & Windows") { sidebarRow(.machines, running: model.runningMachines) }
-        }
-        .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
-        .safeAreaInset(edge: .bottom, spacing: 0) { StatusFooter() }
-    }
-
-    func sidebarRow(_ item: SidebarItem) -> some View { sidebarRow(item, running: item == .containers ? model.runningCount : 0) }
-
-    /// A section, and how many of its things run (nothing when none do).
-    func sidebarRow(_ item: SidebarItem, running: Int) -> some View {
-        Label { Text(item.rawValue) } icon: { Tile(symbol: item.symbol, color: item.color) }
-            .badge(running)
-            .help(running == 0 ? item.rawValue : "\(item.rawValue): \(running) running")
-            .tag(item)
-    }
+    var sidebar: some View { Sidebar().navigationSplitViewColumnWidth(min: 205, ideal: 232, max: 300) }
 
     var content: some View {
-        Group {
-            switch model.section ?? .containers {
-            case .overview, .containers: ContainersList()
-            case .volumes: VolumesList()
-            case .images: ImagesList()
-            case .builds: BuildsList()
-            case .networks: NetworksList()
-            case .pods: PodsList()
-            case .services: ServicesList()
-            case .machines: MachinesList()
-            }
+        let section = model.section ?? .machines
+        return Group {
+            // What was in the VM before can't be used now. Machines has desktops too, which run without it.
+            if !model.vmUp, section != .machines { LinuxVMDown(section: section) } else { list(section) }
         }
-        .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 520)
+        .navigationSplitViewColumnWidth(min: 320, ideal: 370, max: 520)
         // Esc clears the selection, as in Finder.
-        .onExitCommand { model.selections[model.section ?? .containers] = [] }
+        .onExitCommand { model.selections[section] = [] }
+    }
+
+    @ViewBuilder func list(_ section: SidebarItem) -> some View {
+        switch section {
+        case .overview, .containers: ContainersList()
+        case .volumes: VolumesList()
+        case .images: ImagesList()
+        case .builds: BuildsList()
+        case .networks: NetworksList()
+        case .pods: PodsList()
+        case .services: ServicesList()
+        case .machines: MachinesList()
+        }
     }
 
     var detailColumn: some View {
@@ -156,7 +142,9 @@ struct RootView: View {
     @ViewBuilder var detail: some View {
         let section = model.section ?? .containers
         let count = model.selections[section]?.count ?? 0
-        if count > 1 {
+        if section != .machines, !model.vmUp, !(model.vmHangs && count == 1) {
+            Color.clear  // the list says why; one that is open stays while Docker hangs, as it may have a terminal
+        } else if count > 1 {
             VStack(spacing: 14) {
                 Text("\(count) \(section.rawValue) Selected").font(.title2).foregroundStyle(.secondary)
                 if section == .containers {
@@ -179,8 +167,6 @@ struct RootView: View {
         case .overview, .containers:
             if let c = model.selected {
                 ContainerDetail(container: c).id(c.id)
-            } else if let p = model.selectedKubePod {
-                PodDetail(pod: p).id(p.id)
             } else {
                 NoSelection(noun: "container")
             }
@@ -205,6 +191,54 @@ struct RootView: View {
                 NoSelection(noun: "machine")
             }
         }
+    }
+}
+
+/// A tab's switch, in the sidebar's menu and in Settings.
+struct FeatureToggle<Title: View>: View {
+    @Environment(AppModel.self) private var model
+    let feature: Feature
+    @ViewBuilder let title: () -> Title
+
+    var body: some View {
+        Toggle(isOn: .init(get: { model.features.on.contains(feature) }, set: { model.turn(feature, on: $0) }), label: title)
+            .disabled(feature == .kubernetes && model.busy.contains("kubernetes") || feature != .machines && model.busy.contains("service"))
+    }
+}
+
+extension FeatureToggle where Title == Text {
+    init(feature: Feature) { self.init(feature: feature) { Text(feature.title) } }
+}
+
+/// In place of a list of what the Linux VM holds, while it's off, starting, or not answering.
+struct LinuxVMDown: View {
+    @Environment(AppModel.self) private var model
+    let section: SidebarItem
+
+    var body: some View {
+        Group {
+            if model.busy.contains("service") || model.busy.contains("kubernetes") {
+                ContentUnavailableView {
+                    Label(model.vmDoing, systemImage: "shippingbox")
+                } description: {
+                    VStack(spacing: 10) {
+                        if model.vmEnabled { Text("The first start installs Docker in Harbor's Linux VM, which takes about a minute.") }
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            } else {
+                let hangs = model.vmHangs
+                ContentUnavailableView {
+                    Label(hangs ? "Docker isn't answering" : "The Linux VM isn't running", systemImage: hangs ? "exclamationmark.triangle" : "power")
+                } description: {
+                    Text(hangs ? "Harbor's Linux VM is running, but Docker in it doesn't respond. Restart it to see your \(section.rawValue.lowercased())."
+                         : "\(section.feature == .kubernetes ? "Kubernetes" : "Docker") runs in it. Start it to see your \(section.rawValue.lowercased()).")
+                } actions: {
+                    Button(hangs ? "Restart Linux VM…" : "Start Linux VM") { model.startService() }.buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .navigationTitle(section.rawValue)
     }
 }
 
@@ -263,17 +297,17 @@ struct StatusFooter: View {
         if model.busy.contains("service") {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Starting Linux VM…").font(.callout).lineLimit(1)
+                Text(model.vmDoing).font(.callout).lineLimit(1)
                 Spacer(minLength: 4)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-        } else if model.serviceProblem != nil {
+        } else if model.serviceProblem != nil, model.vmEnabled || model.vmHangs {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text("Linux VM stopped").font(.callout).lineLimit(1)
+                Text(model.vmHangs ? "Linux VM is stuck" : "Linux VM stopped").font(.callout).lineLimit(2)
                 Spacer(minLength: 4)
-                Button("Start") { model.startService() }.controlSize(.small)
+                Button(model.vmStep) { model.startService() }.controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -297,13 +331,13 @@ struct SearchCommand: View {
     }
 }
 
-/// View ▸ the sidebar's sections, ⌘1 to ⌘9.
+/// View ▸ every page of the tabs that are on, ⌘1 to ⌘9 in the sidebar's order.
 struct SectionCommands: View {
     @FocusedValue(\.mainWindow) private var inMain
     let model: AppModel
     var body: some View {
         Divider()
-        ForEach(Array(SidebarItem.allCases.enumerated()), id: \.element) { i, item in
+        ForEach(Array(model.pages.enumerated()), id: \.element) { i, item in
             Button(item.rawValue) { model.section = item }
                 .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
                 .disabled(inMain == nil)
@@ -312,7 +346,7 @@ struct SectionCommands: View {
     }
 }
 
-/// The Container menu: what the toolbar and the tabs do, for the container or machine that is shown.
+/// The Actions menu: what the toolbar and the tabs do, for the container or machine that is shown.
 struct ContainerCommands: View {
     @FocusedValue(\.mainWindow) private var inMain
     let model: AppModel

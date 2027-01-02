@@ -136,7 +136,7 @@ public enum Skill {
         |---|---|
         | A machine | its own path, `/Users/...` or `/Volumes/...`, unless made with `files: false` |
         | A Linux desktop | `/media/USER/Mac/FOLDER`, once shared; the file manager shows it in the drive Mac |
-        | One from the user's ISO | `/mnt/FOLDER`, once shared and after `sudo mount -t virtiofs Mac /mnt` in it |
+        | One from the user's ISO | `/mnt/FOLDER`, or a place the user chose, once shared and once the user has run the command that Settings shows |
         | A Windows desktop | `Z:\FOLDER`, once shared; File Explorer shows it in This PC, in the drive Mac (Z:) |
         | A container | where its `-v` or compose `volumes` put it |
 

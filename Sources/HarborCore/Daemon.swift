@@ -16,7 +16,7 @@ public enum Daemon {
 
         // Not after the VM below, which they don't need: a server in one is up even if Docker isn't.
         Task.detached { await Desktops.startAutomatic(starting) }
-        try await VM.start()
+        if VM.enabled { try await VM.start() }
         let socket = try Relay.unix(Harbor.socketPath, to: Relay.docker)
         let ports = PortForwards()
         let aliases = AliasSync()
@@ -46,7 +46,12 @@ public enum Daemon {
         }
         for await _ in changed {
             guard let all = try? await Engine.shared.containers() else {
-                if !(await VM.isUp()) { try? await VM.start() }  // the VM was stopped or crashed: bring it back
+                if VM.enabled {
+                    if !(await VM.isUp()) { try? await VM.start() }  // the VM was stopped or crashed: bring it back
+                } else {  // its names and ports go, and desktops keep theirs
+                    ports.sync([], services: [])
+                    dns.update(records: Desktops.dnsRecords(), networks: network + Desktops.networks())
+                }
                 continue
             }
             let closed = Set((try? await Engine.shared.networkRows())?.filter(\.internal).map(\.name) ?? [])

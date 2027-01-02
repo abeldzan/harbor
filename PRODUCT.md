@@ -30,13 +30,14 @@ engine measured against OrbStack on memory and speed.
 ## Operating Context
 
 - Used alongside a terminal; containers are created by `docker run` and `docker compose`, not in the app.
-- Containers are grouped by compose project; Kubernetes system containers appear in their own group.
+- Containers are grouped by compose project. Kubernetes containers show only as pods.
 - Each container gets a `*.harbor.local` domain and its own IP reachable from the Mac.
 - The app hosts the daemon (`harbord`); the Linux VM may be starting or stopped.
 
 ## Capabilities and Constraints
 
-- Sections: Containers, Volumes, Images, Networks (Docker); Pods, Services (Kubernetes); Settings.
+- Tabs of equal standing, each a card in the sidebar that pictures what it runs and can be moved or turned off:
+  Machines; Docker (Containers, Images, Volumes, Networks, Builds); Kubernetes (Pods, Services).
 - Container detail: Info, Stats, Logs, Terminal.
 - Container logos: Docker Hub's logos for official images and avatars for organisations, and GitHub owner avatars
   for ghcr.io images, fetched once and cached (this sends public image names to those sites). Images without a logo

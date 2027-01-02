@@ -248,6 +248,15 @@ public final class DesktopControl: @unchecked Sendable {
         }
     }
 
+    /// What somebody pastes where nothing takes the clipboard. It's typed at 30 to 60 characters a second.
+    public func paste(_ text: String) throws {
+        guard text.count <= Self.longestPaste else {
+            throw VM.Failure("That's \(text.count.formatted()) characters. Harbor types what you paste there, as nothing in the system takes your Mac's clipboard, and \(Self.longestPaste.formatted()) at most. Share a folder to give it more.")
+        }
+        try type(text, asAgent: false)
+    }
+    static let longestPaste = 2000
+
     /// Keys held together, as `ctrl+alt+t`.
     public func keys(_ combo: String) throws {
         let codes = try codes(combo)

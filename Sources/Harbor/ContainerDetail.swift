@@ -231,11 +231,9 @@ struct StatsView: View {
 
     func poll() async {
         while !Task.isCancelled {
-            if let s = try? await Engine.shared.sample(c) {
+            if NSApp.occlusionState.contains(.visible), let s = try? await Engine.shared.sample(c) {
                 if let p = last {
-                    let wallUsec = s.time.timeIntervalSince(p.time) * 1_000_000
-                    let cpu = wallUsec > 0 ? Double(s.cpuUsec &- p.cpuUsec) / wallUsec * 100 : 0
-                    points.append(StatPoint(time: s.time, cpu: max(0, cpu), memoryMiB: Double(s.memory) / 1_048_576))
+                    points.append(StatPoint(time: s.time, cpu: s.rate(\.cpuUsec, since: p) / 10_000, memoryMiB: Double(s.memory) / 1_048_576))
                     if points.count > 120 { points.removeFirst(points.count - 120) }
                 }
                 last = s

@@ -33,7 +33,34 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .networks: .green
         case .pods: .indigo
         case .services: .teal
-        case .machines: .pink
+        case .machines: .teal
+        }
+    }
+    var feature: Feature? { Feature.allCases.first { $0.pages.contains(self) } }
+}
+
+extension Feature {
+    var title: String { rawValue.capitalized }
+    var symbol: String {
+        switch self {
+        case .machines: "desktopcomputer"
+        case .docker: "shippingbox"
+        case .kubernetes: "helm"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .machines: .teal
+        case .docker: .blue
+        case .kubernetes: .indigo
+        }
+    }
+    /// What its tab holds, in order.
+    var pages: [SidebarItem] {
+        switch self {
+        case .machines: [.machines]
+        case .docker: [.containers, .images, .volumes, .networks, .builds]
+        case .kubernetes: [.pods, .services]
         }
     }
 }
@@ -52,6 +79,8 @@ final class AppModel {
     var containers: [ContainerView] = []
     var images: [ImageRow] = []
     var volumes: [VolumeRow] = []
+    /// What each takes on disk, by name, read while the Volumes section is shown.
+    var volumeSizes: [String: Int] = [:]
     var networks: [NetworkRow] = []
     /// BuildKit's build history, read while the Builds section is shown (nil until then).
     var builds: [BuildRow]?
@@ -61,12 +90,71 @@ final class AppModel {
     var services: [ServiceRow] = []
     /// The ports that answer HTTP, by container or service (`Harbor.readWebPorts`).
     var webPorts: [String: Int] = [:]
+    /// What the Linux VM and the desktops take of this Mac's memory, in bytes.
+    var memoryUsed = 0
     var loaded = false
     /// The containers and machines were read: they come seconds before the rest.
     var listed = false
 
     var section: SidebarItem? = .overview {
-        didSet { if oldValue != section { Task { await refresh() } } }
+        didSet {
+            if let section, let f = section.feature { lastPage[f] = section }
+            if oldValue != section { Task { await refresh() } }
+        }
+    }
+    /// The page each tab was left on, which it opens again.
+    @ObservationIgnored private var lastPage: [Feature: SidebarItem] = [:]
+    func open(_ f: Feature) { section = lastPage[f] ?? f.pages[0] }
+
+    /// The tabs: their order, and which are on.
+    var features = Features.saved {
+        didSet {
+            guard features != oldValue else { return }
+            Features.saved = features
+            if let f = section?.feature, !features.on.contains(f) { section = .overview }
+        }
+    }
+    /// The pages that can be opened, as the View menu numbers them.
+    var pages: [SidebarItem] { [.overview] + features.shown.flatMap(\.pages) }
+
+    /// Turning one off also stops what nothing else needs.
+    func turn(_ f: Feature, on: Bool) {
+        guard features.on.contains(f) != on else { return }
+        switch (f, on) {
+        case (.machines, _):
+            features.on.formSymmetricDifference([f])
+        case (.docker, true):
+            features.on.insert(f)
+            if !vmEnabled { startService() }
+        case (.docker, false):
+            var without = features
+            without.on.remove(f)
+            if without.needsVM(linuxMachines: hasLinuxMachines) || stopService("Turn Docker off?") { features = without }
+        case (.kubernetes, true):
+            features.on.insert(f)
+            setKubernetes(true)
+        case (.kubernetes, false):
+            if kube != nil, !confirm("Turn Kubernetes off?", "Its pods stop. What you deployed is kept, and comes back when you turn it on again.", "Turn Off") { return }
+            features.on.remove(f)
+            setKubernetes(false)
+        }
+    }
+
+    /// Unknown counts as yes, until they're listed: their VM mustn't be stopped.
+    private var hasLinuxMachines: Bool { vmEnabled && (!listed || !machines.isEmpty) }
+
+    /// Why one that's off isn't off altogether, if so.
+    func stillRuns(_ f: Feature) -> String? {
+        guard !features.on.contains(f) else { return nil }
+        switch f {
+        case .machines:
+            return runningMachines > 0 ? "Hidden. \(count(runningMachines, "machine")) still \(runningMachines == 1 ? "runs" : "run")." : nil
+        case .docker:
+            guard vmEnabled else { return nil }
+            return "Hidden. It still runs\(features.on.contains(.kubernetes) ? ", as Kubernetes needs it" : hasLinuxMachines ? ", as your Linux machines need it" : "")."
+        case .kubernetes:
+            return nil
+        }
     }
     /// Each list's selected rows: shift-, ⌘-click or drag over rows to select several.
     var selections: [SidebarItem: Set<String>] = [:]
@@ -154,7 +242,7 @@ final class AppModel {
     var searches = 0
     var canSearch: Bool { ![nil, .overview, .networks, .machines].contains(section) }
 
-    /// The container or machine the menu bar's Container menu acts on: the one shown.
+    /// The container or machine the menu bar's Actions menu acts on: the one shown.
     var shown: ContainerView? {
         switch section {
         case .containers: selected
@@ -164,15 +252,14 @@ final class AppModel {
     }
 
     var selected: ContainerView? { containers.first { $0.id == selectedID } }
-    /// A Kubernetes container row in the Containers list is tagged `k8s:<namespace>/<pod>/<container>`.
-    var selectedKubePod: PodRow? {
-        guard let tag = selectedID, tag.hasPrefix("k8s:") else { return nil }
-        let parts = tag.dropFirst(4).split(separator: "/")
-        guard parts.count >= 2 else { return nil }
-        return pods.first { $0.id == "\(parts[0])/\(parts[1])" }
-    }
     /// The VM runs; while it doesn't, `containers` is what was there before.
     var vmUp: Bool { serviceProblem == nil && !busy.contains("service") }
+    /// Off while nothing that's turned on needs it, which isn't a problem to warn about.
+    var vmEnabled = VM.enabled { didSet { VM.enabled = vmEnabled } }
+    var vmDoing: String { doing["service"] ?? "Starting Linux VM…" }
+    /// The VM runs but Docker in it doesn't answer: starting it does nothing, only a restart helps.
+    var vmHangs: Bool { serviceProblem != nil && VM.isRunning }
+    var vmStep: String { vmHangs ? "Restart…" : "Start" }
     var runningCount: Int { vmUp ? containers.filter { $0.isRunning && $0.machine == nil }.count : 0 }
     /// Desktops run in VMs of their own, also while they're being installed.
     var runningMachines: Int { (vmUp ? machines.filter(\.isRunning).count : 0) + desktops.filter { desktopState($0).isOn }.count }
@@ -236,13 +323,24 @@ final class AppModel {
             if runs { try await Desktops.start(d) }
         }
     }
+    func move(_ disk: Desktops.Disk, of d: Desktop, to folder: URL?) {
+        act("desktop:\(d.name)", "Moving its disk") { try Desktops.moveDisk(d.name, disk.id, to: folder) }
+    }
     /// Types `line` where the keyboard goes on its screen, and shows that; whoever is there presses Return.
     func type(_ line: String, on d: Desktop) {
         desktopTab = .screen
+        paste(line, on: d)
+    }
+    /// Types `text` on its screen, for a system that doesn't take the Mac's clipboard. One at a time: two would mix.
+    func paste(_ text: String, on d: Desktop) {
+        guard !typing else { return }
+        typing = true
         Task {
-            do { try await Task.detached { try DesktopControl(d).type(line, asAgent: false) }.value } catch { self.error = String(describing: error) }
+            do { try await Task.detached { try DesktopControl(d).paste(text) }.value } catch { self.error = String(describing: error) }
+            typing = false
         }
     }
+    @ObservationIgnored private var typing = false
     func export(_ d: Desktop) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(d.name).\(Desktops.copyExtension)"
@@ -366,7 +464,7 @@ final class AppModel {
             daemonNote = "Using the harbord already serving \(Harbor.socketPath)"
         } else {
             // The first start installs the Linux VM (about a minute); later starts take under a second.
-            busy.insert("service")
+            if VM.enabled { busy.insert("service") }
             Task.detached {
                 do {
                     try await Daemon.run { name, starting, problem in
@@ -387,16 +485,24 @@ final class AppModel {
         // Docker events come in bursts (a `docker run` fires ~6); coalesce them into one container refresh.
         let events = engine.events()
         Task { for await _ in events { scheduleRefresh() } }
+        // A window that comes back into view shows what changed meanwhile without waiting for the next round.
+        Task {
+            for await _ in NotificationCenter.default.notifications(named: NSApplication.didChangeOcclusionStateNotification).map({ _ in }) where isSeen && loaded { await refresh(everything: isStale) }
+        }
         while true {
             // Docker events drive refreshes; this catches what they don't (uptimes, health, pods) every 10 s, and
-            // images, volumes and networks every 30 s in the background. Polling faster keeps the VM busy.
-            await refresh(everything: Date().timeIntervalSince(lastFullRefresh) > 30)
+            // images, volumes and networks every 30 s while a window can be seen. Polling faster keeps the VM busy.
+            await refresh(everything: isSeen && isStale)
             try? await Task.sleep(for: .seconds(10))
         }
     }
 
     private var refreshScheduled = false
     private var lastFullRefresh = Date.distantPast
+    private var isStale: Bool { Date().timeIntervalSince(lastFullRefresh) > 30 }
+    @ObservationIgnored private var lastSizes = Date.distantPast
+    /// Whether any window can be seen. The menu bar's menu only shows containers and machines.
+    private var isSeen: Bool { NSApp.occlusionState.contains(.visible) }
 
     func scheduleRefresh() {
         guard !refreshScheduled else { return }
@@ -412,11 +518,15 @@ final class AppModel {
     /// containers always, and the visible resource section (all of them when `everything`).
     func refresh(everything: Bool = false) async {
         await refreshDesktops()
+        let memory = await Task.detached { Int((([VM.sample()].compactMap { $0 }) + Desktops.samples().map(\.sample)).reduce(0) { $0 + Double($1.memory) }) }.value
+        // In tenths of a gigabyte, as it's shown.
+        if abs(memory - memoryUsed) > 50_000_000 { memoryUsed = memory }
         serviceProblem = await engine.serviceProblem()
         guard serviceProblem == nil else { return }
-        busy.remove("service")
+        if doing["service"] == nil { busy.remove("service") }  // one that is to stop still answers at first
         let all = everything || !loaded
         if all { lastFullRefresh = Date() }
+        let page = isSeen ? section : nil  // one that nobody sees isn't read
         // Assign only real changes, without animation: replacing equal data made the list replay
         // its row-reload slide on every refresh.
         var quiet = Transaction()
@@ -434,15 +544,14 @@ final class AppModel {
         }
         if c != nil, !listed { listed = true }
         // Images and volumes' sizes take seconds to add up: containers don't wait for them, nor they for each other.
-        let wantsImages = all || section == .images, wantsVolumes = all || section == .volumes
+        let wantsImages = all || page == .images, wantsVolumes = all || page == .volumes
         async let images_ = wantsImages ? try? engine.imageRows() : nil
         async let volumes_ = wantsVolumes ? try? engine.volumeRows() : nil
         let i = await images_, v = await volumes_?.filter { !Self.isBuildKitCache($0.name) }
-        let n = all || section == .networks ? try? await engine.networkRows() : nil
+        let n = all || page == .networks ? try? await engine.networkRows() : nil
         // Read with the CLI in the VM (a process per read), so only while it's on screen.
-        let b = section == .builds ? await Builds.list() : nil
-        // The Containers screen shows Kubernetes' containers too.
-        let showingKube = section == .pods || section == .services || section == .containers || section == .overview
+        let b = page == .builds ? await Builds.list() : nil
+        let showingKube = page == .pods || page == .services || (page == .overview || all) && (features.on.contains(.kubernetes) || !loaded)
         let k = all || showingKube ? await Kubernetes.status() : kube
         let running = k?.isRunning == true && showingKube && !busy.contains("kubernetes")
         let p = running ? await Kubernetes.pods() : nil
@@ -453,6 +562,8 @@ final class AppModel {
             if let n, n != networks { networks = n }
             if let b, b != builds { builds = b }
             if k != kube { kube = k }
+            // Also one that hb or an earlier version turned on.
+            if k != nil, !busy.contains("kubernetes"), !features.on.contains(.kubernetes) { features.on.insert(.kubernetes) }
             if k?.isRunning != true, !pods.isEmpty || !services.isEmpty { pods = []; services = [] }
             if let p, p != pods { pods = p }
             if let s, s != services { services = s }
@@ -470,6 +581,10 @@ final class AppModel {
             case .machines: selections[.machines] = Set(machines.filter { $0.name == want }.map(\.id) + desktops.filter { $0.name == want }.map { "desktop:\($0.name)" })
             default: selectedID = containers.first { $0.name == want }?.id
             }
+        }
+        if page == .volumes, everything || Date().timeIntervalSince(lastSizes) > 30 {
+            lastSizes = Date()  // before it's read, so that Docker's events meanwhile don't start another
+            if let sizes = try? await engine.volumeSizes(), sizes != volumeSizes { volumeSizes = sizes }
         }
     }
 
@@ -496,7 +611,10 @@ final class AppModel {
     /// Creates a machine (pulling its image the first time), then selects it.
     func createMachine(_ name: String, _ distro: Machines.Distro, x86: Bool) {
         pendingLogos[name] = distro.logo
+        let asleep = !vmEnabled
+        vmEnabled = true
         act("new-machine:\(name)") {
+            if asleep { try await VM.start() }
             try await Machines.create(name: name, distro: distro, x86: x86)
             await MainActor.run { self.pendingSelection = name }
         }
@@ -522,6 +640,10 @@ final class AppModel {
         act(m.id) {
             try await Machines.remove(m.name)
             try await Machines.deleteSnapshots(m.name)
+            await MainActor.run {
+                // Nothing else needed the VM.
+                if !self.features.needsVM(linuxMachines: self.machines.contains { $0.id != m.id }) { self.stopService("Turn Docker off too?") }
+            }
         }
     }
 
@@ -531,7 +653,20 @@ final class AppModel {
 
     /// Starts the cluster (creating it the first time) or stops it, keeping its workloads.
     func setKubernetes(_ on: Bool) {
-        act("kubernetes") { if on { try await Kubernetes.enable() } else { try await Kubernetes.stop() } }
+        let asleep = !vmEnabled
+        if on { vmEnabled = true }
+        act("kubernetes") {
+            if on {
+                if asleep { try await VM.start() }
+                try await Kubernetes.enable()
+            } else {
+                try await Kubernetes.stop()
+                await MainActor.run {
+                    self.kube = nil  // not to be taken for one that was just turned on
+                    if !self.features.needsVM(linuxMachines: self.hasLinuxMachines) { self.stopService("Turn Docker off too?") }
+                }
+            }
+        }
     }
 
     /// Deletes the cluster and starts a fresh one.
@@ -548,14 +683,47 @@ final class AppModel {
     }
 
     func startService() {
+        guard !vmHangs else { confirmRestart(); return }
+        vmEnabled = true
         act("service") { try await VM.start() }
+    }
+
+    /// Stops the Linux VM for as long as nothing needs it. False if containers run in it and are to stay.
+    @discardableResult func stopService(_ title: String) -> Bool {
+        let running = containers.filter { $0.isRunning && $0.machine == nil }.count
+        if vmUp, running > 0 {
+            guard confirm(title, "\(count(running, "container")) will stop. Your containers, images and volumes are kept.", "Turn Off") else { return false }
+        }
+        vmEnabled = false
+        act("service", "Stopping the Linux VM…") { await VM.stop() }
+        return true
+    }
+
+    /// Whether it restarts.
+    @discardableResult func confirmRestart() -> Bool {
+        guard confirm("Restart the Linux VM?", "Running containers stop, and those with a restart policy start again. Builds in progress are canceled.", "Restart") else { return false }
+        restartVM()
+        return true
+    }
+
+    /// Return cancels: a stray keystroke must not stop every container.
+    private func confirm(_ title: String, _ text: String, _ action: String) -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        let button = alert.addButton(withTitle: action)
+        button.keyEquivalent = ""
+        button.hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     /// Restarts the Linux VM, applying the CPU and memory settings.
     func compressDisk() { act("service") { try await VM.compressDisk() } }
 
     func restartVM() {
-        act("service") {
+        act("service", "Restarting Linux VM…") {
             await VM.stop()
             try await VM.start()
         }
